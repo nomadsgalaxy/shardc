@@ -848,6 +848,10 @@ fn should_fallback_on_diagnostic_texts(
         if text.contains("could not find native static library") {
             return true;
         }
+        // Local patch (nomadsgalaxy): proc-macros that read the source tree fail remotely with their own wording.
+        if text.contains("failed to read path for WIT") || text.contains("msg!: no assets/locales/") {
+            return true;
+        }
 
         if text.contains("couldn't read ")
             || text.contains("couldn't find file ")
