@@ -1359,6 +1359,13 @@ pub(crate) fn rewrite_args_for_bitcode_shard0(
     (prefix, original_requested_llvm_bc)
 }
 
+/// Makes the kernel pick a compile over the worker when their shared cgroup runs out of memory:
+/// the coordinator retries a lost compile, but losing the worker loses every job on it.
+/// Best effort, and a no-op where `/proc` is missing.
+fn prefer_for_oom_kill(pid: u32) {
+    let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "1000");
+}
+
 fn format_oom_diagnostic_line(limit_bytes: u64) -> String {
     if limit_bytes > 0 {
         let limit_mib = limit_bytes.div_ceil(1024 * 1024);
@@ -3109,6 +3116,9 @@ impl Executor for LocalProcessExecutor {
         drop(seccomp_guard);
 
         let pid = child.id();
+        if let Some(pid) = pid {
+            prefer_for_oom_kill(pid);
+        }
         let stdout_pipe = child.stdout.take().expect("stdout piped");
         let stderr_pipe = child.stderr.take().expect("stderr piped");
 
@@ -4930,6 +4940,19 @@ impl Executor for LocalProcessExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefer_for_oom_kill_raises_the_child_score_only() {
+        let own = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        prefer_for_oom_kill(child.id());
+        let raised = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(raised.unwrap().trim(), "1000");
+        assert_eq!(std::fs::read_to_string("/proc/self/oom_score_adj").unwrap(), own);
+    }
     use crate::cas::decode_inline_blob;
     use std::collections::HashMap;
     use std::sync::Mutex;
