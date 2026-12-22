@@ -640,6 +640,10 @@ struct WorkerSessionEntry {
     cpu_cores: u32,
     max_concurrent_jobs: u32,
     max_job_memory_bytes: u64,
+    /// Memory budget from `coordinator.worker_memory_mb`; 0 = not limited.
+    memory_budget_mb: u64,
+    /// Expected peak of each active job, held until it finishes.
+    reserved_memory_mb: HashMap<String, u64>,
     toolchains: Vec<ToolchainInfo>,
     clang: Option<ClangToolchainInfo>,
     glibc_version: Option<GlibcVersion>,
@@ -685,6 +689,36 @@ fn worker_active_load(w: &WorkerSessionEntry) -> usize {
     w.active_jobs.len()
         + w.active_bitcode_tasks.len()
         + w.reserved_extra_slots.values().sum::<usize>()
+}
+
+/// Expected peak memory of a compile: `crate:test` or `crate:clippy`, then `crate`, then the default.
+fn expected_job_memory_mb(config: &CoordinatorConfig, req: &ExecuteRequest) -> u64 {
+    let name = extract_crate_name_from_execute_request(req);
+    let kind = if req.driver_kind == crate::proto::DriverKind::Clippy as i32 {
+        "clippy"
+    } else if req.normalized_args.iter().any(|a| a == "--test") {
+        "test"
+    } else {
+        "lib"
+    };
+    config
+        .crate_memory_mb
+        .get(&format!("{name}:{kind}"))
+        .or_else(|| config.crate_memory_mb.get(&name))
+        .copied()
+        .unwrap_or(config.default_job_memory_mb)
+}
+
+/// Whether the job could ever run here, with the worker otherwise empty.
+fn worker_memory_could_fit(w: &WorkerSessionEntry, job_mb: u64) -> bool {
+    w.memory_budget_mb == 0 || job_mb <= w.memory_budget_mb
+}
+
+/// Whether the job fits next to what the worker is running now.
+fn worker_memory_fits_now(config: &CoordinatorConfig, w: &WorkerSessionEntry, job_mb: u64) -> bool {
+    let bitcode_mb = (w.active_bitcode_tasks.len() as u64) * config.default_job_memory_mb;
+    let used_mb = w.reserved_memory_mb.values().sum::<u64>() + bitcode_mb;
+    w.memory_budget_mb == 0 || used_mb.saturating_add(job_mb) <= w.memory_budget_mb
 }
 
 pub(crate) fn should_try_bitcode_sharding(
@@ -2176,6 +2210,8 @@ impl CoordinatorState {
                 .retain(|(wid, _, _, _, _), _| wid != &reg.worker_id);
             let connected_at_unix_secs = current_unix_secs();
             let worker_id_for_event = reg.worker_id.clone();
+            let memory_budget_mb =
+                self.config.worker_memory_mb.get(&reg.worker_id).copied().unwrap_or(0);
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
                 session_id,
@@ -2185,6 +2221,8 @@ impl CoordinatorState {
                 cpu_cores: reg.cpu_cores,
                 max_concurrent_jobs: reg.max_concurrent_jobs.max(1),
                 max_job_memory_bytes: reg.max_job_memory_bytes,
+                memory_budget_mb,
+                reserved_memory_mb: HashMap::new(),
                 toolchains: reg.toolchains,
                 clang: reg.clang,
                 glibc_version: reg.glibc_version,
@@ -3168,6 +3206,7 @@ impl CoordinatorState {
         let clamped_est_ms = req
             .estimated_duration_ms
             .min(self.config.max_estimated_duration_ms);
+        let job_mb = expected_job_memory_mb(&self.config, req);
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         let mut has_matching_worker = false;
         let mut free_candidates: Vec<&WorkerSessionEntry> = inner
@@ -3178,6 +3217,7 @@ impl CoordinatorState {
                     && exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
                     && (min_job_memory_bytes == 0
                         || w.max_job_memory_bytes >= min_job_memory_bytes)
+                    && worker_memory_could_fit(w, job_mb)
                     && matches_requirements(
                         w,
                         req,
@@ -3190,7 +3230,9 @@ impl CoordinatorState {
             })
             .filter(|w| {
                 has_matching_worker = true;
-                !w.draining && worker_active_load(w) < w.max_concurrent_jobs as usize
+                !w.draining
+                    && worker_active_load(w) < w.max_concurrent_jobs as usize
+                    && worker_memory_fits_now(&self.config, w, job_mb)
             })
             .collect();
 
@@ -3451,6 +3493,7 @@ impl CoordinatorState {
                 None,
             );
         worker.active_jobs.insert(job_id.clone());
+        worker.reserved_memory_mb.insert(job_id.clone(), job_mb);
         mark_worker_busy_locked(worker);
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
@@ -4023,6 +4066,7 @@ impl CoordinatorState {
         let clamped_est_ms = req
             .estimated_duration_ms
             .min(self.config.max_estimated_duration_ms);
+        let job_mb = expected_job_memory_mb(&self.config, req);
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if !inner.wait_queue.is_empty() {
             return None;
@@ -4044,6 +4088,7 @@ impl CoordinatorState {
                     && exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
                     && (min_job_memory_bytes == 0
                         || w.max_job_memory_bytes >= min_job_memory_bytes)
+                    && worker_memory_fits_now(&self.config, w, job_mb)
                     && worker_matches_spec(
                         w,
                         &req.rustc_release,
@@ -4137,6 +4182,7 @@ impl CoordinatorState {
                 Some(target_arch),
             );
         worker.active_jobs.insert(job_id.clone());
+        worker.reserved_memory_mb.insert(job_id.clone(), job_mb);
         mark_worker_busy_locked(worker);
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
@@ -4563,6 +4609,7 @@ impl CoordinatorState {
             {
                 worker.active_jobs.remove(job_id);
                 worker.reserved_extra_slots.remove(job_id);
+                worker.reserved_memory_mb.remove(job_id);
                 refresh_worker_idle_locked(worker, now_secs);
                 worker.last_heartbeat = Instant::now();
             }
@@ -4601,6 +4648,7 @@ impl CoordinatorState {
             {
                 worker.active_jobs.remove(job_id);
                 worker.reserved_extra_slots.remove(job_id);
+                worker.reserved_memory_mb.remove(job_id);
                 refresh_worker_idle_locked(worker, now_secs);
                 Some(worker.tx.clone())
             } else {
@@ -9001,6 +9049,56 @@ mod tests {
     }
 
     #[test]
+    fn worker_memory_budget_limits_placement_and_is_released() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.worker_memory_mb = [("fast".into(), 1000), ("slow".into(), 1500)].into();
+        cfg.coordinator.crate_memory_mb =
+            [("big".into(), 900), ("big:test".into(), 1400), ("huge".into(), 2000)].into();
+        cfg.coordinator.default_job_memory_mb = 200;
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let (s_fast, _rx_f) = register_test_worker(&state, "fast", 8, 8, 9.0, true);
+        let (_s_slow, _rx_s) = register_test_worker(&state, "slow", 8, 8, 1.0, true);
+        let named = |name: &str, extra: &[&str]| {
+            let mut req = sharding_request();
+            req.normalized_args = ["--crate-name", name]
+                .iter()
+                .chain(extra)
+                .map(|a| a.to_string())
+                .collect();
+            req
+        };
+        let assign = |req: &ExecuteRequest| match state.try_assign_job(req, None) {
+            AssignDecision::Assigned(a) => Ok((a.worker_id, a.job_id)),
+            AssignDecision::Busy => Err("busy"),
+            AssignDecision::NoEligibleWorker { .. } => Err("none"),
+        };
+        // The faster worker takes the first big crate, the second one doesn't fit next to it.
+        let (w1, j1) = assign(&named("big", &[])).unwrap();
+        assert_eq!(w1, "fast");
+        assert_eq!(assign(&named("big", &[])).unwrap().0, "slow");
+        // Both have room for a big crate when empty, so a third one waits.
+        assert_eq!(assign(&named("big", &[])), Err("busy"));
+        // Bigger than any budget: no worker at all, so the client compiles it itself.
+        assert_eq!(assign(&named("huge", &[])), Err("none"));
+        // The test build has its own number: it only ever fits "slow", which is taken.
+        assert_eq!(assign(&named("big", &["--test"])), Err("busy"));
+        // Small jobs still fit beside a big one on "slow" (900 + 200), but not on "fast" (900 + 200 > 1000).
+        assert_eq!(assign(&named("small", &[])).unwrap().0, "slow");
+        // A finished job gives its memory back.
+        state.cancel_job_sync(&j1, "test");
+        assert_eq!(assign(&named("big", &[])).unwrap().0, "fast");
+        // A reconnected worker starts with nothing reserved and keeps its budget.
+        state.unregister_worker_session("fast", s_fast);
+        let (_s, _rx) = register_test_worker(&state, "fast", 8, 8, 9.0, true);
+        assert_eq!(assign(&named("big", &[])).unwrap().0, "fast");
+        assert_eq!(assign(&named("big", &[])), Err("busy"));
+    }
+
+    #[test]
     fn coordinator_slot_pool_ranks_by_speed_and_rtt_without_local_override() {
         let dir = TempDir::new().unwrap();
         let cfg = Config {
@@ -10332,6 +10430,8 @@ mod tests {
                 cpu_cores: 8,
                 max_concurrent_jobs: 8,
                 max_job_memory_bytes: 0,
+                memory_budget_mb: 0,
+                reserved_memory_mb: HashMap::new(),
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),

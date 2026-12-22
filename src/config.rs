@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -305,6 +306,12 @@ pub struct CoordinatorConfig {
     pub tenant_auto_install_max_per_day: u32,
     pub latest_client_version: Option<String>,
     pub min_client_version: Option<String>,
+    /// Memory (MB) a job without an entry in `crate_memory_mb` is assumed to need on a worker with a budget.
+    pub default_job_memory_mb: u64,
+    /// Memory budget (MB) per worker id. A worker without an entry isn't limited.
+    pub worker_memory_mb: BTreeMap<String, u64>,
+    /// Expected peak (MB) per crate: `name`, or `name:test` / `name:clippy` for that kind of compile only.
+    pub crate_memory_mb: BTreeMap<String, u64>,
 }
 
 impl Default for CoordinatorConfig {
@@ -369,6 +376,9 @@ impl Default for CoordinatorConfig {
             tenant_auto_install_max_per_day: DEFAULT_TENANT_AUTO_INSTALL_MAX_PER_DAY,
             latest_client_version: None,
             min_client_version: None,
+            default_job_memory_mb: 512,
+            worker_memory_mb: BTreeMap::new(),
+            crate_memory_mb: BTreeMap::new(),
         }
     }
 }
