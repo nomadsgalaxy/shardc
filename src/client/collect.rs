@@ -1282,6 +1282,9 @@ pub fn try_collect_cargo_inputs_with_options(
                     classified,
                     options.out_dir_hygiene,
                 );
+                let portable = crate::generated_paths::portable_out_dir(odir, &client_src_root)
+                    .map_err(|_| InputCollectionError::IoError)?;
+                let odir = portable.as_deref().unwrap_or(odir);
                 if bundle_dirs {
                     let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
                     let packed = crate::tree_bundle::pack_directory(
@@ -1641,6 +1644,9 @@ pub async fn try_collect_cargo_inputs_with_daemon_options(
                     classified,
                     options.out_dir_hygiene,
                 );
+                let portable = crate::generated_paths::portable_out_dir(odir, &client_src_root)
+                    .map_err(|_| InputCollectionError::IoError)?;
+                let odir = portable.as_deref().unwrap_or(odir);
                 if bundle_dirs {
                     let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
                     let packed = daemon
