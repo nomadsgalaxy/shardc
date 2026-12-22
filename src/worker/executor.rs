@@ -2281,7 +2281,10 @@ impl Executor for LocalProcessExecutor {
                 "sandbox job_dir is not valid UTF-8".to_string(),
             );
         };
-        if let Err(e) = crate::generated_paths::localize_out_dir(&ctx.sandbox.job_dir) {
+        // With a mount namespace the sources are at their canonical path already.
+        if matches!(self.sandbox_mode, WorkerSandboxMode::None)
+            && let Err(e) = crate::generated_paths::localize_out_dir(&ctx.sandbox.job_dir)
+        {
             return ExecutionOutcome::ExecutionError(format!(
                 "failed to localize generated sources: {e}"
             ));
