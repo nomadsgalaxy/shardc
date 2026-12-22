@@ -918,7 +918,17 @@ pub fn should_fallback_on_compile_error(
     client_env: &HashMap<String, String>,
 ) -> bool {
     let texts = extract_diagnostic_texts(rewritten_stderr);
-    should_fallback_on_diagnostic_texts(&texts, manifest_dir, client_cwd, client_env)
+    let fallback =
+        should_fallback_on_diagnostic_texts(&texts, manifest_dir, client_cwd, client_env);
+    if fallback {
+        // The local retry usually succeeds, so without this the remote error is never seen.
+        let first_error = texts.iter().find(|text| text.contains("error"));
+        tracing::debug!(
+            error = first_error.or(texts.first()).map_or("", String::as_str),
+            "remote compile error triggers local fallback"
+        );
+    }
+    fallback
 }
 
 /// Inspects both rewritten `stdout` and `stderr` diagnostics to decide whether a
