@@ -308,6 +308,8 @@ pub struct CoordinatorConfig {
     pub min_client_version: Option<String>,
     /// Memory (MB) a job without an entry in `crate_memory_mb` is assumed to need on a worker with a budget.
     pub default_job_memory_mb: u64,
+    /// Memory (MB) one codegen piece of a sharded crate is assumed to need on a worker with a budget.
+    pub codegen_piece_memory_mb: u64,
     /// Memory budget (MB) per worker id. A worker without an entry isn't limited.
     pub worker_memory_mb: BTreeMap<String, u64>,
     /// Expected peak (MB) per crate: `name`, or `name:test` / `name:clippy` for that kind of compile only.
@@ -377,6 +379,7 @@ impl Default for CoordinatorConfig {
             latest_client_version: None,
             min_client_version: None,
             default_job_memory_mb: 512,
+            codegen_piece_memory_mb: 1600,
             worker_memory_mb: BTreeMap::new(),
             crate_memory_mb: BTreeMap::new(),
         }

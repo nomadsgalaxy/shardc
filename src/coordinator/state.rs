@@ -716,7 +716,7 @@ fn worker_memory_could_fit(w: &WorkerSessionEntry, job_mb: u64) -> bool {
 
 /// Whether the job fits next to what the worker is running now.
 fn worker_memory_fits_now(config: &CoordinatorConfig, w: &WorkerSessionEntry, job_mb: u64) -> bool {
-    let bitcode_mb = (w.active_bitcode_tasks.len() as u64) * config.default_job_memory_mb;
+    let bitcode_mb = (w.active_bitcode_tasks.len() as u64) * config.codegen_piece_memory_mb;
     let used_mb = w.reserved_memory_mb.values().sum::<u64>() + bitcode_mb;
     w.memory_budget_mb == 0 || used_mb.saturating_add(job_mb) <= w.memory_budget_mb
 }
@@ -4387,6 +4387,7 @@ impl CoordinatorState {
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs.min(w.cpu_cores) as usize
+                    && worker_memory_fits_now(&self.config, w, self.config.codegen_piece_memory_mb)
             })
             .min_by(|a, b| cmp_shard_worker(a, b, 500.0, Some(access.namespace.as_str())))
             .map(|w| w.worker_id.clone())?;
@@ -9096,6 +9097,65 @@ mod tests {
         let (_s, _rx) = register_test_worker(&state, "fast", 8, 8, 9.0, true);
         assert_eq!(assign(&named("big", &[])).unwrap().0, "fast");
         assert_eq!(assign(&named("big", &[])), Err("busy"));
+    }
+
+    #[test]
+    fn worker_memory_budget_limits_codegen_pieces() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.worker_memory_mb = [("w-b".into(), 3400)].into();
+        cfg.coordinator.codegen_piece_memory_mb = 1600;
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let tc = ToolchainInfo {
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["aarch64".to_string()],
+            ..sharding_toolchain(true)
+        };
+        let (tx, _rx) = mpsc::channel(32);
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let session = state.alloc_session_id();
+        state.register_worker(
+            session,
+            WorkerRegister {
+                worker_id: "w-b".to_string(),
+                cpu_cores: 8,
+                max_concurrent_jobs: 8,
+                toolchains: vec![tc.clone()],
+                ..Default::default()
+            },
+            tx,
+            shutdown_tx,
+        );
+        let _emit_rx = state.register_bitcode_parent("bc-p".to_string());
+        let piece = |cgu: &str| {
+            state.try_assign_bitcode_cgu_task(
+                "bc-p",
+                cgu,
+                "w-a",
+                None,
+                &tc.commit_hash,
+                &tc.llvm_version,
+                "aarch64",
+            )
+        };
+        let first = piece("cgu.0").expect("room for one piece");
+        assert!(piece("cgu.1").is_some());
+        // Six job slots are free, but a third piece would need 4800 of 3400 MB.
+        assert!(piece("cgu.2").is_none());
+        state.finish_bitcode_cgu_task(
+            session,
+            BitcodeCguDone {
+                task_id: first.task_id,
+                parent_job_id: "bc-p".to_string(),
+                cgu_id: "cgu.0".to_string(),
+                ok: true,
+                ..Default::default()
+            },
+        );
+        assert!(piece("cgu.2").is_some());
     }
 
     #[test]

@@ -3473,8 +3473,8 @@ async fn run_wrap_traced(
                 };
 
                 match inner_outcome {
-                    // The same request gives the same metadata again. A local compile often cannot: the
-                    // flags of a sharded compile are part of the crate hash.
+                    // The same request gives the same metadata again, so try the cluster before compiling
+                    // here. A local compile is only kept when its crate hash matches what was delivered.
                     AttemptOutcome::Fallback {
                         reason: Some(ref reason),
                         ..
