@@ -642,6 +642,8 @@ struct WorkerSessionEntry {
     max_job_memory_bytes: u64,
     /// Memory budget from `coordinator.worker_memory_mb`; 0 = not limited.
     memory_budget_mb: u64,
+    /// Expected peak of one codegen piece, from `coordinator.codegen_piece_memory_mb`.
+    codegen_piece_memory_mb: u64,
     /// Expected peak of each active job, held until it finishes.
     reserved_memory_mb: HashMap<String, u64>,
     toolchains: Vec<ToolchainInfo>,
@@ -709,14 +711,15 @@ fn expected_job_memory_mb(config: &CoordinatorConfig, req: &ExecuteRequest) -> u
         .unwrap_or(config.default_job_memory_mb)
 }
 
-/// Whether the job could ever run here, with the worker otherwise empty.
+/// Whether the job could ever run here, with the worker otherwise empty. A draining worker with a
+/// budget doesn't count: a job that only fits there should compile locally, not wait for it.
 fn worker_memory_could_fit(w: &WorkerSessionEntry, job_mb: u64) -> bool {
-    w.memory_budget_mb == 0 || job_mb <= w.memory_budget_mb
+    w.memory_budget_mb == 0 || (!w.draining && job_mb <= w.memory_budget_mb)
 }
 
 /// Whether the job fits next to what the worker is running now.
-fn worker_memory_fits_now(config: &CoordinatorConfig, w: &WorkerSessionEntry, job_mb: u64) -> bool {
-    let bitcode_mb = (w.active_bitcode_tasks.len() as u64) * config.codegen_piece_memory_mb;
+fn worker_memory_fits_now(w: &WorkerSessionEntry, job_mb: u64) -> bool {
+    let bitcode_mb = (w.active_bitcode_tasks.len() as u64) * w.codegen_piece_memory_mb;
     let used_mb = w.reserved_memory_mb.values().sum::<u64>() + bitcode_mb;
     w.memory_budget_mb == 0 || used_mb.saturating_add(job_mb) <= w.memory_budget_mb
 }
@@ -957,6 +960,7 @@ struct RustWaiterSpec {
     require_clippy: bool,
     require_rustdoc: bool,
     min_job_memory_bytes: u64,
+    job_memory_mb: u64,
     prefer_high_memory: bool,
 }
 
@@ -1979,6 +1983,7 @@ impl CoordinatorState {
             require_clippy,
             require_rustdoc,
             min_job_memory_bytes,
+            job_memory_mb: expected_job_memory_mb(&self.config, req),
             prefer_high_memory,
         }));
         self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
@@ -2212,6 +2217,9 @@ impl CoordinatorState {
             let worker_id_for_event = reg.worker_id.clone();
             let memory_budget_mb =
                 self.config.worker_memory_mb.get(&reg.worker_id).copied().unwrap_or(0);
+            if !self.config.worker_memory_mb.is_empty() {
+                tracing::info!(worker_id = %reg.worker_id, memory_budget_mb, "worker registered (0 = no memory limit)");
+            }
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
                 session_id,
@@ -2222,6 +2230,7 @@ impl CoordinatorState {
                 max_concurrent_jobs: reg.max_concurrent_jobs.max(1),
                 max_job_memory_bytes: reg.max_job_memory_bytes,
                 memory_budget_mb,
+                codegen_piece_memory_mb: self.config.codegen_piece_memory_mb,
                 reserved_memory_mb: HashMap::new(),
                 toolchains: reg.toolchains,
                 clang: reg.clang,
@@ -3232,7 +3241,7 @@ impl CoordinatorState {
                 has_matching_worker = true;
                 !w.draining
                     && worker_active_load(w) < w.max_concurrent_jobs as usize
-                    && worker_memory_fits_now(&self.config, w, job_mb)
+                    && worker_memory_fits_now(w, job_mb)
             })
             .collect();
 
@@ -3262,6 +3271,7 @@ impl CoordinatorState {
                 for w in workers.values() {
                     if (min_job_memory_bytes > 0
                         && w.max_job_memory_bytes < min_job_memory_bytes)
+                        || !worker_memory_could_fit(w, job_mb)
                         || !worker_eligible_for_auto_install(w, req, access)
                     {
                         continue;
@@ -4088,7 +4098,7 @@ impl CoordinatorState {
                     && exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
                     && (min_job_memory_bytes == 0
                         || w.max_job_memory_bytes >= min_job_memory_bytes)
-                    && worker_memory_fits_now(&self.config, w, job_mb)
+                    && worker_memory_fits_now(w, job_mb)
                     && worker_matches_spec(
                         w,
                         &req.rustc_release,
@@ -4387,7 +4397,7 @@ impl CoordinatorState {
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs.min(w.cpu_cores) as usize
-                    && worker_memory_fits_now(&self.config, w, self.config.codegen_piece_memory_mb)
+                    && worker_memory_fits_now(w, self.config.codegen_piece_memory_mb)
             })
             .min_by(|a, b| cmp_shard_worker(a, b, 500.0, Some(access.namespace.as_str())))
             .map(|w| w.worker_id.clone())?;
@@ -5263,6 +5273,7 @@ impl CoordinatorState {
         inner
             .in_flight_auto_installs
             .retain(|(wid, _, _, _, _), _| wid != worker_id);
+        wake_eligible_waiters_locked(&mut inner);
         inner.auto_install_notify.notify_waiters();
         outcome
     }
@@ -5279,6 +5290,7 @@ impl CoordinatorState {
         inner
             .in_flight_auto_installs
             .retain(|(wid, _, _, _, _), _| wid != worker_id);
+        wake_eligible_waiters_locked(&mut inner);
         inner.auto_install_notify.notify_waiters();
         true
     }
@@ -7538,7 +7550,7 @@ fn reserve_waiter_slot(
         .values()
         .filter(|w| {
             free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0
-                && waiter_matches_worker(waiter, w)
+                && waiter_fits_worker_now(waiter, w)
         })
         .collect();
     if matching.is_empty() {
@@ -8050,6 +8062,9 @@ fn worker_eligible_for_auto_install_spec(
     if spec.min_job_memory_bytes > 0 && w.max_job_memory_bytes < spec.min_job_memory_bytes {
         return false;
     }
+    if !worker_memory_could_fit(w, spec.job_memory_mb) {
+        return false;
+    }
     if spec.requires_tree_bundles && !w.supports_tree_bundles {
         return false;
     }
@@ -8152,6 +8167,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
         WaiterKind::Rust(spec) => {
             (spec.min_job_memory_bytes == 0
                 || worker.max_job_memory_bytes >= spec.min_job_memory_bytes)
+                && worker_memory_could_fit(worker, spec.job_memory_mb)
                 && worker_matches_spec(
                     worker,
                     &spec.rustc_release,
@@ -8184,6 +8200,16 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             language,
         } => worker_supports_c_job(worker, target_triple, language),
     }
+}
+
+/// Whether the waiter's job has room here right now. Waking it any earlier would spin: it finds
+/// no room, goes back to waiting and wakes itself again.
+fn waiter_fits_worker_now(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> bool {
+    waiter_matches_worker(waiter, worker)
+        && match &waiter.kind {
+            WaiterKind::Rust(spec) => worker_memory_fits_now(worker, spec.job_memory_mb),
+            WaiterKind::C { .. } => true,
+        }
 }
 
 enum FairShareSimOutcome {
@@ -8241,7 +8267,7 @@ fn simulate_fair_share_for_candidate(
             }
             let has_free = workers.values().any(|worker| {
                 free_counts.get(&worker.worker_id).copied().unwrap_or(0) > 0
-                    && waiter_matches_worker(w, worker)
+                    && waiter_fits_worker_now(w, worker)
             });
             if !has_free {
                 continue;
@@ -8550,7 +8576,7 @@ fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
             }
             let has_free = workers.values().any(|worker| {
                 free_counts.get(&worker.worker_id).copied().unwrap_or(0) > 0
-                    && waiter_matches_worker(w, worker)
+                    && waiter_fits_worker_now(w, worker)
             });
             if !has_free {
                 continue;
@@ -9097,6 +9123,83 @@ mod tests {
         let (_s, _rx) = register_test_worker(&state, "fast", 8, 8, 9.0, true);
         assert_eq!(assign(&named("big", &[])).unwrap().0, "fast");
         assert_eq!(assign(&named("big", &[])), Err("busy"));
+    }
+
+    #[tokio::test]
+    async fn worker_memory_budget_only_waits_for_an_online_worker_that_fits() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.worker_memory_mb = [("small".into(), 1000), ("large".into(), 3000)].into();
+        cfg.coordinator.crate_memory_mb = [("big".into(), 2000)].into();
+        cfg.coordinator.default_job_memory_mb = 200;
+        cfg.coordinator.lease_ttl_secs = 2;
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let named = |name: &str| {
+            let mut req = sharding_request();
+            req.normalized_args = vec!["--crate-name".to_string(), name.to_string()];
+            req
+        };
+        let big = named("big");
+        let woken = async |w: &QueueWaiterGuard| {
+            tokio::time::timeout(Duration::from_millis(50), w.notified_owned()).await.is_ok()
+        };
+        let try_big = |w: Option<&QueueWaiterGuard>| {
+            state.try_assign_job_for_waiter(&big, None, w, true)
+        };
+        let _small = register_test_worker(&state, "small", 8, 8, 9.0, true);
+        assert!(matches!(try_big(None), AssignDecision::NoEligibleWorker { .. }));
+
+        for leave in ["disconnects", "drains", "is told to drain", "expires"] {
+            let (session, _rx) = register_test_worker(&state, "large", 8, 8, 1.0, true);
+            let AssignDecision::Assigned(running) = try_big(None) else {
+                panic!("the empty large worker takes the first one");
+            };
+            // A lone job borrows every free slot. Later it gives them back, and its memory stays taken.
+            state.inner.lock().unwrap().workers.get_mut("large").unwrap().reserved_extra_slots.clear();
+            let waiter = state.register_queue_waiter(&big, None);
+            assert!(matches!(try_big(Some(&waiter)), AssignDecision::Busy));
+            // Free slots alone don't wake it, and it doesn't hold up a job that has room.
+            assert!(!woken(&waiter).await, "nothing changed, so no wake");
+            let AssignDecision::Assigned(other) = state.try_assign_job(&named("other"), None) else {
+                panic!("a small job has room");
+            };
+            state.cancel_job_sync(&other.job_id, "test");
+            assert!(!woken(&waiter).await, "still no room for the big one");
+            match leave {
+                "disconnects" => state.unregister_worker_session("large", session),
+                "drains" => assert!(state.mark_worker_draining("large", session)),
+                "is told to drain" => assert!(state.drain_worker("large").found),
+                _ => {
+                    let later = Instant::now() + Duration::from_secs(1);
+                    state.inner.lock().unwrap().workers.get_mut("small").unwrap().last_heartbeat =
+                        later;
+                    let evicted = state.expire_stale_workers(later + Duration::from_millis(1500));
+                    assert_eq!(evicted, vec!["large".to_string()]);
+                }
+            }
+            assert!(woken(&waiter).await, "large {leave}: the waiter must hear about it");
+            assert!(
+                matches!(try_big(Some(&waiter)), AssignDecision::NoEligibleWorker { .. }),
+                "large {leave}: nothing left to wait for"
+            );
+            drop(waiter);
+            state.cancel_job_sync(&running.job_id, "test");
+            state.unregister_worker_session("large", session);
+        }
+
+        // With room again, the waiting job is woken and placed.
+        let (_session, _rx) = register_test_worker(&state, "large", 8, 8, 1.0, true);
+        let AssignDecision::Assigned(running) = try_big(None) else {
+            panic!("the empty large worker takes the first one");
+        };
+        let waiter = state.register_queue_waiter(&big, None);
+        assert!(matches!(try_big(Some(&waiter)), AssignDecision::Busy));
+        state.cancel_job_sync(&running.job_id, "test");
+        assert!(woken(&waiter).await);
+        assert!(matches!(try_big(Some(&waiter)), AssignDecision::Assigned(_)));
     }
 
     #[test]
@@ -10491,6 +10594,7 @@ mod tests {
                 max_concurrent_jobs: 8,
                 max_job_memory_bytes: 0,
                 memory_budget_mb: 0,
+                codegen_piece_memory_mb: 0,
                 reserved_memory_mb: HashMap::new(),
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
