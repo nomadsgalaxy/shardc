@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -62,6 +63,9 @@ struct CasEntry {
     grace_until: Instant,
     last_used_seq: u64,
 }
+
+/// Threads that look up the cached files at startup. Mostly waiting on the disk, so more than the cores is fine.
+const SCAN_THREADS: usize = 16;
 
 #[derive(Debug, Default)]
 struct CasIndex {
@@ -297,21 +301,7 @@ impl CasStore {
             }
         }
 
-        let mut found: Vec<(SystemTime, CasBlobKey, u64)> = Vec::new();
-        for entry in WalkDir::new(&blobs_dir) {
-            let entry = entry.map_err(std::io::Error::other)?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let Some(key) = Self::parse_blob_path(&blobs_dir, mode, entry.path()) else {
-                continue;
-            };
-            let meta = entry.metadata().map_err(std::io::Error::other)?;
-            let size_bytes = meta.len();
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            found.push((mtime, key, size_bytes));
-        }
-
+        let mut found = Self::scan_blobs(&blobs_dir, mode, SCAN_THREADS)?;
         found.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.digest.cmp(&b.1.digest))
@@ -342,6 +332,49 @@ impl CasStore {
             eviction_hook: Mutex::new(None),
             protected_policy: Mutex::new(None),
         }))
+    }
+
+    /// Lists every blob with its date and size. The time goes into waiting for the disk, one file at a
+    /// time, so several threads each take whole `blobs/<ab>` folders.
+    fn scan_blobs(
+        blobs_dir: &Path,
+        mode: CasKeyMode,
+        threads: usize,
+    ) -> Result<Vec<(SystemTime, CasBlobKey, u64)>, CasError> {
+        let folders = fs::read_dir(blobs_dir)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let next = AtomicUsize::new(0);
+        let scan = || {
+            let mut found = Vec::new();
+            while let Some(folder) = folders.get(next.fetch_add(1, Ordering::Relaxed)) {
+                for entry in WalkDir::new(folder) {
+                    let entry = entry.map_err(std::io::Error::other)?;
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let Some(key) = Self::parse_blob_path(blobs_dir, mode, entry.path()) else {
+                        continue;
+                    };
+                    let meta = entry.metadata().map_err(std::io::Error::other)?;
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    found.push((mtime, key, meta.len()));
+                }
+            }
+            Ok::<_, CasError>(found)
+        };
+        let parts: Vec<Result<Vec<_>, CasError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads).map(|_| scope.spawn(&scan)).collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("cas scan thread panicked"))
+                .collect()
+        });
+        let mut all = Vec::new();
+        for part in parts {
+            all.extend(part?);
+        }
+        Ok(all)
     }
 
     pub fn set_eviction_hook(&self, hook: CasEvictionHook) {
@@ -1974,6 +2007,32 @@ mod tests {
         assert_eq!(reopened.read_bytes(&kr).unwrap(), data_r);
         assert_eq!(reopened.read_bytes(&kx).unwrap(), data_x);
         assert!(reopened.find_missing(&[kr, kx]).is_empty());
+    }
+
+    #[test]
+    fn cas_startup_scan_is_the_same_with_any_number_of_threads() {
+        let dir = TempDir::new().unwrap();
+        let store =
+            CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestAndExec, u64::MAX).unwrap();
+        for i in 0..500u32 {
+            store
+                .put_bytes(None, i % 3 == 0, &i.to_le_bytes(), Duration::ZERO)
+                .unwrap();
+        }
+        let blobs = dir.path().join("blobs");
+        // Neither a stray file at the top nor one with a wrong name counts.
+        fs::write(blobs.join("stray"), b"x").unwrap();
+        fs::write(fs::read_dir(&blobs).unwrap().flatten().find(|e| e.path().is_dir()).unwrap().path().join("junk"), b"x")
+            .unwrap();
+        let scan = |threads| {
+            let mut found = CasStore::scan_blobs(&blobs, CasKeyMode::DigestAndExec, threads).unwrap();
+            found.sort_by(|a, b| (a.0, &a.1.digest, a.1.is_executable).cmp(&(b.0, &b.1.digest, b.1.is_executable)));
+            found
+        };
+        let one = scan(1);
+        assert_eq!(one.len(), 500);
+        assert!(one == scan(16));
+        assert!(CasStore::scan_blobs(&blobs.join("missing"), CasKeyMode::DigestAndExec, 16).is_err());
     }
 
     #[test]
