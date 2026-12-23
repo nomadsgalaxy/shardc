@@ -473,6 +473,33 @@ fn find_matching_dep_in_dirs_sync(
     None
 }
 
+/// The file cargo built under the name a record gives, for when its bytes aren't the recorded ones.
+///
+/// Records are keyed by an output's digest and shared by every target dir. Two target dirs can build the
+/// same output from dependencies whose bytes differ (a proc macro built locally in one and remotely in the
+/// other is enough), and then the last build's record names files the other one never had. rustc finds a dependency
+/// by name and checks its crate hash itself, so the file on disk is the right input. Only for names with cargo's
+/// hash, and only when all search dirs agree on the bytes.
+fn find_rebuilt_dep_in_dirs(
+    info_memo: &HashMap<PathBuf, DepFileInfo>,
+    dir_list: &[SearchDir],
+    filename: &str,
+) -> Option<(usize, PathBuf, DepFileInfo)> {
+    let (_, hash) = filename.rsplit_once('.')?.0.rsplit_once('-')?;
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut found = dir_list.iter().filter_map(|dir| {
+        let path = dir.path.join(filename);
+        let info = info_memo.get(&path)?.clone();
+        Some((dir.idx, path, info))
+    });
+    let first = found.next()?;
+    found
+        .all(|(_, _, info)| info.digest == first.2.digest)
+        .then_some(first)
+}
+
 #[derive(Debug, Clone)]
 pub struct DagStore {
     root: PathBuf,
@@ -1104,7 +1131,8 @@ impl DagStore {
                         &dir_list,
                         &entry.filename,
                         &entry.digest,
-                    )?;
+                    )
+                    .or_else(|| find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename))?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
                         self,
@@ -1113,8 +1141,8 @@ impl DagStore {
                         &info,
                         entry.artifact_kind,
                     );
-                    if visited_digests.insert(entry.digest.clone()) {
-                        queue.push_back(entry.digest);
+                    if visited_digests.insert(info.digest.clone()) {
+                        queue.push_back(info.digest);
                     }
                     continue;
                 }
@@ -1127,7 +1155,10 @@ impl DagStore {
                             &dir_list,
                             &rlib_pair.filename,
                             &rlib_pair.digest,
-                        )?;
+                        )
+                        .or_else(|| {
+                            find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &rlib_pair.filename)
+                        })?;
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
                         accum.push(
                             self,
@@ -1141,7 +1172,8 @@ impl DagStore {
                             let companion_path = dir_path.join(&entry.filename);
                             if let Some(companion_info) =
                                 Self::inspect_dep_file_memo(&mut info_memo, &companion_path)
-                                && companion_info.digest == entry.digest
+                                && (companion_info.digest == entry.digest
+                                    || rlib_info.digest != rlib_pair.digest)
                             {
                                 record_hydrate_stub_size(&mut hydrate_stub_sizes, &companion_info);
                                 accum.push(
@@ -1154,8 +1186,8 @@ impl DagStore {
                             }
                         }
 
-                        let next_digest = if self.load(&rlib_pair.digest).ok().flatten().is_some() {
-                            rlib_pair.digest
+                        let next_digest = if self.load(&rlib_info.digest).ok().flatten().is_some() {
+                            rlib_info.digest
                         } else {
                             entry.digest
                         };
@@ -1169,7 +1201,10 @@ impl DagStore {
                             &dir_list,
                             &entry.filename,
                             &entry.digest,
-                        )?;
+                        )
+                        .or_else(|| {
+                            find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
+                        })?;
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
                             self,
@@ -1198,8 +1233,8 @@ impl DagStore {
                             }
                         }
 
-                        if visited_digests.insert(entry.digest.clone()) {
-                            queue.push_back(entry.digest);
+                        if visited_digests.insert(info.digest.clone()) {
+                            queue.push_back(info.digest);
                         }
                     }
                     ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => {
@@ -1208,7 +1243,10 @@ impl DagStore {
                             &dir_list,
                             &entry.filename,
                             &entry.digest,
-                        )?;
+                        )
+                        .or_else(|| {
+                            find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
+                        })?;
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
                             self,
@@ -1217,8 +1255,8 @@ impl DagStore {
                             &info,
                             entry.artifact_kind,
                         );
-                        if visited_digests.insert(entry.digest.clone()) {
-                            queue.push_back(entry.digest);
+                        if visited_digests.insert(info.digest.clone()) {
+                            queue.push_back(info.digest);
                         }
                     }
                 }
@@ -1582,7 +1620,8 @@ impl DagStore {
                         &dir_list,
                         &entry.filename,
                         &entry.digest,
-                    )?;
+                    )
+                    .or_else(|| find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename))?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
                         self,
@@ -1591,8 +1630,8 @@ impl DagStore {
                         &info,
                         entry.artifact_kind,
                     );
-                    if visited_digests.insert(entry.digest.clone()) {
-                        next_frontier.push(entry.digest);
+                    if visited_digests.insert(info.digest.clone()) {
+                        next_frontier.push(info.digest);
                     }
                     continue;
                 }
@@ -1603,7 +1642,10 @@ impl DagStore {
                         &dir_list,
                         &rlib_pair.filename,
                         &rlib_pair.digest,
-                    )?;
+                    )
+                    .or_else(|| {
+                        find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &rlib_pair.filename)
+                    })?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
                     accum.push(
                         self,
@@ -1616,7 +1658,8 @@ impl DagStore {
                     if let Some(dir_path) = rlib_path.parent() {
                         let companion_path = dir_path.join(&item.entry.filename);
                         if let Some(companion_info) = info_memo.get(&companion_path).cloned()
-                            && companion_info.digest == item.entry.digest
+                            && (companion_info.digest == item.entry.digest
+                                || rlib_info.digest != rlib_pair.digest)
                         {
                             record_hydrate_stub_size(&mut hydrate_stub_sizes, &companion_info);
                             accum.push(
@@ -1629,8 +1672,8 @@ impl DagStore {
                         }
                     }
 
-                    let next_digest = if self.load(&rlib_pair.digest).ok().flatten().is_some() {
-                        rlib_pair.digest
+                    let next_digest = if self.load(&rlib_info.digest).ok().flatten().is_some() {
+                        rlib_info.digest
                     } else {
                         item.entry.digest
                     };
@@ -1644,7 +1687,8 @@ impl DagStore {
                         &dir_list,
                         &entry.filename,
                         &entry.digest,
-                    )?;
+                    )
+                    .or_else(|| find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename))?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
                         self,
@@ -1672,8 +1716,8 @@ impl DagStore {
                         }
                     }
 
-                    if visited_digests.insert(entry.digest.clone()) {
-                        next_frontier.push(entry.digest);
+                    if visited_digests.insert(info.digest.clone()) {
+                        next_frontier.push(info.digest);
                     }
                 }
             }
@@ -1816,6 +1860,79 @@ mod tests {
             .unwrap();
         assert!(pm_entry.is_so);
         assert!(pm_entry.is_executable);
+    }
+
+    #[tokio::test]
+    async fn dag_record_overwritten_by_another_target_dir_still_resolves() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let daemon = DaemonClient::for_socket(tmp.path().join("unused-daemon.sock"));
+        let (mine, other) = (tmp.path().join("mine"), tmp.path().join("other"));
+        let a = "liba-1111111111111111.rmeta";
+        let b = "libb-2222222222222222.rmeta";
+        let entry = |digest: &str| DepEntry {
+            filename: a.to_string(),
+            digest: digest.to_string(),
+            artifact_kind: ArtifactKind::Rmeta,
+        };
+        // Both target dirs build the same b, from an a with different bytes. The other one records last.
+        let a_mine = write_and_hash(&mine.join(a), b"a built here");
+        let a_other = write_and_hash(&other.join(a), b"a built there");
+        let b_digest = write_and_hash(&mine.join(b), b"b");
+        dag.record(&a_mine, &[]).unwrap();
+        dag.record(&a_other, &[]).unwrap();
+        dag.record(&b_digest, &[entry(&a_mine)]).unwrap();
+        dag.record(&b_digest, &[entry(&a_other)]).unwrap();
+
+        let externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "b=".to_string(),
+            crate_name: "b".to_string(),
+            path: mine.join(b),
+        }];
+        let dir = |path: &Path, idx| SearchDir {
+            path: path.to_path_buf(),
+            idx,
+        };
+        let one = [dir(&mine, 0)];
+        for resolved in [
+            dag.resolve_transitive_closure_with_mode(&externs, &one, true),
+            dag.resolve_transitive_closure_with_daemon_mode(&externs, &one, &daemon, true)
+                .await,
+        ] {
+            let resolved = resolved.expect("the file in this target dir is the right input");
+            let found = resolved
+                .files
+                .iter()
+                .find(|f| f.canonical_path.ends_with(a))
+                .unwrap();
+            assert_eq!(
+                found.digest, a_mine,
+                "the bytes on disk, not the recorded ones"
+            );
+        }
+
+        // Two search dirs with different bytes under the recorded name, and neither is the recorded one: don't guess.
+        dag.record(&b_digest, &[entry(&b_digest)]).unwrap();
+        let two = [dir(&mine, 0), dir(&other, 1)];
+        assert!(
+            dag.resolve_transitive_closure_with_mode(&externs, &two, true)
+                .is_none()
+        );
+        assert!(
+            dag.resolve_transitive_closure_with_daemon_mode(&externs, &two, &daemon, true)
+                .await
+                .is_none()
+        );
+
+        // A file nothing was recorded for is still not good enough.
+        dag.record(&b_digest, &[entry(&a_other)]).unwrap();
+        fs::write(mine.join(a), b"a from elsewhere").unwrap();
+        assert!(
+            dag.resolve_transitive_closure_with_mode(&externs, &one, true)
+                .is_none()
+        );
     }
 
     #[test]
