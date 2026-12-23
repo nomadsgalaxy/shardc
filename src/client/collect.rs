@@ -2167,6 +2167,7 @@ mod tests {
             stub_bytes_to_hydrate: 0,
             native_libs: Vec::new(),
             has_shadow_tainted_inputs: false,
+            has_rebuilt_inputs: false,
         }
     }
 
@@ -2418,6 +2419,7 @@ exclude = ["crates"]
             stub_bytes_to_hydrate: 0,
             native_libs: Vec::new(),
             has_shadow_tainted_inputs: false,
+            has_rebuilt_inputs: false,
         };
 
         // Small source budget (128 bytes) succeeds despite 2048-byte dep .rlib.
@@ -2883,6 +2885,7 @@ exclude = ["crates"]
             stub_bytes_to_hydrate: 0,
             native_libs: Vec::new(),
             has_shadow_tainted_inputs: false,
+            has_rebuilt_inputs: false,
         };
 
         let direct = collect_cargo_inputs_with_mode(

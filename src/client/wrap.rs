@@ -3022,6 +3022,7 @@ async fn run_wrap_traced(
                                     host_build_recipe.as_ref(),
                                     shadow_taint_record.as_ref(),
                                     resolved_deps.has_shadow_tainted_inputs,
+                                    resolved_deps.has_rebuilt_inputs,
                                     &shadow_so_to_macos,
                                     shadow_worker_host.as_deref(),
                                     trace.as_mut(),
@@ -3400,6 +3401,7 @@ async fn run_wrap_traced(
                                     host_build_recipe.as_ref(),
                                     shadow_taint_record.as_ref(),
                                     resolved_deps.has_shadow_tainted_inputs,
+                                    resolved_deps.has_rebuilt_inputs,
                                     &shadow_so_to_macos,
                                     shadow_worker_host.as_deref(),
                                     trace.as_mut(),
@@ -4222,6 +4224,7 @@ async fn run_wrap_traced(
         host_build_recipe.as_ref(),
         shadow_taint_record.as_ref(),
         resolved_deps.has_shadow_tainted_inputs,
+        resolved_deps.has_rebuilt_inputs,
     )
     .await
     {
@@ -7326,9 +7329,9 @@ async fn try_client_assembler_sharding(
         }
     };
 
-    if resolved_deps.has_shadow_tainted_inputs {
+    if resolved_deps.has_shadow_tainted_inputs || resolved_deps.has_rebuilt_inputs {
         tracing::debug!(
-            "ShardableLocalLink has shadow-tainted inputs; falling back to isolated local rebuild"
+            "ShardableLocalLink has shadow-tainted or rebuilt inputs; falling back to isolated local rebuild"
         );
         return Ok(None);
     }
@@ -7389,7 +7392,7 @@ async fn try_client_assembler_sharding(
                         return Ok(None);
                     }
                 };
-                if resolved_deps.has_shadow_tainted_inputs {
+                if resolved_deps.has_shadow_tainted_inputs || resolved_deps.has_rebuilt_inputs {
                     return Ok(None);
                 }
             }
@@ -8789,6 +8792,7 @@ mod tests {
             stub_bytes_to_hydrate: 0,
             native_libs: Vec::new(),
             has_shadow_tainted_inputs: false,
+            has_rebuilt_inputs: false,
         };
 
         let Classification::RemoteEligible(classified) = classify_rustc_args(
@@ -13131,6 +13135,7 @@ mod tests {
             None,
             None,
             false,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -13197,6 +13202,7 @@ mod tests {
             false,
             None,
             None,
+            false,
             false,
             &HashMap::new(),
             None,
@@ -13322,6 +13328,7 @@ mod tests {
             None,
             None,
             false,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -13380,6 +13387,7 @@ mod tests {
             false,
             None,
             None,
+            false,
             false,
             &HashMap::new(),
             None,
@@ -13735,6 +13743,7 @@ mod tests {
             None,
             None,
             false,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -13787,6 +13796,7 @@ mod tests {
             true,
             None,
             None,
+            false,
             false,
             &HashMap::new(),
             None,
@@ -14871,6 +14881,7 @@ mod tests {
             false,
             None,
             None,
+            false,
             false,
             &shadow_so_to_macos,
             Some(worker_host),
@@ -16043,6 +16054,93 @@ mod tests {
     }
 
     #[test]
+    fn try_finalize_remote_falls_back_on_any_error_with_a_rebuilt_input() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root,
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let client_env = HashMap::new();
+
+        let stderr = b"error[E0308]: mismatched types\n".to_vec();
+        for rebuilt in [true, false] {
+            let make_outcome = || {
+                Ok(RemoteDaemonOutcome::Completed {
+                    result: ActionResult {
+                        exit_code: 1,
+                        stdout: Vec::new(),
+                        stderr: stderr.clone(),
+                        outputs: Vec::new(),
+                        linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
+                        embeds_canonical_src_path: false,
+                        embeds_canonical_out_path: false,
+                    },
+                    output_blobs: HashMap::new(),
+                    staged_output_files: HashMap::new(),
+                    cas_pinned_digests: HashSet::new(),
+                    uds_claim_guard: None,
+                    from_action_cache: false,
+                    was_sharded: false,
+                    cas_retained: false,
+                    stats: Default::default(),
+                })
+            };
+
+            let outcome = try_finalize_remote(
+                make_outcome(),
+                &mapping,
+                Some(&src_root),
+                &src_root,
+                &client_env,
+                &dag_store,
+                &[],
+                &[],
+                None,
+                false,
+                false,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                rebuilt,
+                &HashMap::new(),
+                None,
+                None,
+            );
+            match outcome {
+                FinalizeRemoteOutcome::Fallback { reason, .. } if rebuilt => {
+                    assert_eq!(reason.as_deref(), Some("rebuilt_input_local_fallback"));
+                }
+                FinalizeRemoteOutcome::Completed { output, .. } if !rebuilt => {
+                    assert_eq!(output.exit_code, 1);
+                }
+                _ => panic!("wrong outcome with rebuilt={rebuilt}"),
+            }
+        }
+    }
+
+    #[test]
     fn try_finalize_remote_falls_back_on_svh_mismatch_only_when_shadow_tainted() {
         let tmp = TempDir::new().unwrap();
         let src_root = tmp.path().join("src");
@@ -16124,6 +16222,7 @@ mod tests {
                 None,
                 None,
                 true,
+                false,
                 &HashMap::new(),
                 None,
                 None,
@@ -16173,6 +16272,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
                 &shadow_map,
                 None,
                 None,
@@ -16218,6 +16318,7 @@ mod tests {
                 false,
                 None,
                 None,
+                false,
                 false,
                 &HashMap::new(),
                 None,
@@ -16356,6 +16457,7 @@ mod tests {
             None,
             None,
             false,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -16444,6 +16546,7 @@ mod tests {
             true,
             None,
             None,
+            false,
             false,
             &HashMap::new(),
             None,
@@ -16534,6 +16637,7 @@ mod tests {
             false,
             None,
             None,
+            false,
             false,
             &HashMap::new(),
             None,

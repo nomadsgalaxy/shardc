@@ -2431,6 +2431,10 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                             fallback_reason = "shadow_svh_mismatch_local_fallback".to_string();
                             break 'bundle;
                         }
+                        if resolved_deps.has_rebuilt_inputs {
+                            fallback_reason = "rebuilt_input_local_fallback".to_string();
+                            break 'bundle;
+                        }
                         let mut stdout = std::io::stdout().lock();
                         stdout.write_all(&rewritten_stdout)?;
                         stdout.flush()?;

@@ -195,6 +195,9 @@ pub struct ResolvedDeps {
     pub stub_bytes_to_hydrate: u64,
     pub native_libs: Vec<NativeLibSpec>,
     pub has_shadow_tainted_inputs: bool,
+    /// Some input is a file from this target dir whose bytes aren't the recorded ones. If a remote compile
+    /// fails with it, only a local compile can say whether the crate is really broken.
+    pub has_rebuilt_inputs: bool,
 }
 
 impl ResolvedDeps {
@@ -337,6 +340,7 @@ struct ResolvedDepAccum {
     native_libs: Vec<NativeLibSpec>,
     seen_native_libs: HashSet<NativeLibSpec>,
     has_shadow_tainted_inputs: bool,
+    has_rebuilt_inputs: bool,
 }
 
 impl ResolvedDepAccum {
@@ -349,6 +353,7 @@ impl ResolvedDepAccum {
             native_libs: Vec::new(),
             seen_native_libs: HashSet::new(),
             has_shadow_tainted_inputs: false,
+            has_rebuilt_inputs: false,
         }
     }
 
@@ -437,6 +442,36 @@ impl ResolvedDepAccum {
             }
         }
     }
+
+    /// The file cargo built under the name a record gives, for when its bytes aren't the recorded ones.
+    ///
+    /// Records are keyed by an output's digest and shared by every target dir. Two target dirs can build the
+    /// same output from dependencies whose bytes differ (a proc macro built locally in one and remotely in the
+    /// other is enough), and then the last build's record names files the other one never had. rustc finds a dependency
+    /// by name and checks its crate hash itself, so the file on disk is the right input. Only for names with cargo's
+    /// hash, and only when all search dirs agree on the bytes.
+    fn find_rebuilt_dep_in_dirs(
+        &mut self,
+        info_memo: &HashMap<PathBuf, DepFileInfo>,
+        dir_list: &[SearchDir],
+        filename: &str,
+    ) -> Option<(usize, PathBuf, DepFileInfo)> {
+        let (_, hash) = filename.rsplit_once('.')?.0.rsplit_once('-')?;
+        if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut found = dir_list.iter().filter_map(|dir| {
+            let path = dir.path.join(filename);
+            let info = info_memo.get(&path)?.clone();
+            Some((dir.idx, path, info))
+        });
+        let first = found.next()?;
+        if !found.all(|(_, _, info)| info.digest == first.2.digest) {
+            return None;
+        }
+        self.has_rebuilt_inputs = true;
+        Some(first)
+    }
 }
 
 fn find_matching_dep_in_dirs_memo(
@@ -471,33 +506,6 @@ fn find_matching_dep_in_dirs_sync(
         }
     }
     None
-}
-
-/// The file cargo built under the name a record gives, for when its bytes aren't the recorded ones.
-///
-/// Records are keyed by an output's digest and shared by every target dir. Two target dirs can build the
-/// same output from dependencies whose bytes differ (a proc macro built locally in one and remotely in the
-/// other is enough), and then the last build's record names files the other one never had. rustc finds a dependency
-/// by name and checks its crate hash itself, so the file on disk is the right input. Only for names with cargo's
-/// hash, and only when all search dirs agree on the bytes.
-fn find_rebuilt_dep_in_dirs(
-    info_memo: &HashMap<PathBuf, DepFileInfo>,
-    dir_list: &[SearchDir],
-    filename: &str,
-) -> Option<(usize, PathBuf, DepFileInfo)> {
-    let (_, hash) = filename.rsplit_once('.')?.0.rsplit_once('-')?;
-    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut found = dir_list.iter().filter_map(|dir| {
-        let path = dir.path.join(filename);
-        let info = info_memo.get(&path)?.clone();
-        Some((dir.idx, path, info))
-    });
-    let first = found.next()?;
-    found
-        .all(|(_, _, info)| info.digest == first.2.digest)
-        .then_some(first)
 }
 
 #[derive(Debug, Clone)]
@@ -1132,7 +1140,9 @@ impl DagStore {
                         &entry.filename,
                         &entry.digest,
                     )
-                    .or_else(|| find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename))?;
+                    .or_else(|| {
+                        accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
+                    })?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
                         self,
@@ -1157,7 +1167,11 @@ impl DagStore {
                             &rlib_pair.digest,
                         )
                         .or_else(|| {
-                            find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &rlib_pair.filename)
+                            accum.find_rebuilt_dep_in_dirs(
+                                &info_memo,
+                                &dir_list,
+                                &rlib_pair.filename,
+                            )
                         })?;
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
                         accum.push(
@@ -1203,7 +1217,7 @@ impl DagStore {
                             &entry.digest,
                         )
                         .or_else(|| {
-                            find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
+                            accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
                         })?;
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
@@ -1245,7 +1259,7 @@ impl DagStore {
                             &entry.digest,
                         )
                         .or_else(|| {
-                            find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
+                            accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
                         })?;
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
@@ -1278,6 +1292,7 @@ impl DagStore {
             stub_bytes_to_hydrate,
             native_libs: accum.native_libs,
             has_shadow_tainted_inputs: accum.has_shadow_tainted_inputs,
+            has_rebuilt_inputs: accum.has_rebuilt_inputs,
         })
     }
 
@@ -1621,7 +1636,9 @@ impl DagStore {
                         &entry.filename,
                         &entry.digest,
                     )
-                    .or_else(|| find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename))?;
+                    .or_else(|| {
+                        accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
+                    })?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
                         self,
@@ -1644,7 +1661,7 @@ impl DagStore {
                         &rlib_pair.digest,
                     )
                     .or_else(|| {
-                        find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &rlib_pair.filename)
+                        accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &rlib_pair.filename)
                     })?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
                     accum.push(
@@ -1688,7 +1705,9 @@ impl DagStore {
                         &entry.filename,
                         &entry.digest,
                     )
-                    .or_else(|| find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename))?;
+                    .or_else(|| {
+                        accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
+                    })?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
                         self,
@@ -1740,6 +1759,7 @@ impl DagStore {
             stub_bytes_to_hydrate,
             native_libs: accum.native_libs,
             has_shadow_tainted_inputs: accum.has_shadow_tainted_inputs,
+            has_rebuilt_inputs: accum.has_rebuilt_inputs,
         })
     }
 }
@@ -1902,6 +1922,7 @@ mod tests {
                 .await,
         ] {
             let resolved = resolved.expect("the file in this target dir is the right input");
+            assert!(resolved.has_rebuilt_inputs);
             let found = resolved
                 .files
                 .iter()

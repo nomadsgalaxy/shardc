@@ -1068,6 +1068,7 @@ pub(crate) fn try_finalize_remote(
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
     has_shadow_tainted_inputs: bool,
+    has_rebuilt_inputs: bool,
     shadow_so_to_macos: &HashMap<String, String>,
     shadow_worker_host: Option<&str>,
     mut trace: Option<&mut TraceSession>,
@@ -1334,6 +1335,17 @@ pub(crate) fn try_finalize_remote(
                     );
                     fallback_disable_shardable = true;
                     let reason = "shadow_svh_mismatch_local_fallback".to_string();
+                    if let Some(t) = trace {
+                        t.set_fallback(reason.clone());
+                    }
+                    fallback_reason = Some(reason);
+                } else if has_rebuilt_inputs {
+                    tracing::debug!(
+                        exit_code = result.exit_code,
+                        "remote compile failed with an input that isn't the recorded one; falling back locally"
+                    );
+                    fallback_disable_shardable = true;
+                    let reason = "rebuilt_input_local_fallback".to_string();
                     if let Some(t) = trace {
                         t.set_fallback(reason.clone());
                     }
@@ -1947,6 +1959,7 @@ pub(crate) async fn try_remote_execute(
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
     has_shadow_tainted_inputs: bool,
+    has_rebuilt_inputs: bool,
 ) -> anyhow::Result<RemoteExecuteOutcome> {
     let channel = connect_coordinator_channel(config, Duration::from_secs(5)).await?;
 
@@ -2689,6 +2702,15 @@ pub(crate) async fn try_remote_execute(
                                 return Ok(RemoteExecuteOutcome::Fallback {
                                     disable_shardable_fallback: true,
                                     reason: Some("shadow_svh_mismatch_local_fallback".to_string()),
+                                });
+                            } else if has_rebuilt_inputs {
+                                tracing::debug!(
+                                    exit_code = result.exit_code,
+                                    "direct remote compile failed with an input that isn't the recorded one; falling back locally"
+                                );
+                                return Ok(RemoteExecuteOutcome::Fallback {
+                                    disable_shardable_fallback: true,
+                                    reason: Some("rebuilt_input_local_fallback".to_string()),
                                 });
                             }
                             return Ok(RemoteExecuteOutcome::Completed(WrapOutput {

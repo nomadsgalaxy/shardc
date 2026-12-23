@@ -2083,6 +2083,7 @@ mod tests {
             stub_bytes_to_hydrate: 0,
             native_libs: Vec::new(),
             has_shadow_tainted_inputs: false,
+            has_rebuilt_inputs: false,
         };
 
         // Missing substitution returns Err and leaves resolved_deps intact.
@@ -2736,6 +2737,7 @@ mod tests {
             stub_bytes_to_hydrate: 0,
             native_libs: Vec::new(),
             has_shadow_tainted_inputs: false,
+            has_rebuilt_inputs: false,
         };
 
         let subs = resolve_shadow_proc_macros(&ctx, &resolved_deps)
@@ -2949,6 +2951,7 @@ mod tests {
             stub_bytes_to_hydrate: 0,
             native_libs: Vec::new(),
             has_shadow_tainted_inputs: false,
+            has_rebuilt_inputs: false,
         };
 
         // Call 1: fails pre-dispatch eligibility and records negative cache entry once
