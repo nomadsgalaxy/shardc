@@ -361,6 +361,8 @@ impl MockWorkerHandle {
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
                     supports_conditional_overlapped_upload: false,
+                    // As a real worker does: the layout is part of the crate hash.
+                    supports_workspace_layout: true,
                     ..Default::default()
                 })),
             })
@@ -1681,4 +1683,211 @@ async fn e2e_m4a_remote_rlib_uses_rmeta_inputs_and_unifies_action_cache_key() {
 
     env.shutdown_daemon().await;
     worker.shutdown().await;
+}
+
+/// How Cargo calls rustc for a crate: a registry crate by absolute path, a workspace member by a path
+/// relative to the workspace root.
+struct FooCrate {
+    cwd: PathBuf,
+    input: String,
+    manifest_dir: PathBuf,
+}
+
+async fn wrap_foo(env: &ClientTestEnv, coord_url: &str, foo: &FooCrate, out_dir: &Path) -> Output {
+    let child = env
+        .shardc_command(
+            &foo.cwd,
+            &[
+                "wrap",
+                "rustc",
+                "--crate-name",
+                "foo",
+                "--edition",
+                "2021",
+                &foo.input,
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+                "-C",
+                "metadata=abc",
+                "-C",
+                "extra-filename=-abc",
+                "--error-format=json",
+                "--json=artifacts",
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+            ],
+        )
+        .env("CARGO_MANIFEST_DIR", &foo.manifest_dir)
+        .env("CARGO_PKG_NAME", "foo")
+        .env("SHARDC_COORDINATOR", coord_url)
+        .env("SHARDC_HEDGE_DELAY_MS", "60000")
+        .env("SHARDC_MAX_LOCAL_JOBS", "2")
+        .env("SHARDC_TRACE_FILE", out_dir.join("trace.jsonl"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("timed out waiting for wrap")
+        .unwrap()
+}
+
+/// Compiles `foo` with a worker that delivers `rmeta` early and then loses its lease. With `rejoin` a
+/// real worker registers after that, otherwise the client has to finish the crate locally.
+async fn finish_foo_after_lost_lease(
+    foo: &FooCrate,
+    out_dir: &Path,
+    rmeta: Vec<u8>,
+    rejoin: bool,
+) -> Output {
+    fs::create_dir_all(out_dir).unwrap();
+    let mut coord =
+        TestCoordinator::start_with_config(|cfg| cfg.coordinator.lease_ttl_secs = 2).await;
+    let coord_url = coord.coord_url.clone();
+    let mut worker = MockWorkerHandle::connect(
+        coord.channel.clone(),
+        MockWorkerOpts {
+            worker_id: "w-lost",
+            max_concurrent_jobs: 2,
+            speed_score: 10.0,
+            rtt_ms: 0.0,
+            auto_install_toolchains: false,
+            toolchains: discover_toolchains().into_iter().map(|tc| tc.info).collect(),
+            // Never sends a heartbeat, so its lease expires with the job half done.
+            heartbeat_interval: None,
+        },
+    )
+    .await;
+    coord.wait_for_worker_count(1).await;
+    let env = ClientTestEnv::new().await;
+    let cluster = async {
+        let assigned = worker.assign_rx.recv().await.expect("no job was assigned");
+        let digest = blake3::hash(&rmeta).to_hex().to_string();
+        let line = br#"{"$message_type":"artifact","artifact":"/__shardc__/emit/libfoo.rmeta","emit":"metadata"}
+"#;
+        let metadata = JobPipelinedMetadata {
+            job_id: assigned.job_id,
+            metadata: Some(OutputFile {
+                rel_path: "libfoo.rmeta".to_string(),
+                digest: digest.clone(),
+                size_bytes: rmeta.len() as u64,
+                is_executable: false,
+            }),
+            json_artifact_line: line.to_vec(),
+            inline_blob: Some(encode_inline_blob(digest, rmeta.clone())),
+        };
+        worker
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(metadata)),
+            })
+            .await
+            .unwrap();
+        coord.wait_for_worker_count(0).await;
+        rejoin.then(|| RealWorkerHandle::spawn(&coord.coord_url, Some("w-back"), 2))
+    };
+    let (output, _worker) = tokio::join!(wrap_foo(&env, &coord_url, foo, out_dir), cluster);
+    env.shutdown_daemon().await;
+    output
+}
+
+async fn plain_rustc(cwd: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new("rustc");
+    if ClientTestEnv::new().await.pin_stable_toolchain {
+        cmd.env("RUSTUP_TOOLCHAIN", "stable");
+    }
+    cmd.current_dir(cwd).args(args).output().await.unwrap()
+}
+
+/// Builds a dependent on the early `.rmeta` in `out`, then links and runs a program with the `.rlib`.
+async fn assert_foo_links(proj: &Path, out: &Path) {
+    write_file(&proj.join("mid.rs"), "pub fn twice() -> i32 { foo::answer() * 2 }\n");
+    write_file(&proj.join("main.rs"), "fn main() { println!(\"{}\", mid::twice()); }\n");
+    let search = format!("dependency={}", out.display());
+    let early = format!("foo={}", out.join("libfoo-abc.rmeta").display());
+    let mid = ["--crate-type=lib", "--edition=2021", "-L", &search, "--extern", &early, "mid.rs"];
+    assert_output_ok(&plain_rustc(proj, &mid).await, "dependent of the early .rmeta");
+    let link = ["--edition=2021", "-L", &search, "--extern", "mid=libmid.rlib", "main.rs"];
+    assert_output_ok(&plain_rustc(proj, &link).await, "link");
+    assert_eq!(run_binary_stdout(&proj.join("main")).await, "84");
+}
+
+async fn check_lease_lost_after_early_metadata(proj: &Path, foo: &FooCrate) {
+    // The metadata a real worker produces for this crate.
+    let real_out = proj.join("real");
+    fs::create_dir_all(&real_out).unwrap();
+    {
+        let mut coord = TestCoordinator::start().await;
+        let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-real"), 2);
+        coord.wait_for_worker_count(1).await;
+        let env = ClientTestEnv::new().await;
+        assert_output_ok(&wrap_foo(&env, &coord.coord_url, foo, &real_out).await, "remote foo");
+        env.shutdown_daemon().await;
+        worker.shutdown().await;
+    }
+    let trace = |out: &Path| fs::read_to_string(out.join("trace.jsonl")).unwrap();
+    assert!(trace(&real_out).contains("\"remote_miss\""), "{}", trace(&real_out));
+    let remote_rmeta = fs::read(real_out.join("libfoo-abc.rmeta")).unwrap();
+
+    // 1. No worker comes back: the local compile has the same hash, so dependents link.
+    let out = proj.join("out-local");
+    let done = finish_foo_after_lost_lease(foo, &out, remote_rmeta.clone(), false).await;
+    assert_output_ok(&done, "local foo after a lost lease");
+    assert!(trace(&out).contains("\"local_fallback\""), "{}", trace(&out));
+    assert_eq!(fs::read(out.join("libfoo-abc.rmeta")).unwrap(), remote_rmeta);
+    assert_foo_links(proj, &out).await;
+
+    // 2. A worker comes back: the compile is repeated there.
+    let out = proj.join("out-remote");
+    let done = finish_foo_after_lost_lease(foo, &out, remote_rmeta.clone(), true).await;
+    assert_output_ok(&done, "remote foo after a lost lease");
+    assert!(trace(&out).contains("\"remote_miss\""), "{}", trace(&out));
+    assert_eq!(fs::read(out.join("libfoo-abc.rmeta")).unwrap(), remote_rmeta);
+    assert_foo_links(proj, &out).await;
+
+    // 3. Metadata neither compile reproduces: the crate fails and leaves no .rlib behind.
+    write_file(&proj.join("other/lib.rs"), "pub fn answer() -> i64 { 41 }\n");
+    let other = ["--crate-name=foo", "--crate-type=lib", "--emit=metadata", "-Cmetadata=abc", "lib.rs"];
+    assert_output_ok(&plain_rustc(&proj.join("other"), &other).await, "other foo");
+    let other_rmeta = fs::read(proj.join("other/libfoo.rmeta")).unwrap();
+    for rejoin in [false, true] {
+        let out = proj.join(format!("out-other-{rejoin}"));
+        let failed = finish_foo_after_lost_lease(foo, &out, other_rmeta.clone(), rejoin).await;
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success(), "a mismatched pair was accepted: {stderr}");
+        assert!(stderr.contains("run the build again"), "{stderr}");
+        assert!(!out.join("libfoo-abc.rlib").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_m4a_lease_lost_after_early_metadata_registry_crate() {
+    let proj = TempDir::new().unwrap();
+    let dir = proj.path().join("registry/foo-1.0.0");
+    write_file(&dir.join("src/lib.rs"), "pub fn answer() -> i32 { 42 }\n");
+    let foo = FooCrate {
+        cwd: dir.clone(),
+        input: dir.join("src/lib.rs").to_str().unwrap().to_string(),
+        manifest_dir: dir,
+    };
+    check_lease_lost_after_early_metadata(proj.path(), &foo).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_m4a_lease_lost_after_early_metadata_workspace_crate() {
+    let proj = TempDir::new().unwrap();
+    let ws = proj.path().join("ws");
+    write_file(&ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/foo\"]\n");
+    let manifest = "[package]\nname = \"foo\"\nversion = \"1.0.0\"\nedition = \"2021\"\n";
+    write_file(&ws.join("crates/foo/Cargo.toml"), manifest);
+    write_file(&ws.join("crates/foo/src/lib.rs"), "pub fn answer() -> i32 { 42 }\n");
+    let foo = FooCrate {
+        manifest_dir: ws.join("crates/foo"),
+        input: "crates/foo/src/lib.rs".to_string(),
+        cwd: ws,
+    };
+    check_lease_lost_after_early_metadata(proj.path(), &foo).await;
 }

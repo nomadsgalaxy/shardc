@@ -2864,6 +2864,10 @@ async fn run_wrap_traced(
             };
 
             const MAX_REACTIVE_ENV_RETRIES: u8 = 2;
+            /// Workers that lost their lease in a coordinator stall register again within seconds.
+            const LOST_COMPILE_RETRY_DELAY: Duration = Duration::from_secs(5);
+            const MAX_LOST_COMPILE_RETRIES: u8 = 3;
+            let mut lost_compile_retries: u8 = 0;
             let mut reactive_retry_count: u8 = 0;
             let mut env_retry_count: u8 = 0;
             let mut manifest_retry_done = false;
@@ -2954,6 +2958,8 @@ async fn run_wrap_traced(
                                             && let Some(emitted) = handle_pipelined_metadata(
                                                 delivery,
                                                 &mapping,
+                                                &req.normalized_args,
+                                                cwd,
                                                 &dag_store,
                                                 &resolved_deps.direct_dep_entries,
                                                 &dag_native_libs,
@@ -3352,6 +3358,8 @@ async fn run_wrap_traced(
                                             && let Some(emitted) = handle_pipelined_metadata(
                                                 delivery,
                                                 &mapping,
+                                                &req.normalized_args,
+                                                cwd,
                                                 &dag_store,
                                                 &resolved_deps.direct_dep_entries,
                                                 &dag_native_libs,
@@ -3465,6 +3473,24 @@ async fn run_wrap_traced(
                 };
 
                 match inner_outcome {
+                    // The same request gives the same metadata again. A local compile often cannot: the
+                    // flags of a sharded compile are part of the crate hash.
+                    AttemptOutcome::Fallback {
+                        reason: Some(ref reason),
+                        ..
+                    } if pipelined_emitted.is_some()
+                        && lost_compile_retries < MAX_LOST_COMPILE_RETRIES
+                        && (reason.starts_with("coordinator ")
+                            || reason == "retry_without_tree_bundles_exhausted") =>
+                    {
+                        tracing::warn!(
+                            %reason,
+                            "lost a remote compile after its metadata was delivered; trying it again"
+                        );
+                        lost_compile_retries += 1;
+                        tokio::time::sleep(LOST_COMPILE_RETRY_DELAY).await;
+                        continue 'reactive;
+                    }
                     AttemptOutcome::Completed {
                         output,
                         pipelined_learned_hints,
@@ -6293,6 +6319,87 @@ fn record_local_hydration_event(
     );
 }
 
+/// The hash rustc matches crates by, from a `.rmeta` or `.rlib`. `None` when it cannot be read.
+async fn crate_hash(
+    program: &Path,
+    cwd: &Path,
+    client_env: Option<&HashMap<String, String>>,
+    artifact: &Path,
+) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    if let Some(env) = client_env {
+        cmd.env_clear().envs(env);
+    }
+    let out = cmd
+        .args(["-Z", "ls=root"])
+        .arg(artifact)
+        .current_dir(cwd)
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .env("RUSTC_BOOTSTRAP", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("hash ")?.split_whitespace().next().map(str::to_string))
+}
+
+/// Whether a local compile in `staging_dir` can stand in for the lost remote one: Cargo may have
+/// started dependents against the published `.rmeta`, so the outputs must carry the same crate hash.
+#[allow(clippy::too_many_arguments)]
+async fn matches_published_metadata(
+    config: &Config,
+    program: &Path,
+    cwd: &Path,
+    client_env: Option<&HashMap<String, String>>,
+    daemon: Option<&DaemonClient>,
+    published: &Path,
+    published_digest: &str,
+    staging_dir: &Path,
+    rel_path: &Path,
+) -> bool {
+    let local = staging_dir.join(rel_path);
+    if DagStore::hash_file(&local).is_ok_and(|digest| digest == published_digest) {
+        return true;
+    }
+    let _hydrated_dir;
+    let mut published = published.to_path_buf();
+    if let Ok(Some(stub)) = read_stub_file(&published) {
+        let Ok(dir) = tempfile::tempdir() else {
+            return false;
+        };
+        let path = dir.path().join("published.rmeta");
+        if fs::copy(&published, &path).is_err() {
+            return false;
+        }
+        let target = crate::client::daemon::HydrateTarget {
+            path: path.clone(),
+            stub,
+        };
+        let hydrated = crate::client::hydrate::hydrate_targets_with_daemon_or_direct(
+            config,
+            &[target],
+            daemon,
+        )
+        .await;
+        if !matches!(
+            hydrated,
+            Ok(crate::client::hydrate::LocalHydrationResult::Hydrated { .. })
+        ) {
+            return false;
+        }
+        published = path;
+        _hydrated_dir = dir;
+    }
+    let remote = crate_hash(program, cwd, client_env, &published).await;
+    remote.is_some() && remote == crate_hash(program, cwd, client_env, &local).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_local_with_dag(
     config: &Config,
@@ -6412,11 +6519,13 @@ async fn run_local_with_dag(
             });
         match emit_root_opt {
             None => {
-                tracing::warn!(
-                    artifact = %emitted_pm.rewritten_artifact_path,
-                    "could not derive emit_root for pipelined fallback staging; falling back to non-staged local execution"
-                );
-                None
+                return Ok(error_wrap_output(
+                    format!(
+                        "shardc: cannot stage a local compile next to {}; run the build again",
+                        emitted_pm.rewritten_artifact_path
+                    ),
+                    stream_stdio,
+                ));
             }
             Some(emit_root) => {
                 fs::create_dir_all(&emit_root)?;
@@ -6426,6 +6535,14 @@ async fn run_local_with_dag(
                 if let Some(mut staged_args) =
                     rewrite_args_for_staging_out_dir(base_args, cwd, staging_dir.path())
                 {
+                    if !emitted_pm.local_remap_args.is_empty()
+                        && let Some(input) = staged_args
+                            .iter_mut()
+                            .find(|a| a.ends_with(".rs") && cwd.join(a.as_str()).is_file())
+                    {
+                        *input = lexical_normalize(&cwd.join(&*input)).display().to_string();
+                    }
+                    staged_args.splice(0..0, emitted_pm.local_remap_args.iter().cloned());
                     if let Some(ref ov) = overlay_guard {
                         staged_args = ov.compact_args_for_overlay(
                             kind,
@@ -6463,10 +6580,13 @@ async fn run_local_with_dag(
                         owned_pairs,
                     })
                 } else {
-                    tracing::warn!(
-                        "failed to rewrite args for pipelined fallback staging out-dir; falling back to non-staged local execution"
-                    );
-                    None
+                    return Ok(error_wrap_output(
+                        format!(
+                            "shardc: cannot stage a local compile next to {}; run the build again",
+                            emitted_pm.rewritten_artifact_path
+                        ),
+                        stream_stdio,
+                    ));
                 }
             }
         }
@@ -6547,6 +6667,31 @@ async fn run_local_with_dag(
         let compile_ms =
             u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let exit_code = exit_code_from_status(output.status);
+
+        if exit_code == 0
+            && !matches_published_metadata(
+                config,
+                &program,
+                cwd,
+                (!inherit_os_env).then_some(client_env),
+                daemon,
+                &staged.published_rmeta_norm,
+                &staged.emitted_pm.digest,
+                staged.staging_dir.path(),
+                &staged.emitted_pm.rel_path,
+            )
+            .await
+        {
+            return Ok(error_wrap_output(
+                format!(
+                    "shardc: the remote compile was lost after it delivered {}, and the local compile \
+                     does not match that file. Nothing was kept from the local compile; run the build \
+                     again to compile this crate from scratch",
+                    staged.published_rmeta_norm.display()
+                ),
+                stream_stdio,
+            ));
+        }
 
         let rules: Vec<(&[u8], &[u8])> = staged
             .owned_pairs
@@ -16114,6 +16259,7 @@ mod tests {
             rel_path: PathBuf::from("libbig.rmeta"),
             digest: rmeta_digest.clone(),
             rewritten_artifact_path: rmeta_emit_path.display().to_string(),
+            local_remap_args: Vec::new(),
         };
 
         // Put .rlib in output_blobs and .d in staged_output_files (and also verify output_blobs .d).
@@ -16496,6 +16642,7 @@ mod tests {
             rel_path: PathBuf::from("liba.rmeta"),
             digest: stale_rmeta_digest.clone(),
             rewritten_artifact_path: emit_root.join("liba.rmeta").display().to_string(),
+            local_remap_args: Vec::new(),
         };
         let taint = ShadowTaintRecord {
             version: SHADOW_TAINT_RECORD_VERSION,
@@ -16701,16 +16848,30 @@ mod tests {
         fs::write(&lib_rs, "pub fn hello() -> i32 { 7 }\n").unwrap();
 
         let published_rmeta = emit_root.join("libfoo-abc.rmeta");
-        let sentinel = b"REMOTE_PIPELINED_RMETA_SENTINEL_BYTES_12345";
-        fs::write(&published_rmeta, sentinel).unwrap();
+        // Same crate, but like a remote compile without `-C extra-filename`: other bytes, same hash.
+        let remote_dir = tmp.path().join("remote");
+        fs::create_dir(&remote_dir).unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .args(["--crate-name", "foo", "--crate-type", "lib", "--edition", "2021"])
+            .args(["--error-format=json", "--json=artifacts"])
+            .args(["--emit=dep-info,metadata,link", "--out-dir"])
+            .arg(&remote_dir)
+            .arg("lib.rs")
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        assert!(compiled.success());
+        let sentinel = fs::read(remote_dir.join("libfoo.rmeta")).unwrap();
+        fs::write(&published_rmeta, &sentinel).unwrap();
         let meta_before = fs::metadata(&published_rmeta).unwrap();
         let ino_before = meta_before.ino();
         let mtime_before = meta_before.modified().unwrap();
 
         let emitted_pm = EmittedPipelinedMetadata {
             rel_path: PathBuf::from("libfoo-abc.rmeta"),
-            digest: blake3::hash(sentinel).to_hex().to_string(),
+            digest: blake3::hash(&sentinel).to_hex().to_string(),
             rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
+            local_remap_args: Vec::new(),
         };
 
         let mut cfg = Config {
@@ -16933,6 +17094,38 @@ mod tests {
         assert_eq!(fs::read(&published_rmeta).unwrap(), sentinel);
         assert_eq!(meta_after_3.ino(), ino_before);
         assert_eq!(meta_after_3.modified().unwrap(), mtime_before);
+
+        // Metadata of a different compile: nothing is promoted and the crate fails, so Cargo reruns it.
+        fs::remove_file(&rlib_path).unwrap();
+        fs::remove_file(&depfile_path).unwrap();
+        fs::write(&published_rmeta, b"metadata of another compile").unwrap();
+        let other_pm = EmittedPipelinedMetadata {
+            digest: blake3::hash(b"metadata of another compile").to_hex().to_string(),
+            ..emitted_pm
+        };
+        let out_mismatch = run_local_with_dag(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            tmp.path(),
+            &client_env,
+            false,
+            false,
+            &dag_store,
+            Some(&dag_ctx),
+            None,
+            Some(&other_pm),
+            true,
+            None,
+            None,
+            Some("pipelined_fallback_test"),
+            None,
+        )
+        .await
+        .expect("run_local_with_dag (mismatch) should return an output");
+        assert_eq!(out_mismatch.exit_code, 1);
+        assert!(String::from_utf8_lossy(&out_mismatch.stderr).contains("does not match that file"));
+        assert!(!rlib_path.exists() && !depfile_path.exists());
     }
 
     #[tokio::test]
@@ -16958,6 +17151,7 @@ mod tests {
             rel_path: PathBuf::from("libfoo-abc.rmeta"),
             digest: blake3::hash(sentinel).to_hex().to_string(),
             rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
+            local_remap_args: Vec::new(),
         };
 
         let mut cfg = Config {

@@ -1718,7 +1718,7 @@ fn map_missing_digests_to_paths(
     missing
 }
 
-async fn hydrate_targets_with_daemon_or_direct(
+pub(crate) async fn hydrate_targets_with_daemon_or_direct(
     config: &Config,
     targets: &[HydrateTarget],
     daemon: Option<&DaemonClient>,

@@ -65,6 +65,33 @@ impl PathMapping {
         rel_path.to_path_buf()
     }
 
+    /// The `--remap-path-prefix` arguments that give a local compile in `cwd` the source names and
+    /// working directory the remote compile of `normalized_args` records. Both are part of the crate
+    /// hash. The input file has to be passed as an absolute path for them to apply.
+    pub fn local_remap_args(&self, normalized_args: &[String], cwd: &Path) -> Vec<String> {
+        let pairs = self.replacement_pairs();
+        let mut remaps: Vec<String> = normalized_args
+            .windows(2)
+            .filter(|w| w[0] == "--remap-path-prefix")
+            .filter_map(|w| {
+                let (from, to) = w[1].rsplit_once('=')?;
+                let client = match pairs.iter().find(|(c, _)| c.as_slice() == from.as_bytes()) {
+                    Some((_, client)) => std::str::from_utf8(client).ok()?,
+                    None => from,
+                };
+                Some(format!("{client}={to}"))
+            })
+            .collect();
+        // The first one names the source root, which is where the remote compile runs.
+        if let Some((_, to)) = remaps.first().and_then(|r| r.rsplit_once('=')) {
+            remaps.insert(0, format!("{}={to}", cwd.display()));
+        }
+        remaps
+            .into_iter()
+            .flat_map(|remap| ["--remap-path-prefix".to_string(), remap])
+            .collect()
+    }
+
     /// Builds canonical prefix replacement pairs sorted longest-prefix-first
     /// so `deps/10` is always matched before `deps/1` and `/__shardc__/ws/testing`
     /// is always matched before `/__shardc__/ws`.
@@ -1659,6 +1686,18 @@ mod tests {
         assert_eq!(
             String::from_utf8(dep_out).unwrap(),
             "/home/u/ws/target/debug/deps/libt.rlib: /home/u/ws/testing/src/lib.rs /home/u/ws/other.rs\n"
+        );
+
+        // A local compile gets the names and the working directory of the remote one, in both layouts.
+        let local_remaps = |remote: &str| {
+            let args = ["--remap-path-prefix".to_string(), remote.to_string()];
+            let local = mapping.local_remap_args(&args, Path::new("/home/u/ws"));
+            local.iter().filter(|a| *a != "--remap-path-prefix").cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(local_remaps("/__shardc__/ws="), ["/home/u/ws=", "/home/u/ws="]);
+        assert_eq!(
+            local_remaps("/__shardc__/src=testing"),
+            ["/home/u/ws=testing", "/home/u/ws/testing=testing"]
         );
     }
 

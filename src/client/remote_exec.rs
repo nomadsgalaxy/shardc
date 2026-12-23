@@ -345,6 +345,8 @@ pub(crate) struct EmittedPipelinedMetadata {
     pub(crate) rel_path: PathBuf,
     pub(crate) digest: String,
     pub(crate) rewritten_artifact_path: String,
+    /// See [`PathMapping::local_remap_args`].
+    pub(crate) local_remap_args: Vec<String>,
 }
 
 pub(crate) fn strip_emitted_metadata_json_line(
@@ -371,6 +373,8 @@ pub(crate) fn strip_emitted_metadata_json_line(
 pub(crate) fn handle_pipelined_metadata(
     delivery: PipelinedMetadataDelivery,
     mapping: &PathMapping,
+    normalized_args: &[String],
+    cwd: &Path,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
     dag_native_libs: &[NativeLibSpec],
@@ -465,6 +469,7 @@ pub(crate) fn handle_pipelined_metadata(
         rel_path,
         digest: delivery.digest,
         rewritten_artifact_path,
+        local_remap_args: mapping.local_remap_args(normalized_args, cwd),
     })
 }
 
@@ -669,6 +674,18 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
     }
     if result.embeds_canonical_src_path && reject_canonical_src_path_leak {
         return Err(MaterializeError::CanonicalSrcPathLeak);
+    }
+
+    // A retry on another worker can end in different metadata than the first worker delivered early.
+    // Dependents may be compiled against that already, so it cannot be replaced here.
+    if let Some(pm) = pipelined_emitted
+        && staged
+            .iter()
+            .any(|entry| entry.rel_path == pm.rel_path && entry.digest != pm.digest)
+    {
+        return Err(MaterializeError::Other(anyhow::anyhow!(
+            "remote metadata differs from the metadata delivered earlier"
+        )));
     }
 
     let _taint_lock = if let (Some(taint), Some(pm)) = (shadow_taint_record, pipelined_emitted) {
