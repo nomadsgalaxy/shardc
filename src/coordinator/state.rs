@@ -642,6 +642,8 @@ struct WorkerSessionEntry {
     max_job_memory_bytes: u64,
     /// Memory budget from `coordinator.worker_memory_mb`; 0 = not limited.
     memory_budget_mb: u64,
+    /// From `coordinator.no_wait_workers`.
+    no_wait: bool,
     /// Expected peak of one codegen piece, from `coordinator.codegen_piece_memory_mb`.
     codegen_piece_memory_mb: u64,
     /// Expected peak of each active job, held until it finishes.
@@ -713,7 +715,15 @@ fn expected_job_memory_mb(config: &CoordinatorConfig, req: &ExecuteRequest) -> u
 
 /// Whether the job could ever run here, with the worker otherwise empty. A draining worker with a
 /// budget doesn't count: a job that only fits there should compile locally, not wait for it.
+/// The same goes for a full worker that nothing waits for.
 fn worker_memory_could_fit(w: &WorkerSessionEntry, job_mb: u64) -> bool {
+    if w.no_wait {
+        // Borrowed extra slots come back as soon as a job asks, so they don't make a worker full.
+        let running = w.active_jobs.len() + w.active_bitcode_tasks.len();
+        return !w.draining
+            && running < w.max_concurrent_jobs as usize
+            && worker_memory_fits_now(w, job_mb);
+    }
     w.memory_budget_mb == 0 || (!w.draining && job_mb <= w.memory_budget_mb)
 }
 
@@ -2230,6 +2240,7 @@ impl CoordinatorState {
                 max_concurrent_jobs: reg.max_concurrent_jobs.max(1),
                 max_job_memory_bytes: reg.max_job_memory_bytes,
                 memory_budget_mb,
+                no_wait: self.config.no_wait_workers.contains(&reg.worker_id),
                 codegen_piece_memory_mb: self.config.codegen_piece_memory_mb,
                 reserved_memory_mb: HashMap::new(),
                 toolchains: reg.toolchains,
@@ -4432,6 +4443,42 @@ impl CoordinatorState {
             worker_tx,
             done_rx,
         })
+    }
+
+    /// Whether a codegen piece that found no free worker should compile on the worker that made it.
+    /// Yes when it fits that worker's budget, where it stays reserved until the whole job is done, or
+    /// when no other worker could ever take it. Otherwise it's better to wait for another worker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn keep_bitcode_cgu_on_parent(
+        &self,
+        parent_job_id: &str,
+        shard0_worker_id: &str,
+        exclude_worker_id: Option<&str>,
+        commit_hash: &str,
+        llvm_version: &str,
+        target_arch: &str,
+        access: &DispatchAccess,
+    ) -> bool {
+        let piece_mb = self.config.codegen_piece_memory_mb;
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let another_could = inner.workers.values().any(|w| {
+            !w.draining
+                && w.worker_id != shard0_worker_id
+                && exclude_worker_id != Some(w.worker_id.as_str())
+                && (w.memory_budget_mb == 0 || piece_mb <= w.memory_budget_mb)
+                && worker_matches_access(w, access)
+                && worker_matches_bitcode_cgu(w, commit_hash, llvm_version, target_arch)
+        });
+        let Some(parent) = inner.workers.get_mut(shard0_worker_id) else {
+            return true;
+        };
+        if !worker_memory_fits_now(parent, piece_mb) {
+            return !another_could;
+        }
+        if let Some(reserved) = parent.reserved_memory_mb.get_mut(parent_job_id) {
+            *reserved += piece_mb;
+        }
+        true
     }
 
     pub fn finish_bitcode_cgu_task(
@@ -9202,6 +9249,120 @@ mod tests {
         assert!(matches!(try_big(Some(&waiter)), AssignDecision::Assigned(_)));
     }
 
+    #[tokio::test]
+    async fn nothing_waits_for_a_no_wait_worker_that_is_full() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.worker_memory_mb = [("own".into(), 3000), ("other".into(), 2500)].into();
+        cfg.coordinator.no_wait_workers = vec!["own".to_string()];
+        cfg.coordinator.crate_memory_mb = [("big".into(), 2000)].into();
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let mut big = sharding_request();
+        big.normalized_args = vec!["--crate-name".to_string(), "big".to_string()];
+        let try_big = |w: Option<&QueueWaiterGuard>| {
+            state.try_assign_job_for_waiter(&big, None, w, true)
+        };
+        let woken = async |w: &QueueWaiterGuard| {
+            tokio::time::timeout(Duration::from_millis(50), w.notified_owned()).await.is_ok()
+        };
+        let _own = register_test_worker(&state, "own", 8, 8, 9.0, true);
+        // It's used while it has room, and full means compile locally at once.
+        let AssignDecision::Assigned(on_own) = try_big(None) else {
+            panic!("own has room");
+        };
+        assert!(matches!(try_big(None), AssignDecision::NoEligibleWorker { .. }));
+        // Another worker that is online but full is still worth waiting for.
+        let (session, _rx) = register_test_worker(&state, "other", 8, 8, 1.0, true);
+        let AssignDecision::Assigned(on_other) = try_big(None) else {
+            panic!("other has room");
+        };
+        assert_eq!(on_other.worker_id, "other");
+        let waiter = state.register_queue_waiter(&big, None);
+        assert!(matches!(try_big(Some(&waiter)), AssignDecision::Busy));
+        assert!(!woken(&waiter).await);
+        // Until it leaves, while the own one is still full.
+        state.unregister_worker_session("other", session);
+        assert!(woken(&waiter).await);
+        assert!(matches!(try_big(Some(&waiter)), AssignDecision::NoEligibleWorker { .. }));
+        // A job waiting for the other worker takes the own one when that gets room first.
+        let (_session, _rx) = register_test_worker(&state, "other", 8, 8, 1.0, true);
+        assert!(matches!(try_big(None), AssignDecision::Assigned(_)));
+        let waiter = state.register_queue_waiter(&big, None);
+        assert!(matches!(try_big(Some(&waiter)), AssignDecision::Busy));
+        state.cancel_job_sync(&on_own.job_id, "test");
+        assert!(woken(&waiter).await);
+        let AssignDecision::Assigned(job) = try_big(Some(&waiter)) else {
+            panic!("own has room again");
+        };
+        assert_eq!(job.worker_id, "own");
+    }
+
+    #[test]
+    fn codegen_pieces_stay_on_their_worker_only_within_its_budget() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.worker_memory_mb = [("w-a".into(), 5500), ("w-b".into(), 1700)].into();
+        cfg.coordinator.crate_memory_mb = [("big".into(), 2000)].into();
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let tc = ToolchainInfo {
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["aarch64".to_string()],
+            ..sharding_toolchain(true)
+        };
+        let register = |id: &str| {
+            let (tx, rx) = mpsc::channel(32);
+            let (shutdown_tx, _) = oneshot::channel();
+            let session = state.alloc_session_id();
+            let reg = WorkerRegister {
+                worker_id: id.to_string(),
+                cpu_cores: 8,
+                max_concurrent_jobs: 8,
+                toolchains: vec![tc.clone()],
+                ..Default::default()
+            };
+            state.register_worker(session, reg, tx, shutdown_tx);
+            (session, rx)
+        };
+        let _a = register("w-a");
+        let (b_session, _b_rx) = register("w-b");
+        let mut big = sharding_request();
+        big.normalized_args = vec!["--crate-name".to_string(), "big".to_string()];
+        let AssignDecision::Assigned(parent) = state.try_assign_job(&big, None) else {
+            panic!("w-a has room");
+        };
+        assert_eq!(parent.worker_id, "w-a");
+        let access = state.legacy_dispatch_access();
+        let keep_without = |failed: Option<&str>| {
+            state.keep_bitcode_cgu_on_parent(
+                &parent.job_id,
+                "w-a",
+                failed,
+                &tc.commit_hash,
+                &tc.llvm_version,
+                "aarch64",
+                &access,
+            )
+        };
+        let keep = || keep_without(None);
+        // 2000 for the crate and two pieces of 1600 fit in 5500. The third one waits for w-b.
+        assert!(keep() && keep());
+        assert!(!keep());
+        // Nor is there anything to wait for when w-b just failed it.
+        assert!(keep_without(Some("w-b")));
+        // With no other worker left there's nothing to wait for.
+        state.unregister_worker_session("w-b", b_session);
+        assert!(keep());
+        // Everything comes back with the job.
+        state.cancel_job_sync(&parent.job_id, "test");
+        assert!(state.inner.lock().unwrap().workers["w-a"].reserved_memory_mb.is_empty());
+    }
+
     #[test]
     fn worker_memory_budget_limits_codegen_pieces() {
         let dir = TempDir::new().unwrap();
@@ -10594,6 +10755,7 @@ mod tests {
                 max_concurrent_jobs: 8,
                 max_job_memory_bytes: 0,
                 memory_budget_mb: 0,
+                no_wait: false,
                 codegen_piece_memory_mb: 0,
                 reserved_memory_mb: HashMap::new(),
                 active_jobs: HashSet::new(),

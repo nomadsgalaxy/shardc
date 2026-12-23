@@ -312,6 +312,9 @@ pub struct CoordinatorConfig {
     pub codegen_piece_memory_mb: u64,
     /// Memory budget (MB) per worker id. A worker without an entry isn't limited.
     pub worker_memory_mb: BTreeMap<String, u64>,
+    /// Workers that take a job when they have room, but that no job waits for. Meant for a worker on
+    /// the machine the builds start on, where compiling locally right away is just as good.
+    pub no_wait_workers: Vec<String>,
     /// Expected peak (MB) per crate: `name`, or `name:test` / `name:clippy` for that kind of compile only.
     pub crate_memory_mb: BTreeMap<String, u64>,
 }
@@ -380,6 +383,7 @@ impl Default for CoordinatorConfig {
             min_client_version: None,
             default_job_memory_mb: 512,
             codegen_piece_memory_mb: 1600,
+            no_wait_workers: Vec::new(),
             worker_memory_mb: BTreeMap::new(),
             crate_memory_mb: BTreeMap::new(),
         }

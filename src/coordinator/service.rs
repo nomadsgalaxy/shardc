@@ -106,6 +106,9 @@ use crate::transport::extract_principal;
 use crate::worker::codegen_plugin::is_safe_filename;
 
 const BITCODE_CGU_TASK_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a codegen piece waits for another worker when its own has no room. rustc is gone and its memory free
+/// again well before this, so waiting longer only costs time.
+const BITCODE_CGU_MAX_WAIT: Duration = Duration::from_secs(60);
 
 struct TaskAbortGuard(tokio::task::JoinHandle<()>);
 
@@ -6391,17 +6394,39 @@ async fn run_bitcode_sharded_attempt(
                     };
 
                     let mut exclude: Option<String> = None;
+                    let wait_until = tokio::time::Instant::now()
+                        + Duration::from_millis(task_state.config.queue_wait_ms)
+                            .min(BITCODE_CGU_MAX_WAIT);
                     for _attempt in 0..2 {
-                        let Some(assigned) = task_state.try_assign_bitcode_cgu_task_with_access(
-                            &task_parent_job_id,
-                            &emit.cgu_id,
-                            &task_shard0_worker_id,
-                            exclude.as_deref(),
-                            &commit_hash,
-                            &llvm_version,
-                            &task_target_arch,
-                            &task_access,
-                        ) else {
+                        // shortcut: asks again every 250 ms, use the wait queue if there are ever hundreds of pieces
+                        let assigned = loop {
+                            let assigned = task_state.try_assign_bitcode_cgu_task_with_access(
+                                &task_parent_job_id,
+                                &emit.cgu_id,
+                                &task_shard0_worker_id,
+                                exclude.as_deref(),
+                                &commit_hash,
+                                &llvm_version,
+                                &task_target_arch,
+                                &task_access,
+                            );
+                            if assigned.is_some()
+                                || tokio::time::Instant::now() >= wait_until
+                                || task_state.keep_bitcode_cgu_on_parent(
+                                    &task_parent_job_id,
+                                    &task_shard0_worker_id,
+                                    exclude.as_deref(),
+                                    &commit_hash,
+                                    &llvm_version,
+                                    &task_target_arch,
+                                    &task_access,
+                                )
+                            {
+                                break assigned;
+                            }
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        };
+                        let Some(assigned) = assigned else {
                             break;
                         };
                         let task_id = assigned.task_id;
