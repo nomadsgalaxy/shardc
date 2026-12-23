@@ -2979,6 +2979,15 @@ impl CoordinatorState {
         installs
     }
 
+    /// Gives every worker back the time in which this process did not run or could not read
+    /// heartbeats: they are still queued, and an expiry check would run ahead of them.
+    pub fn extend_worker_leases(&self, stall: Duration, now: Instant) {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        for worker in inner.workers.values_mut() {
+            worker.last_heartbeat = (worker.last_heartbeat + stall).min(now);
+        }
+    }
+
     pub fn expire_stale_workers(&self, now: Instant) -> Vec<String> {
         let lease_ttl = Duration::from_secs(self.config.lease_ttl_secs.max(1));
         let (
@@ -8922,6 +8931,27 @@ mod tests {
             s_cap,
             &budget_ok.shards[0].job_id,
             JobEvent::Failed("cleanup".to_string()),
+        );
+    }
+
+    #[test]
+    fn a_coordinator_stall_does_not_expire_workers_but_silence_does() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.lease_ttl_secs = 20;
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let (_s, _rx) = register_test_worker(&state, "w", 4, 4, 10.0, true);
+        let registered = state.inner.lock().unwrap().workers["w"].last_heartbeat;
+
+        let after_stall = registered + Duration::from_secs(36);
+        state.extend_worker_leases(Duration::from_secs(35), after_stall);
+        assert!(state.expire_stale_workers(after_stall).is_empty());
+        assert_eq!(
+            state.expire_stale_workers(after_stall + Duration::from_secs(20)),
+            vec!["w".to_string()]
         );
     }
 

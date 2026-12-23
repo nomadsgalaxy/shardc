@@ -10955,9 +10955,19 @@ where
         interval.tick().await;
         let mut last_maintenance = Instant::now();
         let mut last_builds_prune = Instant::now();
+        let mut last_tick = Instant::now();
         loop {
             interval.tick().await;
             let now = Instant::now();
+            let stall = now.duration_since(last_tick).saturating_sub(reaper_interval);
+            last_tick = now;
+            if stall > reaper_interval * 2 {
+                tracing::warn!(
+                    stall_ms = stall.as_millis() as u64,
+                    "coordinator stalled; extending worker leases by that time"
+                );
+                reaper_state.extend_worker_leases(stall, now);
+            }
             let evicted = reaper_state.expire_stale_workers(now);
             if !evicted.is_empty() {
                 tracing::warn!(?evicted, "evicted workers with expired heartbeat leases");
