@@ -128,6 +128,30 @@ pub fn scan_file_for_canonical_path_leaks(
     scan_reader(&reader, needles)
 }
 
+/// Finds `<job id>/{src,ws,out}` in crate metadata: the folder a worker without a mount namespace compiled in.
+///
+/// The worker's own scan covers code and data sections. A `pub const` made from `env!("CARGO_MANIFEST_DIR")` that
+/// its crate never uses is only in the metadata, and becomes a dead path in whichever crate reads it later.
+/// Source file names are no match, they're remapped.
+pub fn scan_metadata_for_worker_job_paths(metadata: &[u8]) -> CanonicalPathLeaks {
+    let mut leaks = CanonicalPathLeaks::default();
+    for slash in (37..metadata.len()).filter(|&i| metadata[i] == b'/') {
+        let tail = &metadata[slash + 1..];
+        let src = tail.starts_with(b"src") || tail.starts_with(b"ws");
+        let out = tail.starts_with(b"out");
+        if (src || out)
+            && metadata[slash - 37] == b'/'
+            && uuid::Uuid::try_parse_ascii(&metadata[slash - 36..slash]).is_ok()
+        {
+            leaks.merge(CanonicalPathLeaks {
+                embeds_src: src,
+                embeds_out: out,
+            });
+        }
+    }
+    leaks
+}
+
 trait RandomRead {
     fn len(&self) -> u64;
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> bool;
@@ -1004,6 +1028,22 @@ mod tests {
         if body.len() & 1 == 1 {
             archive.push(b'\n');
         }
+    }
+
+    #[test]
+    fn metadata_scan_finds_worker_job_paths_only() {
+        let job = "/data/worker/work/2ad8b36a-b3df-432f-bdce-ef4678d068d8";
+        let scan = |text: String| scan_metadata_for_worker_job_paths(text.as_bytes());
+        let src = CanonicalPathLeaks {
+            embeds_src: true,
+            embeds_out: false,
+        };
+        assert_eq!(scan(format!("rust\0{job}/ws/crates/a/../b.step\0")), src);
+        assert_eq!(scan(format!("{job}/src")), src);
+        assert!(scan(format!("{job}/out/gen.rs")).embeds_out);
+        assert!(scan(format!("{job}/out {job}/src")).both());
+        assert!(!scan(format!("{job}/tmp /home/me/src/lib.rs crates/a/src/lib.rs")).any());
+        assert!(!scan("/src".to_string()).any());
     }
 
     #[test]

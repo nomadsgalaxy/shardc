@@ -382,6 +382,12 @@ pub(crate) fn handle_pipelined_metadata(
     shadow_taint_record: Option<&ShadowTaintRecord>,
     stream_stdio: bool,
 ) -> Option<EmittedPipelinedMetadata> {
+    // Not delivered early, so the finished result can still be refused for it.
+    if !delivery.is_stub
+        && crate::path_leak::scan_metadata_for_worker_job_paths(&delivery.data).any()
+    {
+        return None;
+    }
     let rel_path = mapping.remap_emit_rel_path(&validate_output_rel_path(&delivery.rel_path).ok()?);
     let rewritten_line = rewrite_stderr(&delivery.json_artifact_line, mapping);
     let val = serde_json::from_slice::<serde_json::Value>(rewritten_line.trim_ascii()).ok()?;
@@ -669,10 +675,28 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
         });
     }
 
-    if result.embeds_canonical_out_path && reject_canonical_out_path_leak {
+    let mut leaks = crate::path_leak::CanonicalPathLeaks {
+        embeds_src: result.embeds_canonical_src_path,
+        embeds_out: result.embeds_canonical_out_path,
+    };
+    // Also on a cache hit: the action key has no real path in it, so every checkout gets the same entry.
+    // shortcut: metadata delivered as a stub isn't here to scan, matters once thin targets use workers without mounts
+    for entry in staged.iter().filter(|e| e.kind == ArtifactKind::Rmeta) {
+        leaks.merge(match &entry.content {
+            StagedContent::Real { data, .. } => {
+                crate::path_leak::scan_metadata_for_worker_job_paths(data)
+            }
+            StagedContent::StagedFile { path, .. } => {
+                let data = fs::read(path).map_err(|e| MaterializeError::Other(e.into()))?;
+                crate::path_leak::scan_metadata_for_worker_job_paths(&data)
+            }
+            StagedContent::Stub(_) | StagedContent::ExecStub(_) => Default::default(),
+        });
+    }
+    if leaks.embeds_out && reject_canonical_out_path_leak {
         return Err(MaterializeError::CanonicalOutPathLeak);
     }
-    if result.embeds_canonical_src_path && reject_canonical_src_path_leak {
+    if leaks.embeds_src && reject_canonical_src_path_leak {
         return Err(MaterializeError::CanonicalSrcPathLeak);
     }
 

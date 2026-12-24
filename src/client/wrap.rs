@@ -13711,6 +13711,48 @@ mod tests {
         assert!(matches!(res_src, Err(MaterializeError::CanonicalSrcPathLeak)));
         assert!(!emit_root.join("libleak.rlib").exists());
 
+        // A path that is only in the metadata: the worker reports nothing, the client has to find it.
+        let rmeta_bytes =
+            b"rust\0/w/work/2ad8b36a-b3df-432f-bdce-ef4678d068d8/ws/a/../b.step".to_vec();
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+        let mut metadata_only = make_result(&dep_plain_digest, dep_plain.len(), false, false);
+        metadata_only.outputs.push(OutputFile {
+            rel_path: "libleak.rmeta".to_string(),
+            digest: rmeta_digest.clone(),
+            size_bytes: rmeta_bytes.len() as u64,
+            is_executable: false,
+        });
+        let staged_rmeta = tmp.path().join("staged.rmeta");
+        fs::write(&staged_rmeta, &rmeta_bytes).unwrap();
+        let mut blobs_with_rmeta = blobs.clone();
+        blobs_with_rmeta.insert(rmeta_digest.clone(), rmeta_bytes);
+        for (blobs, staged) in [
+            (&blobs_with_rmeta, HashMap::new()),
+            (&blobs, HashMap::from([(rmeta_digest, staged_rmeta)])),
+        ] {
+            let res = materialize_remote_outputs(
+                &metadata_only,
+                blobs,
+                &staged,
+                &mapping,
+                &client_env,
+                &dag_store,
+                &[],
+                None,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                &[],
+                None,
+                None,
+            );
+            assert!(matches!(res, Err(MaterializeError::CanonicalSrcPathLeak)));
+            assert!(!emit_root.join("libleak.rmeta").exists());
+        }
+
         // 2. try_finalize_remote maps CanonicalOutPathLeak and CanonicalSrcPathLeak accurately.
         let out_finalize = try_finalize_remote(
             Ok(RemoteDaemonOutcome::Completed {
