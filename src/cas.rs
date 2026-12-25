@@ -363,7 +363,7 @@ impl CasStore {
             Ok::<_, CasError>(found)
         };
         let parts: Vec<Result<Vec<_>, CasError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads).map(|_| scope.spawn(&scan)).collect();
+            let handles: Vec<_> = (0..threads).map(|_| scope.spawn(scan)).collect();
             handles
                 .into_iter()
                 .map(|h| h.join().expect("cas scan thread panicked"))
