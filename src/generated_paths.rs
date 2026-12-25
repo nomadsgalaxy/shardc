@@ -93,7 +93,10 @@ pub fn portable_out_dir(out_dir: &Path, src_root: &Path) -> io::Result<Option<Pa
         if file_type.is_dir() {
             fs::create_dir(&to)?;
         } else if file_type.is_symlink() {
+            #[cfg(unix)]
             std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            #[cfg(not(unix))]
+            fs::copy(&from, &to)?;
         } else if let Some((_, text)) = changed.iter().find(|(path, _)| *path == from) {
             fs::write(&to, text)?;
         } else {

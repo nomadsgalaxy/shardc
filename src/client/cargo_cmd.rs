@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,13 +14,30 @@ use crate::client::daemon::DaemonClient;
 use crate::client::hydrate::{
     HYDRATION_RUN_ID_ENV, format_cargo_hydration_summary_line, load_hydration_why_report,
 };
-use crate::config::Config;
+use crate::config::{ClientConfig, Config, SplitDebuginfoMode, ThinLtoCodegenUnits, ThinLtoScope};
 use crate::proto::ClusterStatus;
 
 const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+const PREFLIGHT_STUB_SWEEP_TIMEOUT: Duration = Duration::from_secs(5);
+const BUILD_MISSING_STUBS_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
+const FINISH_BUILD_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CARGO_SHIM_ACTIVE_ENV: &str = "SHARDC_CARGO_SHIM_ACTIVE";
 pub(crate) const CLIENT_DESIRED_NOFILE_LIMIT: u64 = 65_536;
+pub(crate) const DISABLE_STUB_SWEEP_ENV: &str = "SHARDC_DISABLE_STUB_SWEEP";
+pub(crate) const DISABLE_STUB_RETRY_ENV: &str = "SHARDC_DISABLE_STUB_RETRY";
+pub(crate) const THINLTO_SCOPE_MARKER_FILE: &str = ".shardc-thinlto-scope";
+pub(crate) const SPLIT_DEBUGINFO_MARKER_FILE: &str = ".shardc-split-debuginfo";
+
+fn parse_env_flag(name: &str, val: Option<&str>) -> bool {
+    val.and_then(|v| crate::config::parse_env_bool(name, v.trim()).ok())
+        .unwrap_or(false)
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    let val = std::env::var(name).ok();
+    parse_env_flag(name, val.as_deref())
+}
 
 /// Best-effort raises the current process's soft `RLIMIT_NOFILE` up to `desired`
 /// (clamped to the hard limit `rlim_max`), preserving `rlim_max`.
@@ -225,7 +241,8 @@ fn is_executable_file(p: &Path) -> bool {
 }
 
 fn is_competing_wrapper_name(name: &str) -> bool {
-    matches!(name, "kache" | "kache.exe" | "sccache" | "sccache.exe")
+    let stem = crate::platform::strip_exe_suffix(name);
+    stem.eq_ignore_ascii_case("kache") || stem.eq_ignore_ascii_case("sccache")
 }
 
 fn path_in_kache_shim_dir(path: &Path) -> bool {
@@ -259,7 +276,7 @@ fn path_matches_competing_wrapper(path: &Path) -> bool {
 /// Returns true if `path` is a known competing compiler/cargo wrapper shim (e.g. `kache` or
 /// `sccache`, including symlinks resolving to `kache`/`sccache` or paths inside
 /// `.../kache/shims*` or `/usr/lib/kache/`).
-pub(crate) fn is_competing_wrapper_path(path: &Path) -> bool {
+pub fn is_competing_wrapper_path(path: &Path) -> bool {
     if path.as_os_str().is_empty() {
         return false;
     }
@@ -295,7 +312,10 @@ pub(crate) fn is_competing_wrapper_command(value: &str) -> bool {
 
 fn is_self_or_shim(candidate: &Path, self_exe: &Path, self_exe_canon: &Path) -> bool {
     candidate == self_exe
-        || std::fs::canonicalize(candidate).ok().as_deref() == Some(self_exe_canon)
+        || crate::platform::canonicalize_clean(candidate).ok().as_deref() == Some(self_exe_canon)
+        || (cfg!(not(unix))
+            && (crate::platform::files_match_by_identity_or_hash(candidate, self_exe)
+                || crate::platform::is_likely_shardc_binary(candidate)))
 }
 
 fn try_cargo_in_dir(
@@ -311,7 +331,7 @@ fn try_cargo_in_dir(
     } else {
         dir.to_path_buf()
     };
-    let cand = lexical_normalize(&base.join("cargo"));
+    let cand = lexical_normalize(&base.join(crate::platform::exe_name("cargo")));
     if is_executable_file(&cand)
         && !is_self_or_shim(&cand, self_exe, self_exe_canon)
         && !is_competing_wrapper_path(&cand)
@@ -334,7 +354,7 @@ pub fn resolve_real_cargo_with_env(
     home_env: Option<&OsStr>,
 ) -> anyhow::Result<PathBuf> {
     let self_exe_canon =
-        std::fs::canonicalize(self_exe).unwrap_or_else(|_| lexical_normalize(self_exe));
+        crate::platform::canonicalize_clean(self_exe).unwrap_or_else(|_| lexical_normalize(self_exe));
     if let Some(pv) = path_env.filter(|s| !s.is_empty()) {
         for dir in std::env::split_paths(pv) {
             if let Some(cand) = try_cargo_in_dir(&dir, cwd, self_exe, &self_exe_canon) {
@@ -365,7 +385,9 @@ pub fn resolve_real_cargo(cwd: &Path) -> anyhow::Result<PathBuf> {
     let self_exe = std::env::current_exe().context("failed to locate current executable")?;
     let path_env = std::env::var_os("PATH");
     let cargo_home_env = std::env::var_os("CARGO_HOME");
-    let home_env = std::env::var_os("HOME");
+    let home_env = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
     resolve_real_cargo_with_env(
         cwd,
         &self_exe,
@@ -384,9 +406,10 @@ pub fn ensure_cargo_shim_symlink(shim_dir: &Path, target_exe: &Path) -> anyhow::
             shim_dir.display()
         )
     })?;
-    let canon_target =
-        std::fs::canonicalize(target_exe).unwrap_or_else(|_| lexical_normalize(target_exe));
-    install_wrapper_symlink(shim_dir, &canon_target, "cargo")
+    let canon_target = crate::platform::canonicalize_clean(target_exe)
+        .unwrap_or_else(|_| lexical_normalize(target_exe));
+    let cargo_name = crate::platform::exe_name("cargo");
+    install_wrapper_symlink(shim_dir, &canon_target, &cargo_name)
 }
 
 /// Synchronously replaces the current process (Unix `CommandExt::exec`) with the real `cargo`,
@@ -418,9 +441,7 @@ pub fn exec_real_cargo_passthrough(args: &[String], cwd: &Path) -> anyhow::Resul
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
+    crate::platform::exit_code_from_status(&status)
 }
 
 /// Returns `true` when `args` (before `--`) explicitly specify `-j` / `--jobs`.
@@ -469,6 +490,44 @@ pub fn compute_cargo_build_jobs(
                 .min(max_cargo_jobs)
                 .max(1),
         )
+    } else {
+        None
+    }
+}
+
+/// Resolves the effective `max_cargo_jobs` ceiling: honors an explicit user
+/// override (`Some(n)`, clamped to `>= 1`), or defaults to `local_cores * 8`
+/// clamped to `16..=128` so high-core remote bursts do not fork-bomb local
+/// `build.rs` scripts (`NUM_JOBS`) on thin clients.
+pub fn effective_max_cargo_jobs(configured: Option<u32>, local_cores: u32) -> u32 {
+    match configured {
+        Some(n) => n.max(1),
+        None => local_cores.saturating_mul(8).clamp(16, 128),
+    }
+}
+
+/// Returns `CMAKE_BUILD_PARALLEL_LEVEL` when `shardc` amplified `CARGO_BUILD_JOBS`
+/// above `local_cores` and the user did not already set `CMAKE_BUILD_PARALLEL_LEVEL`:
+/// - When `remote_cc_active` is `true` (both C and C++ remote wrappers injected for a
+///   non-cross build with remote clang workers supporting the target), returns
+///   `Some(amplified_jobs)` so CMake builds fan out across the cluster.
+/// - When `remote_cc_active` is `false`, returns `Some(local_cores.max(1))` so local CMake builds
+///   do not fork-bomb thin clients.
+pub fn default_cmake_build_parallel_level(
+    amplified_jobs: u32,
+    local_cores: u32,
+    client_env: &HashMap<String, String>,
+    remote_cc_active: bool,
+) -> Option<u32> {
+    if amplified_jobs > local_cores
+        && crate::client::env::get_env_for_platform(client_env, "CMAKE_BUILD_PARALLEL_LEVEL")
+            .is_none()
+    {
+        if remote_cc_active {
+            Some(amplified_jobs)
+        } else {
+            Some(local_cores.max(1))
+        }
     } else {
         None
     }
@@ -917,15 +976,14 @@ struct CargoMetadataTargetDir {
     target_directory: Option<PathBuf>,
 }
 
-/// Resolves `<target_directory>/shardc` by running `cargo [+toolchain] metadata --no-deps
+/// Resolves Cargo's `target_directory` by running `cargo [+toolchain] metadata --no-deps
 /// --format-version 1 [--manifest-path <p>]` with a 5-second timeout.
 /// MUST explicitly neutralize `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
 /// `CARGO_BUILD_RUSTC_WRAPPER`, and `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` (setting to `""`)
 /// and set `.stdin(Stdio::null()).kill_on_drop(true)` so inherited parent wrapper env vars or
 /// global Cargo config cannot interfere with metadata probing.
 /// Returns `None` outside a Cargo project or on error.
-/// If `target_directory` already ends with component `"shardc"`, returns it as-is.
-pub async fn resolve_cargo_thin_target_dir(
+pub(crate) async fn resolve_cargo_metadata_target_dir(
     cwd: &Path,
     manifest_path: Option<&Path>,
     plus_toolchain: Option<&str>,
@@ -964,31 +1022,417 @@ pub async fn resolve_cargo_thin_target_dir(
     }
 
     let meta: CargoMetadataTargetDir = serde_json::from_slice(&output.stdout).ok()?;
-    let target_dir = meta
-        .target_directory
-        .filter(|p| !p.as_os_str().is_empty())?;
-    if target_dir.components().next_back() == Some(Component::Normal(OsStr::new("shardc"))) {
-        Some(target_dir)
+    meta.target_directory
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+fn is_managed_target_subdir(name: &str) -> bool {
+    let name = name.strip_suffix("-nosd").unwrap_or(name);
+    matches!(
+        name,
+        "shardc" | "shardc-full" | "shardc-full-libs" | "shardc-ws" | "shardc-wsl" | "shardc-al"
+    ) || name.starts_with("shardc-full-")
+        || name.starts_with("shardc-ws-")
+        || name.starts_with("shardc-wsl-")
+        || name.starts_with("shardc-al-")
+        || name.starts_with("shardc-cgu")
+}
+
+fn apply_target_dir_subdir(target_dir: PathBuf, subdir: &str) -> PathBuf {
+    if target_dir.components().next_back() == Some(Component::Normal(OsStr::new(subdir))) {
+        target_dir
+    } else if matches!(
+        target_dir.components().next_back(),
+        Some(Component::Normal(n)) if n.to_str().is_some_and(is_managed_target_subdir)
+    ) {
+        target_dir.with_file_name(subdir)
     } else {
-        Some(target_dir.join("shardc"))
+        target_dir.join(subdir)
     }
 }
 
-fn install_wrapper_symlink(
+/// Resolves `<target_directory>/<subdir>` (or sibling `<target_directory>/../<subdir>` when
+/// `target_directory` already ends in a managed `shardc*` subdir), returning `target_directory`
+/// as-is if it already ends with `subdir`.
+pub(crate) async fn resolve_cargo_target_dir_with_subdir(
+    cwd: &Path,
+    manifest_path: Option<&Path>,
+    plus_toolchain: Option<&str>,
+    subdir: &str,
+) -> Option<PathBuf> {
+    let target_dir =
+        resolve_cargo_metadata_target_dir(cwd, manifest_path, plus_toolchain).await?;
+    Some(apply_target_dir_subdir(target_dir, subdir))
+}
+
+/// Resolves `<target_directory>/shardc` by running `cargo [+toolchain] metadata --no-deps
+/// --format-version 1 [--manifest-path <p>]` with a 5-second timeout.
+/// Returns `None` outside a Cargo project or on error.
+/// If `target_directory` already ends with component `"shardc"`, returns it as-is.
+pub async fn resolve_cargo_thin_target_dir(
+    cwd: &Path,
+    manifest_path: Option<&Path>,
+    plus_toolchain: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_cargo_target_dir_with_subdir(cwd, manifest_path, plus_toolchain, "shardc").await
+}
+
+/// Returns the managed default target subdirectory name for `client`:
+/// - `ThinLtoScope::WorkspaceLibs` -> `"shardc"` (or `"shardc-wsl-<8hex>"` with allowlist)
+/// - `ThinLtoScope::FullLibs` -> `"shardc-full-libs"`
+/// - `ThinLtoScope::Full` -> `"shardc-full"`
+/// - `ThinLtoScope::Workspace` -> `"shardc-ws"` (or `"shardc-ws-<8hex>"` with allowlist)
+/// - `ThinLtoScope::Allowlist` -> `"shardc-al"` (or `"shardc-al-<8hex>"` with allowlist)
+/// Appends `"-cguoff"` when `client.thinlto_codegen_units` is `Off`, `"-cgu<N>"` when
+/// `Fixed(N)`, and appends `"-nosd"` on Linux when `client.split_debuginfo == SplitDebuginfoMode::Off`.
+pub(crate) fn thinlto_scope_target_subdir(client: &ClientConfig) -> String {
+    let fp = client.thinlto_scope_fingerprint();
+    let scope_fp = match client.thinlto_codegen_units {
+        ThinLtoCodegenUnits::Auto => fp.as_str(),
+        ThinLtoCodegenUnits::Off => fp.strip_suffix(":cgu-off").unwrap_or(fp.as_str()),
+        ThinLtoCodegenUnits::Fixed(cgu) => fp
+            .strip_suffix(&format!(":cgu{cgu}"))
+            .unwrap_or(fp.as_str()),
+    };
+    let base = match client.thinlto_scope {
+        ThinLtoScope::WorkspaceLibs => {
+            if let Some(hex) = scope_fp.strip_prefix("workspace-libs:") {
+                format!("shardc-wsl-{hex}")
+            } else {
+                "shardc".to_string()
+            }
+        }
+        ThinLtoScope::FullLibs => "shardc-full-libs".to_string(),
+        ThinLtoScope::Full => "shardc-full".to_string(),
+        ThinLtoScope::Workspace => {
+            if let Some(hex) = scope_fp.strip_prefix("workspace:") {
+                format!("shardc-ws-{hex}")
+            } else {
+                "shardc-ws".to_string()
+            }
+        }
+        ThinLtoScope::Allowlist => {
+            if let Some(hex) = scope_fp.strip_prefix("allowlist:") {
+                format!("shardc-al-{hex}")
+            } else {
+                "shardc-al".to_string()
+            }
+        }
+    };
+    let with_cgu = match client.thinlto_codegen_units {
+        ThinLtoCodegenUnits::Auto => base,
+        ThinLtoCodegenUnits::Off => format!("{base}-cguoff"),
+        ThinLtoCodegenUnits::Fixed(cgu) => format!("{base}-cgu{cgu}"),
+    };
+    if cfg!(target_os = "linux") && client.split_debuginfo == SplitDebuginfoMode::Off {
+        format!("{with_cgu}-nosd")
+    } else {
+        with_cgu
+    }
+}
+
+fn deps_dir_has_rust_lib_artifacts(deps_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(deps_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && matches!(
+                path.extension().and_then(OsStr::to_str),
+                Some("rlib" | "rmeta")
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `target_dir` already contains compiled Rust library artifacts (`.rlib` or
+/// `.rmeta` files) inside any `<target_dir>/<profile>/deps/` or
+/// `<target_dir>/<triple>/<profile>/deps/` directory (handles arbitrary custom Cargo profiles
+/// and does NOT false-positive on empty `<profile>/deps/` dirs created by Cargo before spawning
+/// the first `RUSTC_WRAPPER` process).
+pub(crate) fn has_existing_cargo_build_artifacts(target_dir: &Path) -> bool {
+    let Ok(top_entries) = std::fs::read_dir(target_dir) else {
+        return false;
+    };
+    for entry1 in top_entries.flatten() {
+        let p1 = entry1.path();
+        if !p1.is_dir() {
+            continue;
+        }
+        if deps_dir_has_rust_lib_artifacts(&p1.join("deps")) {
+            return true;
+        }
+        if p1.join("CACHEDIR.TAG").is_file()
+            || p1.join(".rustc_info.json").is_file()
+            || p1.join(THINLTO_SCOPE_MARKER_FILE).is_file()
+            || p1.join(SPLIT_DEBUGINFO_MARKER_FILE).is_file()
+            || p1
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_managed_target_subdir)
+        {
+            continue;
+        }
+        let Ok(sub_entries) = std::fs::read_dir(&p1) else {
+            continue;
+        };
+        for entry2 in sub_entries.flatten() {
+            let p2 = entry2.path();
+            if p2.is_dir() && deps_dir_has_rust_lib_artifacts(&p2.join("deps")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn thinlto_scope_mismatch_error(
+    target_dir: &Path,
+    existing_fp: &str,
+    expected_fp: &str,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "target directory `{}` was previously built with thinlto scope {:?}, \
+         cannot build with scope {:?} without risking stale LTO/non-LTO `.rlib` artifacts; \
+         use a distinct `--target-dir` (or `CARGO_TARGET_DIR`) or run `cargo clean`",
+        target_dir.display(),
+        existing_fp,
+        expected_fp,
+    )
+}
+
+fn is_hard_link_unsupported_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EPERM | libc::ENOTSUP | libc::ENOSYS)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(1) {
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn split_debuginfo_mismatch_error(
+    target_dir: &Path,
+    existing: &str,
+    expected_value: &str,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "target directory {} has {SPLIT_DEBUGINFO_MARKER_FILE}={existing:?}, which conflicts with current split-debuginfo={expected_value:?}; pass --target-dir <new-dir> or run cargo clean",
+        target_dir.display(),
+    )
+}
+
+fn check_or_write_marker_atomically(
+    target_dir: &Path,
+    marker_file: &str,
+    marker_label: &str,
+    expected_value: &str,
+    reject_unmarked_default: Option<&str>,
+    mismatch_err: fn(&Path, &str, &str) -> anyhow::Error,
+) -> anyhow::Result<()> {
+    let marker = target_dir.join(marker_file);
+    match std::fs::read_to_string(&marker) {
+        Ok(existing) => {
+            let existing_val = existing.trim();
+            if existing_val == expected_value {
+                return Ok(());
+            }
+            return Err(mismatch_err(target_dir, existing_val, expected_value));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to read {marker_label} `{}`", marker.display())
+            });
+        }
+    }
+
+    if let Some(default_val) = reject_unmarked_default
+        && expected_value != default_val
+        && has_existing_cargo_build_artifacts(target_dir)
+    {
+        return Err(mismatch_err(target_dir, default_val, expected_value));
+    }
+
+    std::fs::create_dir_all(target_dir).with_context(|| {
+        format!(
+            "failed to create target directory `{}` for {marker_label}",
+            target_dir.display()
+        )
+    })?;
+    let tmp = target_dir.join(format!(
+        "{marker_file}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let payload = format!("{expected_value}\n");
+    {
+        let mut file = std::fs::File::create(&tmp).with_context(|| {
+            format!("failed to create temp {marker_label} `{}`", tmp.display())
+        })?;
+        if let Err(err) = file
+            .write_all(payload.as_bytes())
+            .and_then(|()| file.flush())
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| {
+                format!("failed to write temp {marker_label} `{}`", tmp.display())
+            });
+        }
+    }
+
+    match std::fs::hard_link(&tmp, &marker) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            let existing = std::fs::read_to_string(&marker).with_context(|| {
+                format!(
+                    "failed to re-read existing {marker_label} `{}`",
+                    marker.display()
+                )
+            })?;
+            let existing_val = existing.trim();
+            if existing_val == expected_value {
+                Ok(())
+            } else {
+                Err(mismatch_err(target_dir, existing_val, expected_value))
+            }
+        }
+        Err(err) if is_hard_link_unsupported_error(&err) => {
+            let rename_res = std::fs::rename(&tmp, &marker);
+            let _ = std::fs::remove_file(&tmp);
+            rename_res.with_context(|| {
+                format!(
+                    "failed to publish {marker_label} `{}` via rename fallback",
+                    marker.display()
+                )
+            })
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err).with_context(|| {
+                format!("failed to publish {marker_label} `{}`", marker.display())
+            })
+        }
+    }
+}
+
+/// Race-safely validates or initializes `<target_dir>/.shardc-thinlto-scope` for `expected_fp`.
+pub(crate) fn check_or_write_thinlto_scope_marker(
+    target_dir: &Path,
+    expected_fp: &str,
+) -> anyhow::Result<()> {
+    check_or_write_marker_atomically(
+        target_dir,
+        THINLTO_SCOPE_MARKER_FILE,
+        "thinlto-scope marker",
+        expected_fp,
+        Some("full"),
+        thinlto_scope_mismatch_error,
+    )
+}
+
+/// Initializes `<target_dir>/.shardc-thinlto-scope` for the default `WorkspaceLibs` scope
+/// without rejecting unmarked pre-existing Cargo directories.
+pub(crate) fn check_or_write_default_thinlto_scope_marker(
+    target_dir: &Path,
+    expected_fp: &str,
+) -> anyhow::Result<()> {
+    check_or_write_marker_atomically(
+        target_dir,
+        THINLTO_SCOPE_MARKER_FILE,
+        "thinlto-scope marker",
+        expected_fp,
+        None,
+        thinlto_scope_mismatch_error,
+    )
+}
+
+/// Checks or atomically writes `.shardc-split-debuginfo` inside `target_dir` so toggling
+/// `--split-debuginfo` between `auto`/`unpacked` and `off` in the same target directory fails
+/// fast with an actionable remediation message instead of producing mixed stale artifacts.
+/// Only enforces on existing marker mismatch (does NOT reject unmarked pre-existing Cargo
+/// directories so first-time users adopting `shardc --no-thin-target` work seamlessly).
+pub(crate) fn check_or_write_split_debuginfo_marker(
+    target_dir: &Path,
+    expected_value: &str,
+) -> anyhow::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target_dir, expected_value);
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        check_or_write_marker_atomically(
+            target_dir,
+            SPLIT_DEBUGINFO_MARKER_FILE,
+            "split-debuginfo marker",
+            expected_value,
+            None,
+            split_debuginfo_mismatch_error,
+        )
+    }
+}
+
+pub(crate) fn should_skip_thinlto_scope_marker(subcommand: Option<&str>) -> bool {
+    matches!(
+        subcommand,
+        Some(
+            "clean"
+                | "metadata"
+                | "tree"
+                | "fetch"
+                | "update"
+                | "verify-project"
+                | "locate-project"
+                | "pkgid"
+        )
+    )
+}
+
+pub(crate) fn install_wrapper_symlink(
     bin_dir: &Path,
     target_exe: &Path,
     name: &str,
 ) -> anyhow::Result<PathBuf> {
     let link_path = bin_dir.join(name);
+    #[cfg(unix)]
     if std::fs::read_link(&link_path).ok().as_deref() == Some(target_exe) {
         return Ok(link_path);
     }
+    #[cfg(not(unix))]
+    {
+        crate::platform::cleanup_stale_old_files(bin_dir, name);
+        if crate::platform::files_match_by_identity_or_hash(&link_path, target_exe) {
+            return Ok(link_path);
+        }
+    }
 
-    let tmp_path = bin_dir.join(format!(
-        ".{name}.tmp.{}.{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
+    let stem = crate::platform::strip_exe_suffix(name);
+    let tmp_name = if stem.len() < name.len() {
+        format!(".{stem}.tmp.{}.{}.exe", std::process::id(), uuid::Uuid::new_v4())
+    } else {
+        format!(".{name}.tmp.{}.{}", std::process::id(), uuid::Uuid::new_v4())
+    };
+    let tmp_path = bin_dir.join(tmp_name);
+    #[cfg(unix)]
     std::os::unix::fs::symlink(target_exe, &tmp_path).with_context(|| {
         format!(
             "failed to create temporary {name} wrapper symlink {} -> {}",
@@ -996,7 +1440,27 @@ fn install_wrapper_symlink(
             target_exe.display()
         )
     })?;
-    if let Err(err) = std::fs::rename(&tmp_path, &link_path) {
+    #[cfg(not(unix))]
+    if let Err(err) = std::fs::hard_link(target_exe, &tmp_path) {
+        if crate::platform::is_hardlink_fallback_error(&err) {
+            std::fs::copy(target_exe, &tmp_path).with_context(|| {
+                format!(
+                    "failed to copy temporary {name} wrapper {} -> {}",
+                    tmp_path.display(),
+                    target_exe.display()
+                )
+            })?;
+        } else {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to hardlink temporary {name} wrapper {} -> {}",
+                    tmp_path.display(),
+                    target_exe.display()
+                )
+            });
+        }
+    }
+    if let Err(err) = crate::platform::replace_file_with_old_fallback(&tmp_path, &link_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
             format!(
@@ -1009,6 +1473,84 @@ fn install_wrapper_symlink(
     Ok(link_path)
 }
 
+/// Returns true iff `path`'s basename (after stripping `.exe` case-insensitively) is `"shardc"`.
+pub fn is_shardc_binary_basename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc"))
+}
+
+/// Ensures `<bin_dir>/<shardc[.exe]>` points to (or is hardlinked/copied from) `target_exe`,
+/// creating `bin_dir` if needed. Short-circuits if `<bin_dir>/<name>` already canonicalizes to
+/// `canon_target` (preventing self-looping symlinks on Unix). Reused by
+/// `resolve_canonical_shardc_exe_from` and Phase 4 `update.rs`.
+pub fn ensure_canonical_shardc_bin(bin_dir: &Path, target_exe: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(bin_dir).with_context(|| {
+        format!("failed to create client bin directory {}", bin_dir.display())
+    })?;
+    let canon_target = crate::platform::canonicalize_clean(target_exe)
+        .unwrap_or_else(|_| lexical_normalize(target_exe));
+    let name = crate::platform::exe_name("shardc");
+    let dest = bin_dir.join(&name);
+    if crate::platform::canonicalize_clean(&dest).ok().as_deref() == Some(canon_target.as_path()) {
+        return Ok(dest);
+    }
+    install_wrapper_symlink(bin_dir, &canon_target, &name)
+}
+
+/// Windows-resolution algorithm (always compiled so Linux unit tests exercise every branch):
+/// Computes `canon_current = canonicalize_clean(current_exe).unwrap_or_else(|_| lexical_normalize(current_exe))` upfront.
+/// 1. If `is_shardc_binary_basename(&canon_current)`, returns `Ok(canon_current)`.
+/// 2. Checks sibling `../bin/shardc.exe` relative to `canon_current` (`parent().and_then(Path::parent)`)
+///    and returns `canonicalize_clean(&cand).unwrap_or_else(|_| lexical_normalize(&cand))` if `files_match_by_identity_or_hash(&cand, &canon_current)`.
+/// 3. Otherwise creates `bin_dir` if needed and installs `<bin_dir>/shardc[.exe]` via `ensure_canonical_shardc_bin(bin_dir, &canon_current)`.
+pub fn resolve_canonical_shardc_exe_windows_from(
+    current_exe: &Path,
+    bin_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    let canon_current = crate::platform::canonicalize_clean(current_exe)
+        .unwrap_or_else(|_| lexical_normalize(current_exe));
+    if is_shardc_binary_basename(&canon_current) {
+        return Ok(canon_current);
+    }
+    if let Some(root) = canon_current.parent().and_then(Path::parent) {
+        let cand = root.join("bin").join("shardc.exe");
+        if crate::platform::files_match_by_identity_or_hash(&cand, &canon_current) {
+            return Ok(
+                crate::platform::canonicalize_clean(&cand)
+                    .unwrap_or_else(|_| lexical_normalize(&cand)),
+            );
+        }
+    }
+    ensure_canonical_shardc_bin(bin_dir, &canon_current)
+}
+
+/// Platform-dispatched canonical non-shim resolution from an explicit `current_exe` (used by
+/// `doctor/fix.rs`, `update.rs`, `daemon.rs`, `cargo_cmd.rs`, `mcp.rs`, `onboard.rs`):
+/// - Unix: `canonicalize_clean(current_exe).unwrap_or_else(|_| lexical_normalize(current_exe))`
+/// - Windows: `resolve_canonical_shardc_exe_windows_from(current_exe, bin_dir)`
+pub fn resolve_canonical_shardc_exe_from(
+    current_exe: &Path,
+    bin_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        resolve_canonical_shardc_exe_windows_from(current_exe, bin_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bin_dir;
+        Ok(crate::platform::canonicalize_clean(current_exe)
+            .unwrap_or_else(|_| lexical_normalize(current_exe)))
+    }
+}
+
+/// Convenience wrapper calling `resolve_canonical_shardc_exe_from(&std::env::current_exe()?, bin_dir)`.
+pub fn resolve_canonical_shardc_exe(bin_dir: &Path) -> anyhow::Result<PathBuf> {
+    let current_exe = std::env::current_exe().context("failed to locate current executable")?;
+    resolve_canonical_shardc_exe_from(&current_exe, bin_dir)
+}
+
 /// Atomically creates or updates `<bin_dir>/shardc-rustdoc` pointing to `self_exe`
 /// (creating `bin_dir` if needed; using a unique temporary symlink in `bin_dir` +
 /// `fs::rename` so concurrent `shardc cargo` processes never race with `EEXIST`).
@@ -1019,7 +1561,8 @@ pub fn ensure_rustdoc_wrapper_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow
             bin_dir.display()
         )
     })?;
-    install_wrapper_symlink(bin_dir, self_exe, "shardc-rustdoc")
+    let name = crate::platform::exe_name("shardc-rustdoc");
+    install_wrapper_symlink(bin_dir, self_exe, &name)
 }
 
 pub const EXEC_STUB_BIN_NAME: &str = "shardc-exec-stub";
@@ -1033,15 +1576,17 @@ pub fn ensure_exec_stub_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow::Resu
             bin_dir.display()
         )
     })?;
-    install_wrapper_symlink(bin_dir, self_exe, EXEC_STUB_BIN_NAME)
+    let name = crate::platform::exe_name(EXEC_STUB_BIN_NAME);
+    install_wrapper_symlink(bin_dir, self_exe, &name)
 }
 
 pub(crate) const CC_WRAP_SUBDIR: &str = "cc-wrap";
 
 /// Atomically creates or updates `<bin_dir>/cc-wrap/cc` and `<bin_dir>/cc-wrap/c++`
-/// pointing to canonical `self_exe`. Using standard `cc`/`c++` basenames inside a
-/// dedicated subdirectory prevents `autotools` from stripping a `-cc` suffix as a
-/// GNU cross-compiler `--host` triple prefix.
+/// on Unix (or `<bin_dir>/cc-wrap/cl.exe` on Windows per DW-3) pointing to canonical
+/// `self_exe`. Using standard `cc`/`c++` basenames inside a dedicated subdirectory
+/// prevents `autotools` from stripping a `-cc` suffix as a GNU cross-compiler `--host`
+/// triple prefix; using `cl.exe` on Windows preserves `cc-rs` MSVC flag semantics.
 pub fn ensure_cc_wrapper_symlinks(
     bin_dir: &Path,
     self_exe: &Path,
@@ -1053,13 +1598,21 @@ pub fn ensure_cc_wrapper_symlinks(
             cc_wrap_dir.display()
         )
     })?;
-    let canon_cc_wrap_dir =
-        std::fs::canonicalize(&cc_wrap_dir).unwrap_or_else(|_| lexical_normalize(&cc_wrap_dir));
-    let canon_self_exe =
-        std::fs::canonicalize(self_exe).unwrap_or_else(|_| lexical_normalize(self_exe));
-    let cc_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "cc")?;
-    let cxx_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "c++")?;
-    Ok((cc_link, cxx_link))
+    let canon_cc_wrap_dir = crate::platform::canonicalize_clean(&cc_wrap_dir)
+        .unwrap_or_else(|_| lexical_normalize(&cc_wrap_dir));
+    let canon_self_exe = crate::platform::canonicalize_clean(self_exe)
+        .unwrap_or_else(|_| lexical_normalize(self_exe));
+    #[cfg(windows)]
+    {
+        let cl_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "cl.exe")?;
+        Ok((cl_link.clone(), cl_link))
+    }
+    #[cfg(not(windows))]
+    {
+        let cc_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "cc")?;
+        let cxx_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "c++")?;
+        Ok((cc_link, cxx_link))
+    }
 }
 
 /// Returns a user-facing notice when the cluster has online workers with auto-install enabled
@@ -1174,19 +1727,31 @@ pub fn is_rustdoc_wrapper_path(candidate: &Path, wrapper_symlink: &Path, self_ex
     if candidate.as_os_str().is_empty() {
         return false;
     }
-    if candidate.file_name().and_then(|n| n.to_str()) == Some("shardc-rustdoc") {
+    if candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc-rustdoc")
+        })
+    {
         return true;
     }
     if candidate == wrapper_symlink || candidate == self_exe {
         return true;
     }
-    if let Ok(canon_candidate) = std::fs::canonicalize(candidate) {
-        if let Ok(canon_self) = std::fs::canonicalize(self_exe)
+    if cfg!(not(unix))
+        && (crate::platform::files_match_by_identity_or_hash(candidate, self_exe)
+            || crate::platform::files_match_by_identity_or_hash(candidate, wrapper_symlink))
+    {
+        return true;
+    }
+    if let Ok(canon_candidate) = crate::platform::canonicalize_clean(candidate) {
+        if let Ok(canon_self) = crate::platform::canonicalize_clean(self_exe)
             && canon_candidate == canon_self
         {
             return true;
         }
-        if let Ok(canon_wrapper) = std::fs::canonicalize(wrapper_symlink)
+        if let Ok(canon_wrapper) = crate::platform::canonicalize_clean(wrapper_symlink)
             && canon_candidate == canon_wrapper
         {
             return true;
@@ -1265,6 +1830,9 @@ fn prewarm_target_for_cargo_on_host(
     match host_os {
         "linux" if effective == host && effective.contains("-linux-gnu") => Some(effective),
         "macos" if effective == "aarch64-apple-darwin" && host == "aarch64-apple-darwin" => {
+            Some(effective)
+        }
+        "windows" if effective == "x86_64-pc-windows-msvc" && host == "x86_64-pc-windows-msvc" => {
             Some(effective)
         }
         _ => None,
@@ -1367,7 +1935,8 @@ async fn resolve_workspace_key(cwd: &Path, cargo_args: &[String]) -> String {
         } else {
             raw.to_path_buf()
         };
-        let canonical = std::fs::canonicalize(&abs).unwrap_or_else(|_| lexical_normalize(&abs));
+        let canonical =
+            crate::platform::canonicalize_clean(&abs).unwrap_or_else(|_| lexical_normalize(&abs));
         return format!("git:{}", canonical.display());
     }
 
@@ -1375,15 +1944,15 @@ async fn resolve_workspace_key(cwd: &Path, cargo_args: &[String]) -> String {
     while let Some(dir) = cur {
         let lock_path = dir.join("Cargo.lock");
         if lock_path.is_file() {
-            let canonical =
-                std::fs::canonicalize(&lock_path).unwrap_or_else(|_| lexical_normalize(&lock_path));
+            let canonical = crate::platform::canonicalize_clean(&lock_path)
+                .unwrap_or_else(|_| lexical_normalize(&lock_path));
             return format!("lock:{}", canonical.display());
         }
         cur = dir.parent();
     }
 
-    let canonical =
-        std::fs::canonicalize(&anchor_dir).unwrap_or_else(|_| lexical_normalize(&anchor_dir));
+    let canonical = crate::platform::canonicalize_clean(&anchor_dir)
+        .unwrap_or_else(|_| lexical_normalize(&anchor_dir));
     format!("dir:{}", canonical.display())
 }
 
@@ -1537,8 +2106,7 @@ pub async fn run_cargo(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    let raw_exe = std::env::current_exe().context("failed to locate current executable")?;
-    let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+    let exe = resolve_canonical_shardc_exe(&config.client_bin_dir())?;
     cmd.env("RUSTC_WRAPPER", &exe);
     cmd.env("RUSTC_WORKSPACE_WRAPPER", "");
     cmd.env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "");
@@ -1579,8 +2147,16 @@ pub async fn run_cargo(
     let thin_target_configured = config.resolved_thin_target(true);
     let thin_target_enabled = thin_target_configured && !is_fix_mode;
     cmd.env("SHARDC_THIN_TARGET", if thin_target_enabled { "1" } else { "0" });
+    cmd.env("SHARDC_THINLTO_SCOPE", config.client.thinlto_scope.as_str());
+    cmd.env("SHARDC_THINLTO_LEADER", config.client.thinlto_leader.as_str());
+    cmd.env("SHARDC_THINLTO_CRATES", config.client.thinlto_crates.join(","));
+    cmd.env(
+        "SHARDC_THINLTO_CODEGEN_UNITS",
+        config.client.thinlto_codegen_units.to_env_string(),
+    );
+    cmd.env("SHARDC_SPLIT_DEBUGINFO", config.client.split_debuginfo.as_str());
 
-    let mut effective_thin_target_dir: Option<PathBuf> = None;
+    let mut effective_target_dir: Option<PathBuf> = None;
     let mut hydration_run_id: Option<String> = None;
 
     if is_fix_mode
@@ -1595,36 +2171,73 @@ pub async fn run_cargo(
         }
     }
 
-    if thin_target_enabled && !is_non_project_cargo_invocation(cargo_args) {
-        let run_id = uuid::Uuid::new_v4().to_string();
-        cmd.env(HYDRATION_RUN_ID_ENV, &run_id);
-        hydration_run_id = Some(run_id);
+    if !is_non_project_cargo_invocation(cargo_args) {
+        if thin_target_enabled {
+            let run_id = uuid::Uuid::new_v4().to_string();
+            cmd.env(HYDRATION_RUN_ID_ENV, &run_id);
+            hydration_run_id = Some(run_id);
+        }
 
-        if let Some(explicit_td) = resolve_explicit_cargo_target_dir(cargo_args, cwd) {
-            effective_thin_target_dir = Some(explicit_td);
-        } else if !cargo_args_specify_target_dir(cargo_args)
-            && let Some(thin_target_dir) = resolve_cargo_thin_target_dir(
+        let explicit_td = resolve_explicit_cargo_target_dir(cargo_args, cwd);
+        let needs_managed_td =
+            thin_target_enabled || config.client.has_thinlto_rewrites();
+        if let Some(explicit_td) = explicit_td {
+            effective_target_dir = Some(explicit_td);
+        } else if needs_managed_td && !cargo_args_specify_target_dir(cargo_args) {
+            let managed_subdir = thinlto_scope_target_subdir(&config.client);
+            if let Some(managed_target_dir) = resolve_cargo_target_dir_with_subdir(
                 cwd,
                 extract_cargo_manifest_path(cargo_args).as_deref(),
                 extract_cargo_plus_toolchain(cargo_args).as_deref(),
+                &managed_subdir,
             )
             .await
-        {
-            if parsed.is_builtin_subcommand
-                && let Some(td_str) = thin_target_dir.to_str()
             {
-                default_injected_configs.push("--config".to_string());
-                default_injected_configs.push(format_cargo_config_string_override(
-                    "build",
-                    "target-dir",
-                    td_str,
-                ));
-            } else {
-                cmd.env("CARGO_TARGET_DIR", &thin_target_dir);
+                if parsed.is_builtin_subcommand
+                    && let Some(td_str) = managed_target_dir.to_str()
+                {
+                    default_injected_configs.push("--config".to_string());
+                    default_injected_configs.push(format_cargo_config_string_override(
+                        "build",
+                        "target-dir",
+                        td_str,
+                    ));
+                } else {
+                    cmd.env("CARGO_TARGET_DIR", &managed_target_dir);
+                }
+                effective_target_dir = Some(managed_target_dir);
             }
-            effective_thin_target_dir = Some(thin_target_dir);
+        }
+
+        if !should_skip_thinlto_scope_marker(parsed.subcommand)
+            && let Some(ref td) = effective_target_dir
+        {
+            if config.client.has_thinlto_rewrites()
+                || td.join(THINLTO_SCOPE_MARKER_FILE).exists()
+            {
+                check_or_write_thinlto_scope_marker(
+                    td,
+                    &config.client.thinlto_scope_fingerprint(),
+                )?;
+            } else if config.client.thinlto_scope == ThinLtoScope::WorkspaceLibs {
+                check_or_write_default_thinlto_scope_marker(
+                    td,
+                    &config.client.thinlto_scope_fingerprint(),
+                )?;
+            }
+        }
+        if !should_skip_thinlto_scope_marker(parsed.subcommand)
+            && let Some(ref td) = effective_target_dir
+        {
+            check_or_write_split_debuginfo_marker(td, config.client.split_debuginfo_marker_value())?;
         }
     }
+
+    let effective_thin_target_dir = if thin_target_enabled {
+        effective_target_dir
+    } else {
+        None
+    };
 
     if should_install_rustdoc_wrapper(
         thin_target_enabled,
@@ -1756,12 +2369,51 @@ pub async fn run_cargo(
         None
     };
 
-    let mut active_build_id: Option<String> = None;
-    let mut build_started: Option<Instant> = None;
-    if !is_non_project
-        && !config.client.disable
-        && let Some(ref dc) = daemon
-    {
+    struct BuildStartTemplate {
+        coordinator_url: String,
+        workspace_dir: PathBuf,
+        repo: String,
+        branch: String,
+        commit_sha: String,
+        command: String,
+        source: i32,
+        local_cores: u32,
+        workspace_key: String,
+        local_ac_enabled: bool,
+        upload_telemetry: bool,
+    }
+
+    impl BuildStartTemplate {
+        async fn start_build(&self, dc: &DaemonClient) -> (String, Instant) {
+            let started_at_unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let build_id = uuid::Uuid::new_v4().to_string();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                dc.start_build(
+                    build_id.clone(),
+                    self.coordinator_url.clone(),
+                    self.workspace_dir.clone(),
+                    self.repo.clone(),
+                    self.branch.clone(),
+                    self.commit_sha.clone(),
+                    self.command.clone(),
+                    self.source,
+                    started_at_unix_ms,
+                    self.local_cores,
+                    self.workspace_key.clone(),
+                    self.local_ac_enabled,
+                    self.upload_telemetry,
+                ),
+            )
+            .await;
+            (build_id, Instant::now())
+        }
+    }
+
+    let build_start_template = if !is_non_project && !config.client.disable && daemon.is_some() {
         let workspace_dir = lexical_normalize(cwd);
         let workspace_key = resolve_workspace_key(cwd, cargo_args).await;
         let local_ac_enabled = config.client.local_ac_enabled && !effective_no_cache;
@@ -1778,42 +2430,42 @@ pub async fn run_cargo(
         };
         let command = crate::telemetry::sanitize_cargo_command(cargo_args);
         let source = crate::telemetry::detect_build_source_from_env(|k| std::env::var(k).ok());
-        let started_at_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
         let local_cores = u32::try_from(
             std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1),
         )
         .unwrap_or(u32::MAX);
-        let build_id = uuid::Uuid::new_v4().to_string();
-        let _ = tokio::time::timeout(
-            Duration::from_millis(200),
-            dc.start_build(
-                build_id.clone(),
-                config.client.coordinator_url.clone(),
-                workspace_dir,
-                repo,
-                branch,
-                commit_sha,
-                command,
-                source,
-                started_at_unix_ms,
-                local_cores,
-                workspace_key,
-                local_ac_enabled,
-                upload_telemetry,
-            ),
-        )
-        .await;
+        Some(BuildStartTemplate {
+            coordinator_url: config.client.coordinator_url.clone(),
+            workspace_dir,
+            repo,
+            branch,
+            commit_sha,
+            command,
+            source,
+            local_cores,
+            workspace_key,
+            local_ac_enabled,
+            upload_telemetry,
+        })
+    } else {
+        None
+    };
+
+    let mut active_build_id: Option<String> = None;
+    let mut build_started: Option<Instant> = None;
+    if let (Some(dc), Some(tpl)) = (daemon.as_ref(), build_start_template.as_ref()) {
+        let (build_id, started) = tpl.start_build(dc).await;
         cmd.env("SHARDC_BUILD_ID", &build_id);
         active_build_id = Some(build_id);
-        build_started = Some(Instant::now());
+        build_started = Some(started);
     }
 
     let mut latest_client_version: Option<String> = None;
+    let mut cluster_cas_marker: Option<(String, u64)> = None;
+    let mut amplified_cargo_jobs: Option<(u32, u32)> = None;
+    let mut cluster_has_remote_clang_for_host = false;
     let mut host_triple = if let Some(ref dc) = daemon {
         let mut probe_env = client_env.clone();
         if let Some(plus_tc) = extract_cargo_plus_toolchain(cargo_args) {
@@ -1831,6 +2483,12 @@ pub async fn run_cargo(
             .ok()
             .and_then(|opt| opt.as_ref())
             .and_then(|status| status.latest_client_version.clone());
+        cluster_cas_marker = status_res
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .filter(|status| !status.cas_epoch.is_empty())
+            .map(|status| (status.cas_epoch.clone(), status.cas_eviction_seq));
         let probed_tc = match probe_res {
             Ok((Some(tc), _)) => Some(tc),
             _ => None,
@@ -1855,6 +2513,25 @@ pub async fn run_cargo(
             {
                 eprintln!("{notice}");
             }
+            cluster_has_remote_clang_for_host = effective_target == tc.host_triple
+                && status.workers.iter().any(|w| {
+                    w.clang.as_ref().is_some_and(|c| {
+                        crate::coordinator::validate::clang_supports_target_lang(
+                            c,
+                            &tc.host_triple,
+                            "c",
+                        )
+                    })
+                })
+                && status.workers.iter().any(|w| {
+                    w.clang.as_ref().is_some_and(|c| {
+                        crate::coordinator::validate::clang_supports_target_lang(
+                            c,
+                            &tc.host_triple,
+                            "c++",
+                        )
+                    })
+                });
             if should_amplify_jobs {
                 let cluster_cores = effective_cluster_cores_for_build(&status, &effective_target);
                 let local_cores = u32::try_from(
@@ -1865,14 +2542,16 @@ pub async fn run_cargo(
                 .unwrap_or(u32::MAX);
 
                 let thin_client = thin_target_enabled && !config.client.thin_target_local_overflow;
+                let max_jobs = effective_max_cargo_jobs(config.client.max_cargo_jobs, local_cores);
                 if let Some(jobs) = compute_cargo_build_jobs(
                     cluster_cores,
                     local_cores,
-                    config.client.max_cargo_jobs,
+                    max_jobs,
                     config.client.colocated_worker,
                     thin_client,
                 ) {
                     cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
+                    amplified_cargo_jobs = Some((jobs, local_cores));
                 }
             }
         }
@@ -1899,25 +2578,128 @@ pub async fn run_cargo(
         host_triple = probe_host_triple_via_rustc(&rustc_bin, cwd).await;
     }
 
-    if cc_wrapper_eligible && let Some(ref triple) = host_triple {
+    let mut cc_injected = false;
+    let mut cxx_injected = false;
+    if cc_wrapper_eligible
+        && let Some(ref triple) = host_triple
+        && (!cfg!(windows)
+            || (triple == "x86_64-pc-windows-msvc"
+                && crate::client::cc_wrap::has_discoverable_msvc_cl(
+                    &config.client_bin_dir(),
+                    &exe,
+                    std::env::var_os("PATH").as_deref(),
+                )))
+    {
         match ensure_cc_wrapper_symlinks(&config.client_bin_dir(), &exe) {
             Ok((cc_link, cxx_link)) => {
                 let triple_underscores = triple.replace('-', "_");
-                let env_lookup = |k: &str| client_env.get(k).cloned();
+                let env_lookup = |k: &str| {
+                    if cfg!(windows) {
+                        client_env
+                            .iter()
+                            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                            .map(|(_, v)| v.clone())
+                    } else {
+                        client_env.get(k).cloned()
+                    }
+                };
                 if should_inject_cc_wrapper_for_family(false, triple, &env_lookup) {
                     cmd.env("HOST_CC", &cc_link);
                     cmd.env(format!("CC_{triple_underscores}"), &cc_link);
+                    cc_injected = true;
                 }
                 if should_inject_cc_wrapper_for_family(true, triple, &env_lookup) {
                     cmd.env("HOST_CXX", &cxx_link);
                     cmd.env(format!("CXX_{triple_underscores}"), &cxx_link);
+                    cxx_injected = true;
                 }
             }
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "failed to install cc-wrap/cc and c++ wrapper symlinks; leaving CC/CXX unchanged"
+                    "failed to install cc-wrap compiler wrapper shims; leaving CC/CXX unchanged"
                 );
+            }
+        }
+    }
+    let remote_cc_active = cc_injected
+        && cxx_injected
+        && config.client.remote_c_compiles
+        && cluster_has_remote_clang_for_host;
+    if let Some((jobs, local_cores)) = amplified_cargo_jobs
+        && let Some(cmake_jobs) =
+            default_cmake_build_parallel_level(jobs, local_cores, &client_env, remote_cc_active)
+    {
+        cmd.env("CMAKE_BUILD_PARALLEL_LEVEL", cmake_jobs.to_string());
+    }
+
+    if thin_target_enabled
+        && !is_non_project
+        && !config.client.disable
+        && !env_flag_enabled(DISABLE_STUB_SWEEP_ENV)
+        && let (Some(dc), Some(target_root)) =
+            (daemon.as_ref(), effective_thin_target_dir.as_ref())
+    {
+        let sweep_needed = if let Some((ref cas_epoch, cas_eviction_seq)) = cluster_cas_marker {
+            tokio::time::timeout(
+                BUILD_MISSING_STUBS_QUERY_TIMEOUT,
+                dc.is_target_stub_sweep_needed(
+                    &config.client.coordinator_url,
+                    target_root,
+                    cas_epoch,
+                    cas_eviction_seq,
+                ),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(true)
+        } else {
+            true
+        };
+
+        if sweep_needed {
+            match tokio::time::timeout(
+                PREFLIGHT_STUB_SWEEP_TIMEOUT,
+                crate::client::hydrate::sweep_stale_target_stubs(dc, config, target_root),
+            )
+            .await
+            {
+                Ok(report) => {
+                    if report.rpc_succeeded
+                        && let Some((ref cas_epoch, cas_eviction_seq)) = cluster_cas_marker
+                    {
+                        let _ = tokio::time::timeout(
+                            BUILD_MISSING_STUBS_QUERY_TIMEOUT,
+                            dc.mark_target_stubs_swept(
+                                &config.client.coordinator_url,
+                                target_root,
+                                cas_epoch,
+                                cas_eviction_seq,
+                            ),
+                        )
+                        .await;
+                    }
+                    if !report.deleted_paths.is_empty() {
+                        tracing::info!(
+                            scanned = report.scanned_stubs,
+                            missing_digests = report.missing_digests,
+                            deleted = report.deleted_paths.len(),
+                            "removed evicted CAS stubs before cargo build"
+                        );
+                        if std::io::stderr().is_terminal() {
+                            eprintln!(
+                                "shardc: removed {} evicted CAS stub(s) before build",
+                                report.deleted_paths.len()
+                            );
+                        }
+                    }
+                }
+                Err(_elapsed) => {
+                    tracing::debug!(
+                        "pre-flight stale stub sweep timed out; proceeding without deleting stubs"
+                    );
+                }
             }
         }
     }
@@ -1926,24 +2708,99 @@ pub async fn run_cargo(
         .status()
         .await
         .context("failed to execute cargo")?;
-    let exit_code = exit_code_from_status(status);
+    let mut exit_code = exit_code_from_status(status);
+    if exit_code != 0
+        && thin_target_enabled
+        && !is_non_project
+        && !config.client.disable
+        && !env_flag_enabled(DISABLE_STUB_RETRY_ENV)
+        && let (Some(dc), Some(build_id), Some(started)) =
+            (daemon.as_ref(), active_build_id.take(), build_started.take())
+    {
+        let missing_count = tokio::time::timeout(
+            BUILD_MISSING_STUBS_QUERY_TIMEOUT,
+            dc.take_build_missing_stubs(&build_id),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
+        if missing_count > 0 {
+            let wall_ms = u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            let _ = tokio::time::timeout(
+                FINISH_BUILD_RPC_TIMEOUT,
+                dc.finish_build(build_id, exit_code, wall_ms),
+            )
+            .await;
+
+            if let Some(target_root) = effective_thin_target_dir.as_ref() {
+                let _ = tokio::time::timeout(
+                    PREFLIGHT_STUB_SWEEP_TIMEOUT,
+                    crate::client::hydrate::sweep_stale_target_stubs(dc, config, target_root),
+                )
+                .await;
+                let _ = tokio::time::timeout(
+                    BUILD_MISSING_STUBS_QUERY_TIMEOUT,
+                    dc.mark_target_stubs_swept(&config.client.coordinator_url, target_root, "", 0),
+                )
+                .await;
+            }
+
+            eprintln!(
+                "shardc: evicted CAS stub(s) detected; cleaned stale stubs and retrying build once..."
+            );
+
+            if let Some(tpl) = build_start_template.as_ref() {
+                let (retry_build_id, retry_started) = tpl.start_build(dc).await;
+                cmd.env("SHARDC_BUILD_ID", &retry_build_id);
+                active_build_id = Some(retry_build_id);
+                build_started = Some(retry_started);
+            }
+            if hydration_run_id.is_some() {
+                let retry_run_id = uuid::Uuid::new_v4().to_string();
+                cmd.env(HYDRATION_RUN_ID_ENV, &retry_run_id);
+                hydration_run_id = Some(retry_run_id);
+            }
+
+            let retry_status = cmd
+                .status()
+                .await
+                .context("failed to execute cargo on stale-stub retry")?;
+            exit_code = exit_code_from_status(retry_status);
+        } else {
+            active_build_id = Some(build_id);
+            build_started = Some(started);
+        }
+    }
+    let mut dtlto_summary: Option<crate::client::trace::DtltoTelemetry> = None;
     if let (Some(dc), Some(build_id), Some(started)) =
         (daemon.as_ref(), active_build_id, build_started)
     {
         let wall_ms = u64::try_from(started.elapsed().as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        let _ = tokio::time::timeout(
-            Duration::from_millis(2500),
+        dtlto_summary = tokio::time::timeout(
+            FINISH_BUILD_RPC_TIMEOUT,
             dc.finish_build(build_id, exit_code, wall_ms),
         )
-        .await;
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
     }
 
     let force_summary = std::env::var("SHARDC_SUMMARY")
         .ok()
         .and_then(|v| crate::config::parse_env_bool("SHARDC_SUMMARY", v.trim()).ok())
         .unwrap_or(false);
+    if (std::io::stderr().is_terminal() || force_summary)
+        && let Some(ref summary) = dtlto_summary
+        && let Some(line) = format_dtlto_summary_line(summary)
+    {
+        eprintln!("{line}");
+    }
     if thin_target_enabled
         && (std::io::stderr().is_terminal() || force_summary)
         && let (Some(target_root), Some(run_id)) = (
@@ -1974,6 +2831,39 @@ pub async fn run_cargo(
     }
 
     Ok(exit_code)
+}
+
+/// Formats the optional `shardc cargo` Distributed ThinLTO summary line for stderr.
+pub(crate) fn format_dtlto_summary_line(
+    summary: &crate::client::trace::DtltoTelemetry,
+) -> Option<String> {
+    if summary.jobs > 0 {
+        let pct = ((summary.hits as u128 * 100) / summary.jobs as u128).min(100) as u64;
+        let remote = summary.misses.saturating_sub(summary.local_fallback_jobs);
+        let local_suffix = if summary.local_fallback_jobs > 0 {
+            format!(", {} local fallback", summary.local_fallback_jobs)
+        } else {
+            String::new()
+        };
+        let wall_suffix = if summary.wall_ms > 0 {
+            format!(", {}ms", summary.wall_ms)
+        } else {
+            String::new()
+        };
+        let reason_suffix = if !summary.fallback_reason.is_empty() {
+            format!(" [fallback: {}]", summary.fallback_reason)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "shardc: ThinLTO distributed {} modules ({} cache hits [{}%], {} remote{}{}){}",
+            summary.jobs, summary.hits, pct, remote, local_suffix, wall_suffix, reason_suffix
+        ))
+    } else if !summary.fallback_reason.is_empty() {
+        Some(format!("shardc: ThinLTO fallback ({})", summary.fallback_reason))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2020,6 +2910,58 @@ mod tests {
     }
 
     #[test]
+    fn effective_max_cargo_jobs_scales_with_local_cores_and_honors_explicit_override() {
+        assert_eq!(effective_max_cargo_jobs(None, 1), 16);
+        assert_eq!(effective_max_cargo_jobs(None, 2), 16);
+        assert_eq!(effective_max_cargo_jobs(None, 4), 32);
+        assert_eq!(effective_max_cargo_jobs(None, 8), 64);
+        assert_eq!(effective_max_cargo_jobs(None, 16), 128);
+        assert_eq!(effective_max_cargo_jobs(None, 64), 128);
+        assert_eq!(effective_max_cargo_jobs(Some(512), 4), 512);
+        assert_eq!(effective_max_cargo_jobs(Some(0), 8), 1);
+    }
+
+    #[test]
+    fn default_cmake_build_parallel_level_bounds_amplified_jobs_and_respects_user_env() {
+        let empty = HashMap::new();
+        assert_eq!(
+            default_cmake_build_parallel_level(64, 8, &empty, false),
+            Some(8)
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(8, 8, &empty, false),
+            None
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(4, 8, &empty, false),
+            None
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(64, 8, &empty, true),
+            Some(64)
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(8, 8, &empty, true),
+            None
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(4, 8, &empty, true),
+            None
+        );
+
+        let mut with_cmake = HashMap::new();
+        with_cmake.insert("CMAKE_BUILD_PARALLEL_LEVEL".to_string(), "2".to_string());
+        assert_eq!(
+            default_cmake_build_parallel_level(64, 8, &with_cmake, false),
+            None
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(64, 8, &with_cmake, true),
+            None
+        );
+    }
+
+    #[test]
     fn matching_cluster_cores_filters_by_host_triple() {
         use crate::proto::{ToolchainInfo, WorkerSummary};
 
@@ -2037,8 +2979,11 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let worker = |id: &str, max_jobs: u32, hosts: &[&str]| WorkerSummary {
             worker_id: id.to_string(),
@@ -2059,10 +3004,13 @@ mod tests {
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let status = ClusterStatus {
@@ -2090,6 +3038,9 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
 
         assert_eq!(
@@ -2254,8 +3205,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -2270,10 +3224,13 @@ mod tests {
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
         let linux_only_worker = WorkerSummary {
             worker_id: "w-linux-only".to_string(),
@@ -2294,8 +3251,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -2310,10 +3270,13 @@ mod tests {
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
         let status = ClusterStatus {
             workers: vec![linux_cross_worker, linux_only_worker],
@@ -2332,6 +3295,9 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
 
         assert_eq!(
@@ -2481,6 +3447,7 @@ mod tests {
         assert_eq!(resolved_non_project, None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ensure_rustdoc_wrapper_symlink_is_atomic_and_detects_recursion() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2680,6 +3647,83 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prewarm_target_for_cargo_on_host_supports_windows_msvc() {
+        let empty_env = HashMap::new();
+        let win_msvc = "x86_64-pc-windows-msvc";
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                true,
+                &vec_args(&["build", "--release"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            Some(win_msvc.to_string())
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                true,
+                &vec_args(&["check"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            Some(win_msvc.to_string())
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                true,
+                &vec_args(&["--version"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                false,
+                &vec_args(&["build", "--release"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                true,
+                &vec_args(&["build", "--target", "x86_64-unknown-linux-gnu"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                true,
+                &vec_args(&["build"]),
+                &empty_env,
+                Some("aarch64-pc-windows-msvc"),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "linux",
+                true,
+                &vec_args(&["build"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            None
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn ensure_cc_wrapper_symlinks_and_env_gating_respects_all_user_cc_spellings() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3028,6 +4072,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_real_cargo_skips_self_symlink_and_preserves_un_canonicalized_proxy_path() {
         use std::os::unix::fs::PermissionsExt;
@@ -3525,6 +4570,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_real_cargo_skips_kache_shim_and_falls_through_to_real_cargo() {
         use std::os::unix::fs::PermissionsExt;
@@ -3966,5 +5012,477 @@ mod tests {
         std::fs::create_dir_all(&bare_dir).unwrap();
         let k_dir = resolve_workspace_key(&bare_dir, &["build".to_string()]).await;
         assert!(k_dir.starts_with("dir:"), "unexpected key: {k_dir}");
+    }
+
+    #[test]
+    fn resolve_canonical_shardc_exe_windows_from_handles_direct_sibling_and_bin_dir_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback_bin = dir.path().join("client/bin");
+
+        // 1. Direct shardc.exe invocation returns canonical path without touching fallback_bin.
+        let direct_dir = dir.path().join("direct/bin");
+        std::fs::create_dir_all(&direct_dir).unwrap();
+        let direct_exe = direct_dir.join("SHARDC.EXE");
+        std::fs::write(&direct_exe, b"shardc-bin-v1").unwrap();
+        let res_direct =
+            resolve_canonical_shardc_exe_windows_from(&direct_exe, &fallback_bin).unwrap();
+        assert_eq!(
+            res_direct,
+            crate::platform::canonicalize_clean(&direct_exe).unwrap()
+        );
+        assert!(!fallback_bin.exists());
+
+        // 2. Shim invocation with matching sibling ../bin/shardc.exe returns sibling path.
+        let root_with_sibling = dir.path().join("portable");
+        std::fs::create_dir_all(root_with_sibling.join("shims")).unwrap();
+        std::fs::create_dir_all(root_with_sibling.join("bin")).unwrap();
+        let shim_cargo = root_with_sibling.join("shims/cargo.exe");
+        let sibling_shardc = root_with_sibling.join("bin/shardc.exe");
+        std::fs::write(&shim_cargo, b"shardc-bin-v2").unwrap();
+        std::fs::copy(&shim_cargo, &sibling_shardc).unwrap();
+        let res_sibling =
+            resolve_canonical_shardc_exe_windows_from(&shim_cargo, &fallback_bin).unwrap();
+        assert_eq!(
+            res_sibling,
+            crate::platform::canonicalize_clean(&sibling_shardc).unwrap()
+        );
+        assert!(!fallback_bin.exists());
+
+        // 3. Shim invocation without matching sibling installs into fallback_bin/shardc[.exe].
+        let orphan_shims = dir.path().join("orphan/shims");
+        std::fs::create_dir_all(&orphan_shims).unwrap();
+        let orphan_cargo = orphan_shims.join("cargo.exe");
+        std::fs::write(&orphan_cargo, b"shardc-bin-v3").unwrap();
+        let res_installed =
+            resolve_canonical_shardc_exe_windows_from(&orphan_cargo, &fallback_bin).unwrap();
+        let expected_dest = fallback_bin.join(crate::platform::exe_name("shardc"));
+        assert_eq!(res_installed, expected_dest);
+        assert!(crate::platform::files_match_by_identity_or_hash(
+            &expected_dest,
+            &orphan_cargo
+        ));
+
+        // Re-running is idempotent and short-circuits cleanly.
+        let res_installed_again =
+            resolve_canonical_shardc_exe_windows_from(&orphan_cargo, &fallback_bin).unwrap();
+        assert_eq!(res_installed_again, expected_dest);
+    }
+
+    #[test]
+    fn parse_env_flag_parses_bool_variants() {
+        assert!(parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("1")));
+        assert!(parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("true")));
+        assert!(parse_env_flag(DISABLE_STUB_RETRY_ENV, Some(" TRUE ")));
+        assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("0")));
+        assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("false")));
+        assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("invalid")));
+        assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, None));
+    }
+
+    #[test]
+    fn thinlto_scope_marker_handles_fresh_empty_profile_custom_profile_mismatch_and_concurrency() {
+        // 1. Fresh dir with empty `release/deps/` + workspace succeeds and writes `"workspace\n"`.
+        let tmp_fresh = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp_fresh.path().join("release/deps")).unwrap();
+        check_or_write_thinlto_scope_marker(tmp_fresh.path(), "workspace").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp_fresh.path().join(THINLTO_SCOPE_MARKER_FILE)).unwrap(),
+            "workspace\n"
+        );
+        // Re-running with identical scope succeeds.
+        check_or_write_thinlto_scope_marker(tmp_fresh.path(), "workspace").unwrap();
+
+        // 2. Existing `"workspace\n"` marker + `"full"` or `"workspace:deadbeef"` fails with remediation.
+        for bad in ["full", "workspace:deadbeef"] {
+            let err = check_or_write_thinlto_scope_marker(tmp_fresh.path(), bad).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("workspace"), "missing old scope in: {msg}");
+            assert!(msg.contains(bad), "missing new scope in: {msg}");
+            assert!(
+                msg.contains("--target-dir") && msg.contains("cargo clean"),
+                "missing remediation hint in: {msg}"
+            );
+        }
+
+        // 3. Unmarked dir containing `.rlib` inside custom profile or `<triple>/<profile>/deps` fails for workspace.
+        let tmp_custom = tempfile::tempdir().unwrap();
+        let custom_deps = tmp_custom.path().join("custom-release/deps");
+        std::fs::create_dir_all(&custom_deps).unwrap();
+        std::fs::write(custom_deps.join("libfoo.rlib"), b"rlib").unwrap();
+        let err_custom =
+            check_or_write_thinlto_scope_marker(tmp_custom.path(), "workspace").unwrap_err();
+        let msg_custom = format!("{err_custom:#}");
+        assert!(msg_custom.contains("full") && msg_custom.contains("workspace"));
+
+        let tmp_triple = tempfile::tempdir().unwrap();
+        let triple_deps = tmp_triple.path().join("x86_64-unknown-linux-gnu/release/deps");
+        std::fs::create_dir_all(&triple_deps).unwrap();
+        std::fs::write(triple_deps.join("libfoo.rlib"), b"rlib").unwrap();
+        let err_triple =
+            check_or_write_thinlto_scope_marker(tmp_triple.path(), "workspace").unwrap_err();
+        let msg_triple = format!("{err_triple:#}");
+        assert!(msg_triple.contains("full") && msg_triple.contains("workspace"));
+
+        // 4. Unmarked dir with `.rlib` + `"full"` succeeds and writes `"full\n"`.
+        check_or_write_thinlto_scope_marker(tmp_custom.path(), "full").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp_custom.path().join(THINLTO_SCOPE_MARKER_FILE)).unwrap(),
+            "full\n"
+        );
+
+        // 5. Concurrent 8-thread check_or_write with matching `"workspace"` succeeds with zero temp leftovers.
+        let tmp_conc = tempfile::tempdir().unwrap();
+        let td = tmp_conc.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let td = td.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                check_or_write_thinlto_scope_marker(&td, "workspace")
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let entries: Vec<String> = std::fs::read_dir(&td)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![THINLTO_SCOPE_MARKER_FILE.to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(td.join(THINLTO_SCOPE_MARKER_FILE)).unwrap(),
+            "workspace\n"
+        );
+
+        // Concurrent mismatched scope fails closed without clobbering existing marker.
+        let barrier_mix = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut mix_handles = Vec::new();
+        for i in 0..8 {
+            let td = td.clone();
+            let barrier_mix = barrier_mix.clone();
+            let fp = if i % 2 == 0 { "workspace" } else { "full" };
+            mix_handles.push(std::thread::spawn(move || {
+                barrier_mix.wait();
+                (fp, check_or_write_thinlto_scope_marker(&td, fp))
+            }));
+        }
+        for h in mix_handles {
+            let (fp, res) = h.join().unwrap();
+            if fp == "workspace" {
+                assert!(res.is_ok());
+            } else {
+                assert!(res.is_err());
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(td.join(THINLTO_SCOPE_MARKER_FILE)).unwrap(),
+            "workspace\n"
+        );
+
+        // 6. Nested Cargo target roots (`shardc/`, `shardc-ws/`, `shardc-wsl/`, `shardc-al/`,
+        // and `-<8hex>` variants) inside `target/` are skipped by `has_existing_cargo_build_artifacts`
+        // when `target/` itself has no direct `<profile>/deps` artifacts, while unrelated custom
+        // profiles like `shardc-alpha` or `shardc-wsfoo` are NOT skipped.
+        for nested_dir in [
+            "shardc",
+            "shardc-full-libs",
+            "shardc-ws",
+            "shardc-wsl",
+            "shardc-al",
+            "shardc-wsl-deadbeef",
+            "shardc-al-12345678",
+        ] {
+            let tmp_nested = tempfile::tempdir().unwrap();
+            let nested_deps = tmp_nested
+                .path()
+                .join(nested_dir)
+                .join("release/deps");
+            std::fs::create_dir_all(&nested_deps).unwrap();
+            std::fs::write(nested_deps.join("libfoo.rlib"), b"rlib").unwrap();
+            assert!(
+                !has_existing_cargo_build_artifacts(tmp_nested.path()),
+                "nested target root `{nested_dir}` should not trigger false positive"
+            );
+        }
+        for custom_profile in ["shardc-alpha", "shardc-wsfoo"] {
+            let tmp_custom_name = tempfile::tempdir().unwrap();
+            let custom_name_deps = tmp_custom_name
+                .path()
+                .join(custom_profile)
+                .join("release/deps");
+            std::fs::create_dir_all(&custom_name_deps).unwrap();
+            std::fs::write(custom_name_deps.join("libfoo.rlib"), b"rlib").unwrap();
+            assert!(
+                has_existing_cargo_build_artifacts(tmp_custom_name.path()),
+                "unrelated custom dir `{custom_profile}` should trigger existing artifacts check"
+            );
+        }
+    }
+
+    #[test]
+    fn default_thinlto_scope_marker_allows_unmarked_cargo_dir_and_rejects_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = tmp.path().join("release/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        std::fs::write(deps.join("libexisting.rlib"), b"rlib").unwrap();
+
+        check_or_write_default_thinlto_scope_marker(tmp.path(), "workspace-libs").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(THINLTO_SCOPE_MARKER_FILE)).unwrap(),
+            "workspace-libs\n"
+        );
+
+        let err = check_or_write_thinlto_scope_marker(tmp.path(), "full").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("workspace-libs"), "missing old scope in: {msg}");
+        assert!(msg.contains("full"), "missing new scope in: {msg}");
+    }
+
+    #[test]
+    fn thinlto_scope_target_subdir_and_no_nesting() {
+        let mut cfg = ClientConfig::default();
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc");
+
+        cfg.thinlto_scope = ThinLtoScope::FullLibs;
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-full-libs");
+
+        cfg.thinlto_scope = ThinLtoScope::Full;
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-full");
+
+        cfg.thinlto_scope = ThinLtoScope::Workspace;
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-ws");
+
+        cfg.thinlto_crates = vec!["arrow-arith".to_string()];
+        let subdir = thinlto_scope_target_subdir(&cfg);
+        assert!(subdir.starts_with("shardc-ws-"), "got {subdir}");
+        assert_eq!(subdir.len(), "shardc-ws-".len() + 8);
+
+        cfg.thinlto_scope = ThinLtoScope::WorkspaceLibs;
+        cfg.thinlto_crates.clear();
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc");
+        cfg.thinlto_crates = vec!["arrow-arith".to_string()];
+        let subdir_wsl = thinlto_scope_target_subdir(&cfg);
+        assert!(subdir_wsl.starts_with("shardc-wsl-"), "got {subdir_wsl}");
+        assert_eq!(subdir_wsl.len(), "shardc-wsl-".len() + 8);
+
+        cfg.thinlto_scope = ThinLtoScope::Allowlist;
+        cfg.thinlto_crates.clear();
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-al");
+        cfg.thinlto_crates = vec!["arrow-arith".to_string()];
+        let subdir_al = thinlto_scope_target_subdir(&cfg);
+        assert!(subdir_al.starts_with("shardc-al-"), "got {subdir_al}");
+        assert_eq!(subdir_al.len(), "shardc-al-".len() + 8);
+
+        let existing_shardc = PathBuf::from("/repo/target/shardc");
+        assert_eq!(
+            apply_target_dir_subdir(existing_shardc.clone(), "shardc-ws"),
+            PathBuf::from("/repo/target/shardc-ws")
+        );
+        assert_eq!(
+            apply_target_dir_subdir(existing_shardc, "shardc"),
+            PathBuf::from("/repo/target/shardc")
+        );
+        assert_eq!(
+            apply_target_dir_subdir(PathBuf::from("/repo/target"), "shardc-ws"),
+            PathBuf::from("/repo/target/shardc-ws")
+        );
+
+        let managed = [
+            "shardc",
+            "shardc-full",
+            "shardc-full-libs",
+            "shardc-ws",
+            "shardc-ws-deadbeef",
+            "shardc-wsl",
+            "shardc-al-12345678",
+        ];
+        for from in managed {
+            for to in managed {
+                assert_eq!(
+                    apply_target_dir_subdir(PathBuf::from(format!("/repo/target/{from}")), to),
+                    PathBuf::from(format!("/repo/target/{to}")),
+                    "switching {from} -> {to} should produce a sibling subdir"
+                );
+            }
+        }
+
+        assert!(should_skip_thinlto_scope_marker(Some("clean")));
+        assert!(should_skip_thinlto_scope_marker(Some("metadata")));
+        assert!(!should_skip_thinlto_scope_marker(Some("build")));
+    }
+
+    #[test]
+    fn thinlto_codegen_units_target_subdir_and_managed_detection() {
+        let default_cfg = ClientConfig::default();
+        assert_eq!(thinlto_scope_target_subdir(&default_cfg), "shardc");
+        assert!(is_managed_target_subdir("shardc"));
+
+        let off_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+        assert_eq!(thinlto_scope_target_subdir(&off_cfg), "shardc-cguoff");
+        assert!(is_managed_target_subdir("shardc-cguoff"));
+
+        let cgu32_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(32),
+            ..ClientConfig::default()
+        };
+        assert_eq!(thinlto_scope_target_subdir(&cgu32_cfg), "shardc-cgu32");
+        assert!(is_managed_target_subdir("shardc-cgu32"));
+
+        let full_off_nosd = ClientConfig {
+            thinlto_scope: ThinLtoScope::Full,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            split_debuginfo: SplitDebuginfoMode::Off,
+            ..ClientConfig::default()
+        };
+        let expected_full_off_nosd = if cfg!(target_os = "linux") {
+            "shardc-full-cguoff-nosd"
+        } else {
+            "shardc-full-cguoff"
+        };
+        assert_eq!(
+            thinlto_scope_target_subdir(&full_off_nosd),
+            expected_full_off_nosd
+        );
+        assert!(is_managed_target_subdir("shardc-full-cguoff-nosd"));
+
+        let mut cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
+            ..ClientConfig::default()
+        };
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-cgu64");
+        assert!(is_managed_target_subdir("shardc-cgu64"));
+
+        cfg.thinlto_scope = ThinLtoScope::FullLibs;
+        assert_eq!(
+            thinlto_scope_target_subdir(&cfg),
+            "shardc-full-libs-cgu64"
+        );
+        assert!(is_managed_target_subdir("shardc-full-libs-cgu64"));
+
+        cfg.thinlto_scope = ThinLtoScope::WorkspaceLibs;
+        cfg.thinlto_crates = vec!["arrow-arith".to_string()];
+        let subdir = thinlto_scope_target_subdir(&cfg);
+        assert!(
+            subdir.starts_with("shardc-wsl-") && subdir.ends_with("-cgu64"),
+            "got {subdir}"
+        );
+        assert_eq!(
+            subdir.len(),
+            "shardc-wsl-".len() + 8 + "-cgu64".len()
+        );
+        assert!(is_managed_target_subdir(&subdir));
+
+        assert_eq!(
+            apply_target_dir_subdir(PathBuf::from("/repo/target/shardc-cgu64"), "shardc"),
+            PathBuf::from("/repo/target/shardc")
+        );
+        assert_eq!(
+            apply_target_dir_subdir(PathBuf::from("/repo/target/shardc"), &subdir),
+            PathBuf::from(format!("/repo/target/{subdir}"))
+        );
+    }
+
+    #[test]
+    fn split_debuginfo_managed_subdir_and_marker_isolation() {
+        for managed in [
+            "shardc-nosd",
+            "shardc-full-libs-nosd",
+            "shardc-full-libs-cgu64-nosd",
+            "shardc-ws-nosd",
+            "shardc-wsl-nosd",
+            "shardc-al-nosd",
+            "shardc-wsl-deadbeef-nosd",
+            "shardc-wsl-cgu64-nosd",
+            "shardc-cgu64-nosd",
+        ] {
+            assert!(
+                is_managed_target_subdir(managed),
+                "expected `{managed}` to be recognized as managed subdir"
+            );
+        }
+        assert!(!is_managed_target_subdir("shardc-alpha-nosd"));
+
+        let mut cfg = ClientConfig::default();
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc");
+        cfg.split_debuginfo = SplitDebuginfoMode::Unpacked;
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc");
+
+        cfg.split_debuginfo = SplitDebuginfoMode::Off;
+        let expected_default = if cfg!(target_os = "linux") {
+            "shardc-nosd"
+        } else {
+            "shardc"
+        };
+        assert_eq!(thinlto_scope_target_subdir(&cfg), expected_default);
+
+        cfg.thinlto_scope = ThinLtoScope::FullLibs;
+        let expected_full_libs = if cfg!(target_os = "linux") {
+            "shardc-full-libs-nosd"
+        } else {
+            "shardc-full-libs"
+        };
+        assert_eq!(thinlto_scope_target_subdir(&cfg), expected_full_libs);
+
+        cfg.thinlto_scope = ThinLtoScope::WorkspaceLibs;
+        cfg.thinlto_crates = vec!["arrow-arith".to_string()];
+        let subdir_wsl = thinlto_scope_target_subdir(&cfg);
+        if cfg!(target_os = "linux") {
+            assert!(
+                subdir_wsl.starts_with("shardc-wsl-") && subdir_wsl.ends_with("-nosd"),
+                "got {subdir_wsl}"
+            );
+        } else {
+            assert!(subdir_wsl.starts_with("shardc-wsl-"), "got {subdir_wsl}");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let tmp_fresh = tempfile::tempdir().unwrap();
+            check_or_write_split_debuginfo_marker(tmp_fresh.path(), "unpacked").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(tmp_fresh.path().join(SPLIT_DEBUGINFO_MARKER_FILE))
+                    .unwrap(),
+                "unpacked\n"
+            );
+            // Idempotent re-check succeeds.
+            check_or_write_split_debuginfo_marker(tmp_fresh.path(), "unpacked").unwrap();
+
+            // Mismatch fails with actionable remediation naming `.shardc-split-debuginfo`.
+            let err = check_or_write_split_debuginfo_marker(tmp_fresh.path(), "off").unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(SPLIT_DEBUGINFO_MARKER_FILE),
+                "missing marker name in: {msg}"
+            );
+            assert!(
+                msg.contains("unpacked") && msg.contains("off"),
+                "missing mode values in: {msg}"
+            );
+            assert!(
+                msg.contains("conflicts with current split-debuginfo"),
+                "missing conflict phrase in: {msg}"
+            );
+            assert!(
+                msg.contains("--target-dir") && msg.contains("cargo clean"),
+                "missing remediation hint in: {msg}"
+            );
+
+            // Unmarked pre-existing Cargo dir with compiled `.rlib` is allowed seamlessly.
+            let tmp_preexisting = tempfile::tempdir().unwrap();
+            let deps = tmp_preexisting.path().join("debug/deps");
+            std::fs::create_dir_all(&deps).unwrap();
+            std::fs::write(deps.join("libexisting.rlib"), b"rlib").unwrap();
+            check_or_write_split_debuginfo_marker(tmp_preexisting.path(), "unpacked").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(tmp_preexisting.path().join(SPLIT_DEBUGINFO_MARKER_FILE))
+                    .unwrap(),
+                "unpacked\n"
+            );
+        }
     }
 }

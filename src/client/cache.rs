@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,7 +12,7 @@ use anyhow::Context;
 
 use crate::client::classify::lexical_normalize;
 use crate::proto::GlibcVersion;
-use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
+use crate::toolchain::{detect_glibc_version, parse_rustc_vv};
 
 const PROBE_CACHE_MAX_ENTRIES: usize = 512;
 
@@ -187,16 +188,76 @@ struct FileStatStamp {
     size: u64,
 }
 
+#[cfg(not(unix))]
+fn system_time_to_unix_nanos(t: std::io::Result<SystemTime>) -> i128 {
+    match t {
+        Ok(ts) => match ts.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                -(i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos()))
+            }
+        },
+        Err(_) => 0,
+    }
+}
+
 impl FileStatStamp {
-    fn from_metadata(meta: &std::fs::Metadata) -> Self {
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            full_ctime_nsec: i128::from(meta.ctime()) * 1_000_000_000
-                + i128::from(meta.ctime_nsec()),
-            full_mtime_nsec: i128::from(meta.mtime()) * 1_000_000_000
-                + i128::from(meta.mtime_nsec()),
-            size: meta.size(),
+    fn from_path_and_metadata(path: &Path, meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            let _ = path;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                full_ctime_nsec: i128::from(meta.ctime()) * 1_000_000_000
+                    + i128::from(meta.ctime_nsec()),
+                full_mtime_nsec: i128::from(meta.mtime()) * 1_000_000_000
+                    + i128::from(meta.mtime_nsec()),
+                size: meta.size(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (dev, ino) = crate::platform::file_identity_from_path(path)
+                .map(|id| (id.dev, id.ino))
+                .unwrap_or((0, 0));
+            Self {
+                dev,
+                ino,
+                full_ctime_nsec: system_time_to_unix_nanos(meta.created()),
+                full_mtime_nsec: system_time_to_unix_nanos(meta.modified()),
+                size: meta.len(),
+            }
+        }
+    }
+
+    fn from_file_and_metadata(file: &std::fs::File, meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            let _ = file;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                full_ctime_nsec: i128::from(meta.ctime()) * 1_000_000_000
+                    + i128::from(meta.ctime_nsec()),
+                full_mtime_nsec: i128::from(meta.mtime()) * 1_000_000_000
+                    + i128::from(meta.mtime_nsec()),
+                size: meta.size(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (dev, ino) = crate::platform::file_identity_from_file(file)
+                .map(|id| (id.dev, id.ino))
+                .unwrap_or((0, 0));
+            Self {
+                dev,
+                ino,
+                full_ctime_nsec: system_time_to_unix_nanos(meta.created()),
+                full_mtime_nsec: system_time_to_unix_nanos(meta.modified()),
+                size: meta.len(),
+            }
         }
     }
 
@@ -205,7 +266,7 @@ impl FileStatStamp {
         if !meta.is_file() {
             return None;
         }
-        Some(Self::from_metadata(&meta))
+        Some(Self::from_path_and_metadata(path, &meta))
     }
 }
 
@@ -354,7 +415,7 @@ fn inspect_open_dep_file(
         digest: hasher.finalize().to_hex().to_string(),
         size_bytes: total_read,
         is_stub: false,
-        is_executable: (before_meta.permissions().mode() & 0o111) != 0,
+        is_executable: crate::platform::metadata_is_unix_executable(before_meta),
         linked_glibc: None,
     })
 }
@@ -408,7 +469,7 @@ impl FileHashCache {
             "cannot hash non-regular file {}",
             path.display()
         );
-        let key = FileStatStamp::from_metadata(&meta);
+        let key = FileStatStamp::from_path_and_metadata(path, &meta);
         let racy = is_racy_mtime(&meta);
 
         if !racy {
@@ -433,7 +494,7 @@ impl FileHashCache {
             "cannot hash non-regular file {}",
             path.display()
         );
-        let before_key = FileStatStamp::from_metadata(&before_meta);
+        let before_key = FileStatStamp::from_file_and_metadata(&file, &before_meta);
 
         let mut hasher = blake3::Hasher::new();
         let mut buf = [0u8; 64 * 1024];
@@ -451,7 +512,7 @@ impl FileHashCache {
         let after_meta = file
             .metadata()
             .with_context(|| format!("failed to stat open file {} after read", path.display()))?;
-        let after_key = FileStatStamp::from_metadata(&after_meta);
+        let after_key = FileStatStamp::from_file_and_metadata(&file, &after_meta);
 
         if before_key == after_key && !is_racy_mtime(&after_meta) {
             let mut inner = self.inner.lock().expect("file hash cache mutex poisoned");
@@ -470,7 +531,7 @@ impl FileHashCache {
             "cannot inspect non-regular file {}",
             path.display()
         );
-        let key = FileStatStamp::from_metadata(&meta);
+        let key = FileStatStamp::from_path_and_metadata(path, &meta);
         let racy = is_racy_mtime(&meta);
 
         if !racy {
@@ -495,14 +556,14 @@ impl FileHashCache {
             "cannot inspect non-regular file {}",
             path.display()
         );
-        let before_key = FileStatStamp::from_metadata(&before_meta);
+        let before_key = FileStatStamp::from_file_and_metadata(&file, &before_meta);
 
         let info = inspect_open_dep_file(&mut file, &before_meta, path)?;
 
         let after_meta = file
             .metadata()
             .with_context(|| format!("failed to stat open file {} after read", path.display()))?;
-        let after_key = FileStatStamp::from_metadata(&after_meta);
+        let after_key = FileStatStamp::from_file_and_metadata(&file, &after_meta);
 
         if before_key == after_key && !is_racy_mtime(&after_meta) {
             let mut inner = self.inner.lock().expect("file hash cache mutex poisoned");
@@ -601,7 +662,8 @@ fn validate_driver_for_probe(
     allow_rustdoc: bool,
 ) -> Option<ValidatedDriverProbe> {
     let requested_name = rustc_path.file_name().and_then(|n| n.to_str())?;
-    let driver_kind = match requested_name {
+    let requested_stem = crate::platform::strip_exe_suffix(requested_name).to_ascii_lowercase();
+    let driver_kind = match requested_stem.as_str() {
         "rustc" => ProbeDriverKind::Rustc,
         "clippy-driver" => ProbeDriverKind::Clippy,
         "rustdoc" if allow_rustdoc => ProbeDriverKind::Rustdoc,
@@ -609,30 +671,35 @@ fn validate_driver_for_probe(
     };
 
     let driver_path = resolve_driver_path(rustc_path, cwd, client_env)?;
-    if driver_path.file_name().and_then(|n| n.to_str()) != Some(requested_name) {
+    let resolved_stem = driver_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| crate::platform::strip_exe_suffix(n).to_ascii_lowercase());
+    if resolved_stem.as_deref() != Some(requested_stem.as_str()) {
         return None;
     }
 
-    let canonical_path = std::fs::canonicalize(&driver_path).ok()?;
+    let canonical_path = crate::platform::canonicalize_clean(&driver_path).ok()?;
     let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
+    let canonical_stem = crate::platform::strip_exe_suffix(canonical_name).to_ascii_lowercase();
     let allowed_canonical = match driver_kind {
         ProbeDriverKind::Clippy => {
-            canonical_name == "clippy-driver"
-                || canonical_name == "rustup"
-                || canonical_name.starts_with("clippy-driver-")
-                || canonical_name.starts_with("rustup")
+            canonical_stem == "clippy-driver"
+                || canonical_stem == "rustup"
+                || canonical_stem.starts_with("clippy-driver-")
+                || canonical_stem.starts_with("rustup")
         }
         ProbeDriverKind::Rustc => {
-            canonical_name == "rustc"
-                || canonical_name == "rustup"
-                || canonical_name.starts_with("rustc-")
-                || canonical_name.starts_with("rustup")
+            canonical_stem == "rustc"
+                || canonical_stem == "rustup"
+                || canonical_stem.starts_with("rustc-")
+                || canonical_stem.starts_with("rustup")
         }
         ProbeDriverKind::Rustdoc => {
-            canonical_name == "rustdoc"
-                || canonical_name == "rustup"
-                || canonical_name.starts_with("rustdoc-")
-                || canonical_name.starts_with("rustup")
+            canonical_stem == "rustdoc"
+                || canonical_stem == "rustup"
+                || canonical_stem.starts_with("rustdoc-")
+                || canonical_stem.starts_with("rustup")
         }
     };
     if !allowed_canonical {
@@ -640,11 +707,11 @@ fn validate_driver_for_probe(
     }
 
     let driver_stat = FileStatStamp::from_regular_file(&driver_path)?;
-    let is_rustup_shim = canonical_name == "rustup"
-        || canonical_name.starts_with("rustup")
+    let is_rustup_shim = canonical_stem == "rustup"
+        || canonical_stem.starts_with("rustup")
         || driver_path
             .parent()
-            .map(|p| p.join("rustup"))
+            .map(|p| p.join(crate::platform::exe_name("rustup")))
             .and_then(|p| FileStatStamp::from_regular_file(&p))
             .is_some_and(|st| st.dev == driver_stat.dev && st.ino == driver_stat.ino);
 
@@ -654,9 +721,20 @@ fn validate_driver_for_probe(
         ino: driver_stat.ino,
         full_mtime_nsec: driver_stat.full_mtime_nsec,
         size: driver_stat.size,
-        rustup_toolchain: client_env.get("RUSTUP_TOOLCHAIN").cloned(),
-        rustup_home: client_env.get("RUSTUP_HOME").cloned(),
-        home: client_env.get("HOME").cloned(),
+        rustup_toolchain: crate::client::env::get_env_case_insensitive(
+            client_env,
+            "RUSTUP_TOOLCHAIN",
+        )
+        .cloned(),
+        rustup_home: crate::client::env::get_env_case_insensitive(client_env, "RUSTUP_HOME")
+            .cloned(),
+        home: crate::client::env::get_env_case_insensitive(client_env, "HOME")
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                crate::client::env::get_env_case_insensitive(client_env, "USERPROFILE")
+                    .filter(|s| !s.is_empty())
+            })
+            .cloned(),
         cwd: cwd.to_path_buf(),
         driver_kind,
     };
@@ -842,9 +920,7 @@ fn has_path_separator(path: &Path) -> bool {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+    crate::platform::is_executable_file(path)
 }
 
 fn resolve_driver_path(
@@ -853,7 +929,7 @@ fn resolve_driver_path(
     client_env: &HashMap<String, String>,
 ) -> Option<PathBuf> {
     if !has_path_separator(rustc_path) {
-        let path_var = client_env.get("PATH")?;
+        let path_var = crate::client::env::get_env_case_insensitive(client_env, "PATH")?;
         for dir in std::env::split_paths(path_var) {
             let base = if dir.as_os_str().is_empty() {
                 cwd.to_path_buf()
@@ -866,14 +942,38 @@ fn resolve_driver_path(
             if is_executable_file(&candidate) {
                 return Some(candidate);
             }
+            if cfg!(windows)
+                && candidate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| crate::platform::strip_exe_suffix(n).len() == n.len())
+            {
+                let with_exe = crate::platform::append_os_suffix(&candidate, ".exe");
+                if is_executable_file(&with_exe) {
+                    return Some(with_exe);
+                }
+            }
         }
         None
-    } else if rustc_path.is_relative() {
-        let candidate = lexical_normalize(&cwd.join(rustc_path));
-        is_executable_file(&candidate).then_some(candidate)
     } else {
-        let candidate = lexical_normalize(rustc_path);
-        is_executable_file(&candidate).then_some(candidate)
+        let candidate = if rustc_path.is_relative() {
+            lexical_normalize(&cwd.join(rustc_path))
+        } else {
+            lexical_normalize(rustc_path)
+        };
+        if is_executable_file(&candidate) {
+            Some(candidate)
+        } else if cfg!(windows)
+            && candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| crate::platform::strip_exe_suffix(n).len() == n.len())
+        {
+            let with_exe = crate::platform::append_os_suffix(&candidate, ".exe");
+            is_executable_file(&with_exe).then_some(with_exe)
+        } else {
+            None
+        }
     }
 }
 
@@ -881,7 +981,10 @@ fn resolve_settings_toml_path(
     cwd: &Path,
     client_env: &HashMap<String, String>,
 ) -> Option<PathBuf> {
-    if let Some(rh) = client_env.get("RUSTUP_HOME").filter(|s| !s.is_empty()) {
+    if let Some(rh) =
+        crate::client::env::get_env_case_insensitive(client_env, "RUSTUP_HOME")
+            .filter(|s| !s.is_empty())
+    {
         let rh_path = Path::new(rh);
         let base = if rh_path.is_relative() {
             lexical_normalize(&cwd.join(rh_path))
@@ -890,9 +993,12 @@ fn resolve_settings_toml_path(
         };
         Some(base.join("settings.toml"))
     } else {
-        client_env
-            .get("HOME")
+        crate::client::env::get_env_case_insensitive(client_env, "HOME")
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                crate::client::env::get_env_case_insensitive(client_env, "USERPROFILE")
+                    .filter(|s| !s.is_empty())
+            })
             .map(|h| PathBuf::from(h).join(".rustup").join("settings.toml"))
     }
 }
@@ -994,8 +1100,8 @@ async fn execute_driver_probe(
             }
 
             let bin_name = match driver_kind {
-                ProbeDriverKind::Rustc => "rustc",
-                ProbeDriverKind::Clippy => "clippy-driver",
+                ProbeDriverKind::Rustc => crate::platform::exe_name("rustc"),
+                ProbeDriverKind::Clippy => crate::platform::exe_name("clippy-driver"),
                 ProbeDriverKind::Rustdoc => unreachable!(),
             };
             let sysroot_rustc = PathBuf::from(sysroot).join("bin").join(bin_name);
@@ -1005,7 +1111,9 @@ async fn execute_driver_probe(
         ProbeDriverKind::Rustdoc => {
             let mut resolved = None;
             if is_rustup_shim
-                && let Some(sibling) = driver_path.parent().map(|p| p.join("rustc"))
+                && let Some(sibling) = driver_path
+                    .parent()
+                    .map(|p| p.join(crate::platform::exe_name("rustc")))
                 && is_executable_file(&sibling)
                 && let Ok(sysroot_out) = driver_probe_command(&sibling, cwd, client_env)
                     .args(["--print", "sysroot"])
@@ -1017,7 +1125,9 @@ async fn execute_driver_probe(
                     .trim()
                     .to_string();
                 if !sysroot.is_empty() {
-                    let cand = PathBuf::from(sysroot).join("bin").join("rustdoc");
+                    let cand = PathBuf::from(sysroot)
+                        .join("bin")
+                        .join(crate::platform::exe_name("rustdoc"));
                     if let Some(stat) = FileStatStamp::from_regular_file(&cand) {
                         resolved = Some((cand, stat));
                     }
@@ -1290,7 +1400,7 @@ impl CrateTimeStore {
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().flush()?;
-        tmp.persist(&self.path).map_err(|e| e.error)?;
+        tmp.into_temp_path().persist(&self.path).map_err(|e| e.error)?;
 
         let mut inner = self.inner.lock().expect("crate_times inner mutex poisoned");
         inner.flushed_gen = inner.flushed_gen.max(snapshot_gen);
@@ -1514,7 +1624,7 @@ impl LearnedEnvStore {
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().flush()?;
-        tmp.persist(&self.path).map_err(|e| e.error)?;
+        tmp.into_temp_path().persist(&self.path).map_err(|e| e.error)?;
 
         let mut inner = self.inner.lock().expect("learned_env inner mutex poisoned");
         inner.flushed_gen = inner.flushed_gen.max(snapshot_gen);
@@ -1522,12 +1632,554 @@ impl LearnedEnvStore {
     }
 }
 
-#[cfg(test)]
+pub const MAX_BINARY_BASE_STAT_ENTRIES: usize = 512;
+
+/// `ctime`-free file identity immune to Cargo's post-rustc `hard_link(2)` uplift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BinaryFileIdentity {
+    pub dev: u64,        // 0 on Windows
+    pub ino: u64,        // 0 on Windows
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub size_bytes: u64,
+}
+
+impl BinaryFileIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+                size_bytes: meta.len(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let (mtime_sec, mtime_nsec) = match meta.modified() {
+                Ok(ts) => match ts.duration_since(SystemTime::UNIX_EPOCH) {
+                    Ok(d) => (
+                        i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                        d.subsec_nanos(),
+                    ),
+                    Err(e) => {
+                        let d = e.duration();
+                        if d.subsec_nanos() == 0 {
+                            (-(d.as_secs() as i64), 0)
+                        } else {
+                            (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
+                        }
+                    }
+                },
+                Err(_) => (0, 0),
+            };
+            Some(Self {
+                dev: 0,
+                ino: 0,
+                mtime_sec,
+                mtime_nsec,
+                size_bytes: meta.len(),
+            })
+        }
+    }
+
+    /// Captures identity from `fs::symlink_metadata` (does not follow symlinks).
+    /// Returns `Ok(None)` if path does not exist (`ErrorKind::NotFound`) or is not a regular file.
+    pub fn from_path_no_follow(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Self::from_metadata(&meta)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Captures identity from an already-opened `File` (`fstat`); returns `Ok(None)` if not a regular file.
+    pub fn from_file(file: &std::fs::File) -> std::io::Result<Option<Self>> {
+        let meta = file.metadata()?;
+        Ok(Self::from_metadata(&meta))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct BinaryBaseLogicalKey {
+    pub emit_dir: PathBuf,
+    pub crate_name: String,
+    pub crate_type: String,
+    pub target_triple: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BinaryBaseStatEntry {
+    pub emit_path: PathBuf,
+    pub logical_key: BinaryBaseLogicalKey,
+    pub identity: BinaryFileIdentity,
+    pub digest: String,
+    pub size_bytes: u64,
+    pub mutated_by_postprocess: bool,
+    pub is_executable: bool,
+    #[serde(default)]
+    pub last_used_seq: u64,
+}
+
+struct BinaryBaseStatInner {
+    by_path: HashMap<PathBuf, BinaryBaseStatEntry>,
+    by_logical: HashMap<BinaryBaseLogicalKey, PathBuf>,
+    next_seq: u64,
+    write_gen: u64,
+    flushed_gen: u64,
+}
+
+pub struct BinaryBaseStatCache {
+    path: PathBuf,
+    inner: Mutex<BinaryBaseStatInner>,
+    flush_lock: Mutex<()>,
+}
+
+fn repoint_logical_key(
+    by_path: &HashMap<PathBuf, BinaryBaseStatEntry>,
+    by_logical: &mut HashMap<BinaryBaseLogicalKey, PathBuf>,
+    key: &BinaryBaseLogicalKey,
+) {
+    let best = by_path
+        .values()
+        .filter(|e| &e.logical_key == key)
+        .max_by(|a, b| {
+            a.last_used_seq
+                .cmp(&b.last_used_seq)
+                .then_with(|| a.emit_path.cmp(&b.emit_path))
+        });
+    match best {
+        Some(entry) => {
+            by_logical.insert(key.clone(), entry.emit_path.clone());
+        }
+        None => {
+            by_logical.remove(key);
+        }
+    }
+}
+
+impl BinaryBaseStatCache {
+    pub fn open(path: PathBuf) -> Arc<Self> {
+        let mut by_path: HashMap<PathBuf, BinaryBaseStatEntry> = HashMap::new();
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<BinaryBaseStatEntry>>(&bytes) {
+                Ok(entries) => {
+                    for entry in entries {
+                        if entry.emit_path.as_os_str().is_empty()
+                            || crate::cas::CasStore::validate_digest(&entry.digest).is_err()
+                        {
+                            continue;
+                        }
+                        let replace = by_path
+                            .get(&entry.emit_path)
+                            .is_none_or(|existing| entry.last_used_seq >= existing.last_used_seq);
+                        if replace {
+                            by_path.insert(entry.emit_path.clone(), entry);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "ignoring corrupt binary_base_stat_v1.json"
+                    );
+                }
+            },
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to read binary_base_stat_v1.json"
+                    );
+                }
+            }
+        }
+
+        if by_path.len() > MAX_BINARY_BASE_STAT_ENTRIES {
+            let mut entries: Vec<BinaryBaseStatEntry> = by_path.into_values().collect();
+            entries.sort_by(|a, b| {
+                b.last_used_seq
+                    .cmp(&a.last_used_seq)
+                    .then_with(|| b.emit_path.cmp(&a.emit_path))
+            });
+            entries.truncate(MAX_BINARY_BASE_STAT_ENTRIES);
+            by_path = entries
+                .into_iter()
+                .map(|e| (e.emit_path.clone(), e))
+                .collect();
+        }
+
+        let mut by_logical: HashMap<BinaryBaseLogicalKey, PathBuf> = HashMap::new();
+        for entry in by_path.values() {
+            let should_insert = match by_logical.get(&entry.logical_key) {
+                None => true,
+                Some(existing_path) => by_path.get(existing_path).is_none_or(|existing| {
+                    (entry.last_used_seq, &entry.emit_path)
+                        > (existing.last_used_seq, &existing.emit_path)
+                }),
+            };
+            if should_insert {
+                by_logical.insert(entry.logical_key.clone(), entry.emit_path.clone());
+            }
+        }
+
+        let max_seq = by_path.values().map(|e| e.last_used_seq).max().unwrap_or(0);
+        let next_seq = max_seq.saturating_add(1);
+
+        Arc::new(Self {
+            path,
+            inner: Mutex::new(BinaryBaseStatInner {
+                by_path,
+                by_logical,
+                next_seq,
+                write_gen: 0,
+                flushed_gen: 0,
+            }),
+            flush_lock: Mutex::new(()),
+        })
+    }
+
+    /// Pure read lookup (does not mark dirty); checks exact `emit_path` first, then `logical_key`.
+    pub fn lookup(
+        &self,
+        emit_path: &Path,
+        logical_key: Option<&BinaryBaseLogicalKey>,
+    ) -> Option<BinaryBaseStatEntry> {
+        let inner = self
+            .inner
+            .lock()
+            .expect("binary_base_stat inner mutex poisoned");
+        if let Some(entry) = inner.by_path.get(emit_path) {
+            return Some(entry.clone());
+        }
+        if let Some(lk) = logical_key
+            && let Some(path) = inner.by_logical.get(lk)
+        {
+            return inner.by_path.get(path).cloned();
+        }
+        None
+    }
+
+    /// Rejects invalid `digest` (`CasStore::validate_digest`) or empty `emit_path`.
+    /// Always assigns `entry.last_used_seq = inner.next_seq; inner.next_seq += 1` (ignoring caller value),
+    /// updates `by_path` + `by_logical`, evicts oldest over `MAX_BINARY_BASE_STAT_ENTRIES` while cleaning/repointing
+    /// `by_logical`, and marks dirty.
+    pub fn record(&self, mut entry: BinaryBaseStatEntry) {
+        if entry.emit_path.as_os_str().is_empty()
+            || crate::cas::CasStore::validate_digest(&entry.digest).is_err()
+        {
+            return;
+        }
+        let mut inner_guard = self
+            .inner
+            .lock()
+            .expect("binary_base_stat inner mutex poisoned");
+        let inner = &mut *inner_guard;
+        entry.last_used_seq = inner.next_seq;
+        inner.next_seq = inner.next_seq.saturating_add(1);
+
+        let emit_path = entry.emit_path.clone();
+        let new_logical_key = entry.logical_key.clone();
+        if let Some(old) = inner.by_path.insert(emit_path.clone(), entry)
+            && old.logical_key != new_logical_key
+            && inner.by_logical.get(&old.logical_key) == Some(&emit_path)
+        {
+            repoint_logical_key(&inner.by_path, &mut inner.by_logical, &old.logical_key);
+        }
+        inner.by_logical.insert(new_logical_key, emit_path);
+
+        while inner.by_path.len() > MAX_BINARY_BASE_STAT_ENTRIES {
+            let Some(oldest_path) = inner
+                .by_path
+                .iter()
+                .min_by(|(pa, ea), (pb, eb)| {
+                    ea.last_used_seq
+                        .cmp(&eb.last_used_seq)
+                        .then_with(|| pa.cmp(pb))
+                })
+                .map(|(p, _)| p.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = inner.by_path.remove(&oldest_path)
+                && inner.by_logical.get(&evicted.logical_key) == Some(&evicted.emit_path)
+            {
+                repoint_logical_key(&inner.by_path, &mut inner.by_logical, &evicted.logical_key);
+            }
+        }
+
+        inner.write_gen = inner.write_gen.saturating_add(1);
+    }
+
+    pub fn flush_if_dirty(&self) -> anyhow::Result<()> {
+        let _flush_guard = self
+            .flush_lock
+            .lock()
+            .expect("binary_base_stat flush_lock poisoned");
+        let (snapshot_gen, mut snapshot) = {
+            let inner = self
+                .inner
+                .lock()
+                .expect("binary_base_stat inner mutex poisoned");
+            if inner.flushed_gen == inner.write_gen {
+                return Ok(());
+            }
+            let entries: Vec<BinaryBaseStatEntry> = inner.by_path.values().cloned().collect();
+            (inner.write_gen, entries)
+        };
+        snapshot.sort_by(|a, b| {
+            a.last_used_seq
+                .cmp(&b.last_used_seq)
+                .then_with(|| a.emit_path.cmp(&b.emit_path))
+        });
+
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create binary_base_stat parent directory {}",
+                parent.display()
+            )
+        })?;
+        let bytes = serde_json::to_vec(&snapshot)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().flush()?;
+        tmp.into_temp_path().persist(&self.path).map_err(|e| e.error)?;
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("binary_base_stat inner mutex poisoned");
+        inner.flushed_gen = inner.flushed_gen.max(snapshot_gen);
+        Ok(())
+    }
+}
+
+pub const MAX_OUTPUT_STAT_ENTRIES: usize = 65_536;
+pub const OUTPUT_STAT_CACHE_FILE_NAME: &str = "output_stat_cache_v1.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutputStatEntry {
+    pub path: PathBuf,
+    pub identity: BinaryFileIdentity,
+    pub digest: String,
+    #[serde(default)]
+    pub last_used_seq: u64,
+}
+
+struct OutputStatInner {
+    by_path: HashMap<PathBuf, OutputStatEntry>,
+    next_seq: u64,
+    write_gen: u64,
+    flushed_gen: u64,
+}
+
+pub struct OutputStatCache {
+    path: PathBuf,
+    inner: Mutex<OutputStatInner>,
+    flush_lock: Mutex<()>,
+}
+
+impl OutputStatCache {
+    pub fn open(path: PathBuf) -> Arc<Self> {
+        let mut by_path: HashMap<PathBuf, OutputStatEntry> = HashMap::new();
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<OutputStatEntry>>(&bytes) {
+                Ok(entries) => {
+                    for entry in entries {
+                        if entry.path.as_os_str().is_empty()
+                            || crate::cas::CasStore::validate_digest(&entry.digest).is_err()
+                        {
+                            continue;
+                        }
+                        let replace = by_path
+                            .get(&entry.path)
+                            .is_none_or(|existing| entry.last_used_seq >= existing.last_used_seq);
+                        if replace {
+                            by_path.insert(entry.path.clone(), entry);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "ignoring corrupt output_stat_cache_v1.json"
+                    );
+                }
+            },
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to read output_stat_cache_v1.json"
+                    );
+                }
+            }
+        }
+
+        if by_path.len() > MAX_OUTPUT_STAT_ENTRIES {
+            let mut entries: Vec<OutputStatEntry> = by_path.into_values().collect();
+            entries.sort_by(|a, b| {
+                b.last_used_seq
+                    .cmp(&a.last_used_seq)
+                    .then_with(|| b.path.cmp(&a.path))
+            });
+            entries.truncate(MAX_OUTPUT_STAT_ENTRIES);
+            by_path = entries.into_iter().map(|e| (e.path.clone(), e)).collect();
+        }
+
+        let max_seq = by_path.values().map(|e| e.last_used_seq).max().unwrap_or(0);
+        let next_seq = max_seq.saturating_add(1);
+
+        Arc::new(Self {
+            path,
+            inner: Mutex::new(OutputStatInner {
+                by_path,
+                next_seq,
+                write_gen: 0,
+                flushed_gen: 0,
+            }),
+            flush_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn verify_digest(
+        &self,
+        path_key: &Path,
+        current_identity: &BinaryFileIdentity,
+        expected_digest: &str,
+    ) -> bool {
+        let mut inner_guard = self.inner.lock().expect("output_stat inner mutex poisoned");
+        let inner = &mut *inner_guard;
+        let seq = inner.next_seq;
+        if let Some(entry) = inner.by_path.get_mut(path_key)
+            && entry.identity == *current_identity
+            && entry.digest == expected_digest
+        {
+            entry.last_used_seq = seq;
+            inner.next_seq = seq.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    pub fn record_batch(&self, entries: &[(PathBuf, BinaryFileIdentity, String)]) {
+        let valid_count = entries
+            .iter()
+            .filter(|(p, _, d)| !p.as_os_str().is_empty() && crate::cas::CasStore::validate_digest(d).is_ok())
+            .count();
+        if valid_count == 0 {
+            return;
+        }
+
+        let mut inner_guard = self.inner.lock().expect("output_stat inner mutex poisoned");
+        let inner = &mut *inner_guard;
+        for (path, identity, digest) in entries {
+            if path.as_os_str().is_empty() || crate::cas::CasStore::validate_digest(digest).is_err()
+            {
+                continue;
+            }
+            let seq = inner.next_seq;
+            inner.next_seq = seq.saturating_add(1);
+            inner.by_path.insert(
+                path.clone(),
+                OutputStatEntry {
+                    path: path.clone(),
+                    identity: *identity,
+                    digest: digest.clone(),
+                    last_used_seq: seq,
+                },
+            );
+        }
+
+        let excess = inner.by_path.len().saturating_sub(MAX_OUTPUT_STAT_ENTRIES);
+        if excess == 1 {
+            if let Some(oldest_path) = inner
+                .by_path
+                .iter()
+                .min_by(|(pa, ea), (pb, eb)| {
+                    ea.last_used_seq
+                        .cmp(&eb.last_used_seq)
+                        .then_with(|| pa.cmp(pb))
+                })
+                .map(|(p, _)| p.clone())
+            {
+                inner.by_path.remove(&oldest_path);
+            }
+        } else if excess > 1 {
+            let mut ranked: Vec<(u64, PathBuf)> = inner
+                .by_path
+                .values()
+                .map(|e| (e.last_used_seq, e.path.clone()))
+                .collect();
+            ranked.sort();
+            for (_, path) in ranked.into_iter().take(excess) {
+                inner.by_path.remove(&path);
+            }
+        }
+
+        inner.write_gen = inner.write_gen.saturating_add(1);
+    }
+
+    pub fn flush_if_dirty(&self) -> std::io::Result<()> {
+        let _flush_guard = self
+            .flush_lock
+            .lock()
+            .expect("output_stat flush_lock poisoned");
+        let (snapshot_gen, mut snapshot) = {
+            let inner = self.inner.lock().expect("output_stat inner mutex poisoned");
+            if inner.flushed_gen == inner.write_gen {
+                return Ok(());
+            }
+            let entries: Vec<OutputStatEntry> = inner.by_path.values().cloned().collect();
+            (inner.write_gen, entries)
+        };
+        snapshot.sort_by(|a, b| {
+            a.last_used_seq
+                .cmp(&b.last_used_seq)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let bytes = serde_json::to_vec(&snapshot).map_err(std::io::Error::other)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().flush()?;
+        tmp.into_temp_path()
+            .persist(&self.path)
+            .map_err(|e| e.error)?;
+
+        let mut inner = self.inner.lock().expect("output_stat inner mutex poisoned");
+        inner.flushed_gen = inner.flushed_gen.max(snapshot_gen);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::client::dag::DagStore;
     use std::fs::{File, OpenOptions};
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn file_hash_cache_racy_mtime_guard_and_hit() {
@@ -2635,5 +3287,331 @@ esac
                 .await,
             None
         );
+    }
+
+    #[test]
+    fn binary_base_stat_cache_dual_index_ctime_immunity_and_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("client").join("binary_base_stat_v1.json");
+
+        // Missing path -> Ok(None); symlink -> Ok(None).
+        let missing = dir.path().join("does_not_exist");
+        assert_eq!(BinaryFileIdentity::from_path_no_follow(&missing).unwrap(), None);
+
+        let real_bin = dir.path().join("app-111");
+        std::fs::write(&real_bin, b"elf-payload-1").unwrap();
+        let sym_bin = dir.path().join("app-sym");
+        std::os::unix::fs::symlink(&real_bin, &sym_bin).unwrap();
+        assert_eq!(BinaryFileIdentity::from_path_no_follow(&sym_bin).unwrap(), None);
+
+        // Hard-link uplift mutates st_ctime on Unix; BinaryFileIdentity must remain unchanged.
+        let id_before = BinaryFileIdentity::from_path_no_follow(&real_bin)
+            .unwrap()
+            .expect("regular file identity");
+        let uplifted = dir.path().join("app-uplift");
+        std::fs::hard_link(&real_bin, &uplifted).unwrap();
+        let id_after = BinaryFileIdentity::from_path_no_follow(&real_bin)
+            .unwrap()
+            .expect("regular file identity after hard_link");
+        assert_eq!(id_after, id_before);
+        let id_from_handle = BinaryFileIdentity::from_file(&File::open(&real_bin).unwrap())
+            .unwrap()
+            .expect("open file identity");
+        assert_eq!(id_from_handle, id_before);
+
+        // Corrupt persisted file starts empty cleanly.
+        std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        std::fs::write(&store_path, b"not-valid-json{{{").unwrap();
+        let cache = BinaryBaseStatCache::open(store_path.clone());
+        assert_eq!(cache.lookup(&real_bin, None), None);
+        // Clean flush when nothing recorded is a no-op.
+        cache.flush_if_dirty().unwrap();
+
+        let digest_1 = "1".repeat(64);
+        let digest_2 = "2".repeat(64);
+        let logical = BinaryBaseLogicalKey {
+            emit_dir: dir.path().to_path_buf(),
+            crate_name: "app".to_string(),
+            crate_type: "bin".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+
+        // Invalid digest or empty emit_path are rejected.
+        cache.record(BinaryBaseStatEntry {
+            emit_path: PathBuf::new(),
+            logical_key: logical.clone(),
+            identity: id_before,
+            digest: digest_1.clone(),
+            size_bytes: 13,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 999,
+        });
+        cache.record(BinaryBaseStatEntry {
+            emit_path: real_bin.clone(),
+            logical_key: logical.clone(),
+            identity: id_before,
+            digest: "bad-digest".to_string(),
+            size_bytes: 13,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 999,
+        });
+        assert_eq!(cache.lookup(&real_bin, Some(&logical)), None);
+
+        // Exact hit + logical-key fallback across -C extra-filename change.
+        cache.record(BinaryBaseStatEntry {
+            emit_path: real_bin.clone(),
+            logical_key: logical.clone(),
+            identity: id_before,
+            digest: digest_1.clone(),
+            size_bytes: 13,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 999, // ignored; assigned monotonically
+        });
+        let hit_exact = cache.lookup(&real_bin, Some(&logical)).unwrap();
+        assert_eq!(hit_exact.digest, digest_1);
+        assert_eq!(hit_exact.last_used_seq, 1);
+
+        let new_extra_bin = dir.path().join("app-222");
+        let hit_logical = cache.lookup(&new_extra_bin, Some(&logical)).unwrap();
+        assert_eq!(hit_logical.emit_path, real_bin);
+        assert_eq!(hit_logical.digest, digest_1);
+
+        // Recording a newer entry for the same logical key updates by_logical to app-222.
+        cache.record(BinaryBaseStatEntry {
+            emit_path: new_extra_bin.clone(),
+            logical_key: logical.clone(),
+            identity: id_before,
+            digest: digest_2.clone(),
+            size_bytes: 20,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 0,
+        });
+        let hit_latest = cache
+            .lookup(&dir.path().join("app-333"), Some(&logical))
+            .unwrap();
+        assert_eq!(hit_latest.emit_path, new_extra_bin);
+        assert_eq!(hit_latest.digest, digest_2);
+        assert_eq!(hit_latest.last_used_seq, 2);
+
+        // Flush + reload selects max last_used_seq per logical_key deterministically.
+        cache.flush_if_dirty().unwrap();
+        let reloaded = BinaryBaseStatCache::open(store_path.clone());
+        assert_eq!(
+            reloaded.lookup(&real_bin, None).unwrap().digest,
+            digest_1
+        );
+        let reloaded_logical = reloaded
+            .lookup(&dir.path().join("app-333"), Some(&logical))
+            .unwrap();
+        assert_eq!(reloaded_logical.emit_path, new_extra_bin);
+        assert_eq!(reloaded_logical.digest, digest_2);
+
+        // LRU cap enforcement at MAX_BINARY_BASE_STAT_ENTRIES (512):
+        // Case A: oldest entry has a unique logical_key -> eviction removes by_logical too.
+        let unique_lk = BinaryBaseLogicalKey {
+            emit_dir: dir.path().to_path_buf(),
+            crate_name: "unique_oldest".to_string(),
+            crate_type: "bin".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+        let unique_path = dir.path().join("unique_oldest");
+        let shared_lk = BinaryBaseLogicalKey {
+            emit_dir: dir.path().to_path_buf(),
+            crate_name: "shared".to_string(),
+            crate_type: "bin".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+        let shared_old_path = dir.path().join("shared-1");
+        let shared_new_path = dir.path().join("shared-2");
+
+        let cap_cache = BinaryBaseStatCache::open(dir.path().join("cap.json"));
+        cap_cache.record(BinaryBaseStatEntry {
+            emit_path: unique_path.clone(),
+            logical_key: unique_lk.clone(),
+            identity: id_before,
+            digest: digest_1.clone(),
+            size_bytes: 10,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 0,
+        });
+        cap_cache.record(BinaryBaseStatEntry {
+            emit_path: shared_old_path.clone(),
+            logical_key: shared_lk.clone(),
+            identity: id_before,
+            digest: digest_1.clone(),
+            size_bytes: 10,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 0,
+        });
+        cap_cache.record(BinaryBaseStatEntry {
+            emit_path: shared_new_path.clone(),
+            logical_key: shared_lk.clone(),
+            identity: id_before,
+            digest: digest_2.clone(),
+            size_bytes: 10,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 0,
+        });
+        for i in 3..MAX_BINARY_BASE_STAT_ENTRIES {
+            cap_cache.record(BinaryBaseStatEntry {
+                emit_path: dir.path().join(format!("filler-{i}")),
+                logical_key: BinaryBaseLogicalKey {
+                    emit_dir: dir.path().to_path_buf(),
+                    crate_name: format!("filler_{i}"),
+                    crate_type: "bin".to_string(),
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                },
+                identity: id_before,
+                digest: digest_1.clone(),
+                size_bytes: 10,
+                mutated_by_postprocess: false,
+                is_executable: true,
+                last_used_seq: 0,
+            });
+        }
+        // Recording 513th entry evicts unique_oldest -> unique_lk must be cleaned from by_logical.
+        cap_cache.record(BinaryBaseStatEntry {
+            emit_path: dir.path().join("overflow-1"),
+            logical_key: BinaryBaseLogicalKey {
+                emit_dir: dir.path().to_path_buf(),
+                crate_name: "overflow_1".to_string(),
+                crate_type: "bin".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            },
+            identity: id_before,
+            digest: digest_1.clone(),
+            size_bytes: 10,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 0,
+        });
+        assert_eq!(
+            cap_cache.lookup(&dir.path().join("other"), Some(&unique_lk)),
+            None
+        );
+
+        // Case B: overwrite shared_new_path with a different logical key while shared_old_path still survives
+        // -> by_logical for shared_lk must repoint to shared_old_path (and if shared_old_path is also evicted, remove).
+        cap_cache.record(BinaryBaseStatEntry {
+            emit_path: shared_new_path.clone(),
+            logical_key: BinaryBaseLogicalKey {
+                emit_dir: dir.path().to_path_buf(),
+                crate_name: "reassigned".to_string(),
+                crate_type: "bin".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            },
+            identity: id_before,
+            digest: digest_2.clone(),
+            size_bytes: 10,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 0,
+        });
+        let repointed = cap_cache
+            .lookup(&dir.path().join("shared-miss"), Some(&shared_lk))
+            .unwrap();
+        assert_eq!(repointed.emit_path, shared_old_path);
+        assert_eq!(repointed.digest, digest_1);
+
+        // Evict shared_old_path by pushing one more filler -> shared_lk now has 0 surviving entries.
+        cap_cache.record(BinaryBaseStatEntry {
+            emit_path: dir.path().join("overflow-2"),
+            logical_key: BinaryBaseLogicalKey {
+                emit_dir: dir.path().to_path_buf(),
+                crate_name: "overflow_2".to_string(),
+                crate_type: "bin".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            },
+            identity: id_before,
+            digest: digest_1,
+            size_bytes: 10,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 0,
+        });
+        assert_eq!(
+            cap_cache.lookup(&dir.path().join("shared-miss"), Some(&shared_lk)),
+            None
+        );
+    }
+
+    #[test]
+    fn output_stat_cache_roundtrip_lru_and_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("nested").join(OUTPUT_STAT_CACHE_FILE_NAME);
+        let dwo_a = dir.path().join("a.dwo");
+        let dwo_b = dir.path().join("b.dwo");
+        std::fs::write(&dwo_a, b"dwo-a-v1").unwrap();
+        std::fs::write(&dwo_b, b"dwo-b-v1").unwrap();
+
+        let id_a = BinaryFileIdentity::from_path_no_follow(&dwo_a)
+            .unwrap()
+            .unwrap();
+        let id_b = BinaryFileIdentity::from_path_no_follow(&dwo_b)
+            .unwrap()
+            .unwrap();
+        let digest_a = blake3::hash(b"dwo-a-v1").to_hex().to_string();
+        let digest_b = blake3::hash(b"dwo-b-v1").to_hex().to_string();
+
+        let cache = OutputStatCache::open(cache_path.clone());
+        assert!(!cache.verify_digest(&dwo_a, &id_a, &digest_a));
+
+        // Corrupt/empty path and invalid digest are ignored; valid entries are recorded.
+        cache.record_batch(&[
+            (PathBuf::new(), id_a, digest_a.clone()),
+            (dwo_a.clone(), id_a, "not-a-digest".to_string()),
+            (dwo_a.clone(), id_a, digest_a.clone()),
+            (dwo_b.clone(), id_b, digest_b.clone()),
+        ]);
+        assert!(cache.verify_digest(&dwo_a, &id_a, &digest_a));
+        assert!(cache.verify_digest(&dwo_b, &id_b, &digest_b));
+        assert!(!cache.verify_digest(&dwo_a, &id_a, &digest_b));
+
+        cache.flush_if_dirty().unwrap();
+        assert!(cache_path.exists());
+
+        // Reopen from persisted JSON.
+        let reopened = OutputStatCache::open(cache_path.clone());
+        assert!(reopened.verify_digest(&dwo_a, &id_a, &digest_a));
+        assert!(reopened.verify_digest(&dwo_b, &id_b, &digest_b));
+
+        // Size change invalidates.
+        std::fs::write(&dwo_a, b"dwo-a-v2-longer").unwrap();
+        let id_a_size = BinaryFileIdentity::from_path_no_follow(&dwo_a)
+            .unwrap()
+            .unwrap();
+        assert!(!reopened.verify_digest(&dwo_a, &id_a_size, &digest_a));
+
+        // Mtime change (with same size) invalidates.
+        let mut id_b_mtime = id_b;
+        id_b_mtime.mtime_sec += 10;
+        assert!(!reopened.verify_digest(&dwo_b, &id_b_mtime, &digest_b));
+
+        // Corrupt JSON fails open to empty cache.
+        std::fs::write(&cache_path, b"{not valid json").unwrap();
+        let corrupt = OutputStatCache::open(cache_path);
+        assert!(!corrupt.verify_digest(&dwo_b, &id_b, &digest_b));
+
+        // LRU eviction caps at MAX_OUTPUT_STAT_ENTRIES, keeping recently verified entries.
+        let lru_cache = OutputStatCache::open(dir.path().join("lru.json"));
+        let mut batch = Vec::with_capacity(MAX_OUTPUT_STAT_ENTRIES);
+        for i in 0..MAX_OUTPUT_STAT_ENTRIES {
+            batch.push((dir.path().join(format!("f-{i}.dwo")), id_b, digest_b.clone()));
+        }
+        lru_cache.record_batch(&batch);
+        // Touch f-0.dwo so it becomes MRU and f-1.dwo becomes LRU.
+        assert!(lru_cache.verify_digest(&dir.path().join("f-0.dwo"), &id_b, &digest_b));
+
+        lru_cache.record_batch(&[(dir.path().join("overflow.dwo"), id_b, digest_b.clone())]);
+        assert!(lru_cache.verify_digest(&dir.path().join("f-0.dwo"), &id_b, &digest_b));
+        assert!(!lru_cache.verify_digest(&dir.path().join("f-1.dwo"), &id_b, &digest_b));
+        assert!(lru_cache.verify_digest(&dir.path().join("overflow.dwo"), &id_b, &digest_b));
     }
 }

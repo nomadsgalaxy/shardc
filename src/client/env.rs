@@ -12,11 +12,39 @@ const MAX_CARGO_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_ENV_KEY_LEN: usize = 128;
 const MAX_NON_LITERAL_MACRO_SPAN_BYTES: usize = 256;
 
+/// Looks up `key` in `env` using an O(1) exact lookup first, then an ASCII
+/// case-insensitive scan. Used for known system/tool keys (`PATH`, `HOME`,
+/// `USERPROFILE`, `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`, `CLIPPY_CONF_DIR`).
+pub fn get_env_case_insensitive<'a>(
+    env: &'a HashMap<String, String>,
+    key: &str,
+) -> Option<&'a String> {
+    env.get(key).or_else(|| {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    })
+}
+
+/// Looks up `key` in `env` using Windows case-insensitive semantics when
+/// `cfg!(windows)` and exact case-sensitive semantics on Unix.
+pub fn get_env_for_platform<'a>(
+    env: &'a HashMap<String, String>,
+    key: &str,
+) -> Option<&'a String> {
+    if cfg!(windows) {
+        get_env_case_insensitive(env, key)
+    } else {
+        env.get(key)
+    }
+}
+
 /// Returns `true` if `key` is unconditionally excluded from remote forwarding,
 /// even when listed in `client.forward_env`.
 pub fn is_hard_denied_env(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
     matches!(
-        key,
+        upper.as_str(),
         "CARGO_MAKEFLAGS"
             | "MAKEFLAGS"
             | "MFLAGS"
@@ -24,25 +52,22 @@ pub fn is_hard_denied_env(key: &str) -> bool {
             | "SHARDC_AUTH_TOKEN"
             | "SHARDC_BUILD_ID"
             | "SHARDC_HYDRATION_RUN_ID"
-    ) || key.eq_ignore_ascii_case("RUSTDOC")
-        || key.eq_ignore_ascii_case("RUSTDOCFLAGS")
-        || key
-            .as_bytes()
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"RUSTDOC_"))
+            | "RUSTDOC"
+            | "RUSTDOCFLAGS"
+    ) || upper.starts_with("RUSTDOC_")
 }
 
 /// Returns `true` if `key` looks like a secret, credential, or connection string
 /// that must never be automatically forwarded without explicit `client.forward_env` opt-in.
 pub fn is_secret_env(key: &str) -> bool {
-    if key.starts_with("CARGO_BIN_EXE_")
-        || key == "CARGO_TARGET_TMPDIR"
-        || is_allowlisted_cargo_env(key)
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("CARGO_BIN_EXE_")
+        || upper == "CARGO_TARGET_TMPDIR"
+        || is_allowlisted_cargo_env(&upper)
     {
         return false;
     }
 
-    let upper = key.to_ascii_uppercase();
     const PREFIXES: &[&str] = &[
         "AWS_",
         "GCP_",
@@ -106,15 +131,16 @@ pub fn is_secret_env(key: &str) -> bool {
 /// Returns `true` if `key` is volatile host/session noise that varies across
 /// client machines and must never be auto-forwarded.
 pub fn is_host_noise_env(key: &str) -> bool {
-    if key.starts_with("CARGO_BIN_EXE_")
-        || key == "CARGO_TARGET_TMPDIR"
-        || is_allowlisted_cargo_env(key)
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("CARGO_BIN_EXE_")
+        || upper == "CARGO_TARGET_TMPDIR"
+        || is_allowlisted_cargo_env(&upper)
     {
         return false;
     }
 
     if matches!(
-        key,
+        upper.as_str(),
         "PATH"
             | "HOME"
             | "USER"
@@ -144,6 +170,49 @@ pub fn is_host_noise_env(key: &str) -> bool {
             | "HOSTNAME"
             | "MAIL"
             | "WINDOWID"
+            | "USERPROFILE"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "COMPUTERNAME"
+            | "USERNAME"
+            | "USERDOMAIN"
+            | "USERDOMAIN_ROAMINGPROFILE"
+            | "SESSIONNAME"
+            | "LOGONSERVER"
+            | "COMSPEC"
+            | "PATHEXT"
+            | "WINDIR"
+            | "SYSTEMROOT"
+            | "SYSTEMDRIVE"
+            | "HOMEDRIVE"
+            | "HOMEPATH"
+            | "PSMODULEPATH"
+            | "WT_SESSION"
+            | "WT_PROFILE_ID"
+            | "NUMBER_OF_PROCESSORS"
+            | "OS"
+            | "PROGRAMFILES"
+            | "PROGRAMFILES(X86)"
+            | "PROGRAMW6432"
+            | "PROGRAMDATA"
+            | "COMMONPROGRAMFILES"
+            | "COMMONPROGRAMFILES(X86)"
+            | "COMMONPROGRAMW6432"
+            | "PUBLIC"
+            | "ALLUSERSPROFILE"
+            | "VCINSTALLDIR"
+            | "VSINSTALLDIR"
+            | "VCTOOLSINSTALLDIR"
+            | "WINDOWSSDKDIR"
+            | "WINDOWSSDKVERSION"
+            | "WINDOWSSDKLIBVERSION"
+            | "INCLUDE"
+            | "LIB"
+            | "LIBPATH"
+            | "PROMPT"
+            | "CHOCOLATEYINSTALL"
+            | "SCOOP"
+            | "MSYSTEM"
     ) {
         return true;
     }
@@ -160,8 +229,14 @@ pub fn is_host_noise_env(key: &str) -> bool {
         "ANTIGRAVITY_",
         "TERM_",
         "SHARDC_",
+        "PROCESSOR_",
+        "VSCMD_",
+        "VS140",
+        "VS150",
+        "VS160",
+        "VS170",
     ];
-    PREFIXES.iter().any(|p| key.starts_with(p))
+    PREFIXES.iter().any(|p| upper.starts_with(p))
 }
 
 /// Returns `true` if `key` may be automatically forwarded when discovered by
@@ -466,6 +541,36 @@ fn match_env_macro_delimiter(bytes: &[u8], idx: usize) -> Option<usize> {
     }
 }
 
+fn match_include_macro_delimiter(bytes: &[u8], idx: usize) -> Option<usize> {
+    let rest = &bytes[idx..];
+    let name_len = if rest.starts_with(b"include_bytes") {
+        13
+    } else if rest.starts_with(b"include_str") {
+        11
+    } else if rest.starts_with(b"include") {
+        7
+    } else {
+        return None;
+    };
+
+    let mut j = idx + name_len;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'!') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if matches!(bytes.get(j), Some(b'(' | b'[' | b'{')) {
+        Some(j)
+    } else {
+        None
+    }
+}
+
 /// Attempts to skip a Rust comment, character literal, raw string literal, or
 /// normal string literal starting at `i`, returning `Some(next_i)`. For a `'`
 /// that begins a lifetime rather than a char literal, returns `Some(i + 1)`.
@@ -567,12 +672,34 @@ fn scan_balanced_macro_span(bytes: &[u8], delim_idx: usize) -> Option<usize> {
 /// Scans Rust source bytes in a single linear pass for `env!("...")` and
 /// `option_env!("...")` keys, handling line comments, nested block comments,
 /// char/byte-char literals, lifetimes, raw identifiers, and raw strings.
+#[cfg(test)]
 fn scan_rs_bytes_for_env_macros(
     bytes: &[u8],
     scan_doc_comments: bool,
     out_keys: &mut HashSet<String>,
     found_bin_exe_prefix: &mut bool,
     found_tmpdir: &mut bool,
+) {
+    let mut has_non_include_out_dir_env = false;
+    scan_rs_bytes_for_env_macros_inner(
+        bytes,
+        scan_doc_comments,
+        false,
+        out_keys,
+        found_bin_exe_prefix,
+        found_tmpdir,
+        &mut has_non_include_out_dir_env,
+    );
+}
+
+fn scan_rs_bytes_for_env_macros_inner(
+    bytes: &[u8],
+    scan_doc_comments: bool,
+    in_include_macro: bool,
+    out_keys: &mut HashSet<String>,
+    found_bin_exe_prefix: &mut bool,
+    found_tmpdir: &mut bool,
+    has_non_include_out_dir_env: &mut bool,
 ) {
     let mut i = 0;
     while i < bytes.len() {
@@ -587,12 +714,14 @@ fn scan_rs_bytes_for_env_macros(
                     .iter()
                     .position(|&b| b == b'\n')
                     .map_or(bytes.len(), |off| i + 3 + off);
-                scan_rs_bytes_for_env_macros(
+                scan_rs_bytes_for_env_macros_inner(
                     &bytes[i + 3..line_end],
                     false,
+                    in_include_macro,
                     out_keys,
                     found_bin_exe_prefix,
                     found_tmpdir,
+                    has_non_include_out_dir_env,
                 );
                 i = line_end;
                 continue;
@@ -607,12 +736,14 @@ fn scan_rs_bytes_for_env_macros(
                 let end_i = try_skip_rust_non_code(bytes, i).unwrap_or(bytes.len());
                 if end_i >= i + 5 && &bytes[end_i - 2..end_i] == b"*/" {
                     for line in bytes[i + 3..end_i - 2].split(|&b| b == b'\n') {
-                        scan_rs_bytes_for_env_macros(
+                        scan_rs_bytes_for_env_macros_inner(
                             line,
                             false,
+                            in_include_macro,
                             out_keys,
                             found_bin_exe_prefix,
                             found_tmpdir,
+                            has_non_include_out_dir_env,
                         );
                     }
                 }
@@ -623,6 +754,28 @@ fn scan_rs_bytes_for_env_macros(
 
         if let Some(next_i) = try_skip_rust_non_code(bytes, i) {
             i = next_i;
+            continue;
+        }
+
+        if bytes[i] == b'i'
+            && is_ident_boundary(bytes, i)
+            && let Some(delim_idx) = match_include_macro_delimiter(bytes, i)
+        {
+            if let Some(after_close) = scan_balanced_macro_span(bytes, delim_idx) {
+                scan_rs_bytes_for_env_macros_inner(
+                    &bytes[delim_idx + 1..after_close - 1],
+                    scan_doc_comments,
+                    true,
+                    out_keys,
+                    found_bin_exe_prefix,
+                    found_tmpdir,
+                    has_non_include_out_dir_env,
+                );
+                i = after_close;
+            } else {
+                // Fail closed on unclosed/oversized include! span: scan remainder with in_include_macro = false.
+                i = delim_idx + 1;
+            }
             continue;
         }
 
@@ -644,6 +797,9 @@ fn scan_rs_bytes_for_env_macros(
                     }
                     if key == "CARGO_TARGET_TMPDIR" {
                         *found_tmpdir = true;
+                    }
+                    if key == "OUT_DIR" && !in_include_macro {
+                        *has_non_include_out_dir_env = true;
                     }
                     out_keys.insert(key);
                 }
@@ -685,6 +841,7 @@ struct RsEnvScanState {
     scan_doc_comments: bool,
     found_bin_exe: bool,
     found_tmpdir: bool,
+    has_non_include_out_dir_env: bool,
     discovered_keys: HashSet<String>,
     files_scanned: usize,
     bytes_scanned: usize,
@@ -743,12 +900,14 @@ impl RsEnvScanState {
         }
         self.files_scanned += 1;
         self.bytes_scanned += buf.len();
-        scan_rs_bytes_for_env_macros(
+        scan_rs_bytes_for_env_macros_inner(
             &buf,
             self.scan_doc_comments,
+            false,
             &mut self.discovered_keys,
             &mut self.found_bin_exe,
             &mut self.found_tmpdir,
+            &mut self.has_non_include_out_dir_env,
         );
         if partial && !self.on_demand_satisfied() {
             self.truncated = true;
@@ -784,6 +943,7 @@ impl RsEnvScanState {
 struct RsScanOutcome {
     include_bin_exe: bool,
     include_target_tmpdir: bool,
+    has_non_include_out_dir_env: bool,
     discovered_keys: HashSet<String>,
     truncated: bool,
 }
@@ -823,6 +983,7 @@ fn scan_crate_rs_for_env_with_limits(
         return RsScanOutcome {
             include_bin_exe: has_bin_exe_env,
             include_target_tmpdir: has_tmpdir_env,
+            has_non_include_out_dir_env: false,
             discovered_keys: HashSet::new(),
             truncated: false,
         };
@@ -832,6 +993,7 @@ fn scan_crate_rs_for_env_with_limits(
         return RsScanOutcome {
             include_bin_exe: false,
             include_target_tmpdir: false,
+            has_non_include_out_dir_env: false,
             discovered_keys: HashSet::new(),
             truncated: false,
         };
@@ -844,6 +1006,7 @@ fn scan_crate_rs_for_env_with_limits(
         scan_doc_comments,
         found_bin_exe: false,
         found_tmpdir: false,
+        has_non_include_out_dir_env: false,
         discovered_keys: HashSet::new(),
         files_scanned: 0,
         bytes_scanned: 0,
@@ -885,6 +1048,7 @@ fn scan_crate_rs_for_env_with_limits(
     RsScanOutcome {
         include_bin_exe: has_bin_exe_env && state.found_bin_exe,
         include_target_tmpdir: has_tmpdir_env && state.found_tmpdir,
+        has_non_include_out_dir_env: collect_general_keys && state.has_non_include_out_dir_env,
         discovered_keys: if collect_general_keys {
             state.discovered_keys
         } else {
@@ -892,6 +1056,190 @@ fn scan_crate_rs_for_env_with_limits(
         },
         truncated,
     }
+}
+
+/// A raw relative path literal extracted from `include_str!("...")`,
+/// `include_bytes!("...")`, or `include!("...")` in a `.rs` file inside a crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrateIncludeLiteral {
+    pub rs_file: PathBuf,
+    pub literal: String,
+}
+
+fn scan_rs_bytes_for_parent_includes(bytes: &[u8], out: &mut Vec<String>) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next_i) = try_skip_rust_non_code(bytes, i) {
+            i = next_i;
+            continue;
+        }
+
+        if bytes[i] == b'i'
+            && is_ident_boundary(bytes, i)
+            && let Some(delim_idx) = match_include_macro_delimiter(bytes, i)
+        {
+            let expected_close = match bytes[delim_idx] {
+                b'(' => b')',
+                b'[' => b']',
+                b'{' => b'}',
+                _ => unreachable!(),
+            };
+            let mut arg_start = delim_idx + 1;
+            while arg_start < bytes.len() && bytes[arg_start].is_ascii_whitespace() {
+                arg_start += 1;
+            }
+            if let Some((lit, consumed)) = try_parse_rust_string_literal(&bytes[arg_start..]) {
+                let mut close_idx = arg_start + consumed;
+                while close_idx < bytes.len() && bytes[close_idx].is_ascii_whitespace() {
+                    close_idx += 1;
+                }
+                if bytes.get(close_idx) == Some(&b',') {
+                    close_idx += 1;
+                    while close_idx < bytes.len() && bytes[close_idx].is_ascii_whitespace() {
+                        close_idx += 1;
+                    }
+                }
+                if bytes.get(close_idx) == Some(&expected_close) {
+                    if lit.contains("..") {
+                        out.push(lit);
+                    }
+                    i = close_idx + 1;
+                } else {
+                    i = arg_start + consumed;
+                }
+            } else {
+                i = delim_idx + 1;
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+}
+
+struct RsParentIncludeScanState {
+    files_scanned: usize,
+    bytes_scanned: usize,
+    max_files: usize,
+    max_bytes: usize,
+    seen_files: HashSet<PathBuf>,
+    seen_literals: HashSet<(PathBuf, String)>,
+    results: Vec<CrateIncludeLiteral>,
+}
+
+impl RsParentIncludeScanState {
+    fn cap_reached(&self) -> bool {
+        self.files_scanned >= self.max_files || self.bytes_scanned >= self.max_bytes
+    }
+
+    fn scan_file(&mut self, path: &Path) {
+        if self.cap_reached() {
+            return;
+        }
+        let norm = lexical_normalize(path);
+        let dedup_key = fs::canonicalize(&norm).unwrap_or_else(|_| norm.clone());
+        if !self.seen_files.insert(dedup_key) {
+            return;
+        }
+        let Ok(file) = fs::File::open(path) else {
+            return;
+        };
+        let remaining = self.max_bytes.saturating_sub(self.bytes_scanned);
+        if remaining == 0 {
+            return;
+        }
+        let mut buf = Vec::new();
+        if file
+            .take((remaining as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return;
+        }
+        if buf.len() > remaining {
+            buf.truncate(remaining);
+        }
+        self.files_scanned += 1;
+        self.bytes_scanned += buf.len();
+        let mut literals = Vec::new();
+        scan_rs_bytes_for_parent_includes(&buf, &mut literals);
+        for literal in literals {
+            if self.seen_literals.insert((norm.clone(), literal.clone())) {
+                self.results.push(CrateIncludeLiteral {
+                    rs_file: norm.clone(),
+                    literal,
+                });
+            }
+        }
+    }
+
+    fn scan_rs_dir(&mut self, dir: &Path) {
+        if self.cap_reached() {
+            return;
+        }
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if self.cap_reached() {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() {
+                let name = entry.file_name();
+                if name == "target" || name == ".git" {
+                    continue;
+                }
+                self.scan_rs_dir(&path);
+            } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                self.scan_file(&path);
+            }
+        }
+    }
+}
+
+/// Scans `.rs` files in `manifest_dir` (and `input_rs` if provided) using the same
+/// comment/string/char-literal-aware Rust lexer and bounded file/byte limits as
+/// `scan_crate_rs_for_env`, returning deduplicated `(rs_file, literal)` pairs for
+/// `include_str!`, `include_bytes!`, and `include!` macros whose string literal
+/// argument contains `".."`.
+pub(crate) fn scan_crate_rs_for_parent_includes(
+    manifest_dir: &Path,
+    input_rs: Option<&Path>,
+) -> Vec<CrateIncludeLiteral> {
+    scan_crate_rs_for_parent_includes_with_limits(
+        manifest_dir,
+        input_rs,
+        MAX_ENV_SCAN_FILES,
+        MAX_ENV_SCAN_BYTES,
+    )
+}
+
+fn scan_crate_rs_for_parent_includes_with_limits(
+    manifest_dir: &Path,
+    input_rs: Option<&Path>,
+    max_files: usize,
+    max_bytes: usize,
+) -> Vec<CrateIncludeLiteral> {
+    let mut state = RsParentIncludeScanState {
+        files_scanned: 0,
+        bytes_scanned: 0,
+        max_files,
+        max_bytes,
+        seen_files: HashSet::new(),
+        seen_literals: HashSet::new(),
+        results: Vec::new(),
+    };
+    if let Some(rs_path) = input_rs {
+        state.scan_file(rs_path);
+    }
+    state.scan_rs_dir(manifest_dir);
+    state.results
 }
 
 /// Scans a crate's `.rs` source files (reusing `scan_crate_rs_for_env`) to detect whether
@@ -940,13 +1288,12 @@ fn discover_cargo_config_env_keys(
     let mut keys = HashSet::new();
     let mut relative_path_keys = HashSet::new();
 
-    let cargo_home = client_env
-        .get("CARGO_HOME")
+    let cargo_home = get_env_case_insensitive(client_env, "CARGO_HOME")
         .filter(|s| !s.is_empty())
         .map(|s| lexical_normalize(Path::new(s)));
-    let home_dot_cargo = client_env
-        .get("HOME")
+    let home_dot_cargo = get_env_case_insensitive(client_env, "HOME")
         .filter(|s| !s.is_empty())
+        .or_else(|| get_env_case_insensitive(client_env, "USERPROFILE").filter(|s| !s.is_empty()))
         .map(|s| lexical_normalize(&Path::new(s).join(".cargo")));
 
     let norm_manifest = lexical_normalize(manifest_dir);
@@ -1066,6 +1413,42 @@ pub fn parse_build_script_env_keys(output_file: &Path) -> Vec<String> {
     keys
 }
 
+fn is_windows_root(root: &str) -> bool {
+    root.starts_with(r"\\")
+        || (root.len() >= 3
+            && root.as_bytes()[0].is_ascii_alphabetic()
+            && root.as_bytes()[1] == b':'
+            && matches!(root.as_bytes()[2], b'\\' | b'/'))
+}
+
+fn strip_root_to_unix_rel(val: &str, root: &str) -> Option<Option<String>> {
+    if cfg!(windows) || is_windows_root(root) {
+        let val_norm = val.replace('\\', "/");
+        let root_norm = root.replace('\\', "/");
+        let root_trimmed = root_norm.trim_end_matches('/');
+        if root_trimmed.is_empty() {
+            return None;
+        }
+        if val_norm.trim_end_matches('/') == root_trimmed {
+            return Some(None);
+        }
+        let suffix = val_norm
+            .strip_prefix(root_trimmed)
+            .and_then(|rest| rest.strip_prefix('/'))?;
+        if suffix.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(suffix.to_string()))
+        }
+    } else if val == root {
+        Some(None)
+    } else {
+        val.strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(|suffix| Some(suffix.to_string()))
+    }
+}
+
 fn normalize_env_path_value(
     val: &str,
     out_dir_norm: Option<&str>,
@@ -1073,34 +1456,25 @@ fn normalize_env_path_value(
     canonical_manifest_dir: Option<&str>,
     preserve_out_dir_env_path: bool,
 ) -> String {
-    if let Some(root) = out_dir_norm {
-        if val == root {
-            if preserve_out_dir_env_path {
-                return val.to_string();
-            }
-            return format!("{CANONICAL_PREFIX}/out");
+    if let Some(root) = out_dir_norm
+        && let Some(rel) = strip_root_to_unix_rel(val, root)
+    {
+        if preserve_out_dir_env_path {
+            return val.to_string();
         }
-        if let Some(suffix) = val
-            .strip_prefix(root)
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
-            if preserve_out_dir_env_path {
-                return val.to_string();
-            }
-            return format!("{CANONICAL_PREFIX}/out/{suffix}");
-        }
+        return match rel {
+            None => format!("{CANONICAL_PREFIX}/out"),
+            Some(suffix) => format!("{CANONICAL_PREFIX}/out/{suffix}"),
+        };
     }
-    if let Some(root) = manifest_dir_norm {
+    if let Some(root) = manifest_dir_norm
+        && let Some(rel) = strip_root_to_unix_rel(val, root)
+    {
         let canon_src = canonical_manifest_dir.unwrap_or(crate::action_key::CANONICAL_SRC_DIR);
-        if val == root {
-            return canon_src.to_string();
-        }
-        if let Some(suffix) = val
-            .strip_prefix(root)
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
-            return format!("{canon_src}/{suffix}");
-        }
+        return match rel {
+            None => canon_src.to_string(),
+            Some(suffix) => format!("{canon_src}/{suffix}"),
+        };
     }
     val.to_string()
 }
@@ -1132,6 +1506,9 @@ pub fn can_use_real_manifest_dir_mount_any_crate(
     manifest_dir: Option<&Path>,
     client_env: &HashMap<String, String>,
 ) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     let Some(mdir_str) = manifest_dir.and_then(Path::to_str) else {
         return false;
     };
@@ -1169,6 +1546,9 @@ pub fn can_use_real_out_dir_mount(
     out_dir_env: Option<&Path>,
     client_env: &HashMap<String, String>,
 ) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     let Some(odir_str) = out_dir_env.and_then(Path::to_str) else {
         return false;
     };
@@ -1200,6 +1580,14 @@ pub struct CollectedEnvResult {
     /// NOT hard-denied, NOT already allowlisted/from_build_script/explicitly forwarded,
     /// and blocked specifically by `is_secret_env(key)`.
     pub blocked_secret_keys: Vec<String>,
+    /// Sorted, deduplicated keys from direct `.rs` `env!`/`option_env!` scanning or
+    /// `options.learned_keys` that are present in `client_env`, not forwarded (not
+    /// allowlisted, on-demand test env, build-script env, explicitly forwarded, or
+    /// clippy env), and will not be sent remotely (either hard-denied, blocked by
+    /// `!is_auto_forward_allowed_env`, or skipped because `options.auto_discovery == false`).
+    /// Used to defer early `JobPipelinedMetadata` emission so `EnvDepMismatch` can
+    /// trigger a clean local fallback before releasing `.rmeta` to Cargo.
+    pub blocked_unforwardable_env_keys: Vec<String>,
     /// True when the crate's `.rs` files directly reference `env!`/`option_env!` for
     /// `CARGO_MANIFEST_DIR`, `CARGO_MANIFEST_PATH`, or `OUT_DIR`, OR when
     /// `direct_extern_crates` includes `rust_embed` / `rust_embed_impl`.
@@ -1333,11 +1721,24 @@ pub fn collect_normalized_env_with_clippy_options(
 
     let uses_canonical_path_env_macro = rs_scan.discovered_keys.contains("CARGO_MANIFEST_DIR")
         || rs_scan.discovered_keys.contains("CARGO_MANIFEST_PATH")
-        || rs_scan.discovered_keys.contains("OUT_DIR")
+        || rs_scan.has_non_include_out_dir_env
         || options
             .direct_extern_crates
             .iter()
             .any(|c| matches!(*c, "rust_embed" | "rust_embed_impl"));
+
+    let mut direct_or_learned_keys: HashSet<String> =
+        rs_scan.discovered_keys.iter().cloned().collect();
+    direct_or_learned_keys.extend(options.learned_keys.iter().cloned());
+    let matches_direct_or_learned = |k: &str| -> bool {
+        if cfg!(windows) {
+            direct_or_learned_keys
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(k))
+        } else {
+            direct_or_learned_keys.contains(k)
+        }
+    };
 
     let mut auto_discovered_keys: HashSet<String> = HashSet::new();
     let mut config_relative_keys: HashSet<String> = HashSet::new();
@@ -1358,10 +1759,16 @@ pub fn collect_normalized_env_with_clippy_options(
 
     let mut collected: BTreeMap<String, String> = BTreeMap::new();
     let mut blocked_secret_keys: BTreeSet<String> = BTreeSet::new();
+    let mut blocked_unforwardable_env_keys: BTreeSet<String> = BTreeSet::new();
 
     for (key, val) in client_env {
-        if is_hard_denied_env(key)
-            || is_clippy_env_key(key)
+        if is_hard_denied_env(key) {
+            if matches_direct_or_learned(key) {
+                blocked_unforwardable_env_keys.insert(key.clone());
+            }
+            continue;
+        }
+        if is_clippy_env_key(key)
             || (options.strip_rustc_bootstrap && key.eq_ignore_ascii_case("RUSTC_BOOTSTRAP"))
         {
             continue;
@@ -1375,6 +1782,11 @@ pub fn collect_normalized_env_with_clippy_options(
         let discovered = options.auto_discovery && auto_discovered_keys.contains(key);
 
         if !allowlisted && !on_demand && !from_build_script && !forwarded {
+            if matches_direct_or_learned(key)
+                && (!discovered || !is_auto_forward_allowed_env(key))
+            {
+                blocked_unforwardable_env_keys.insert(key.clone());
+            }
             if !discovered {
                 continue;
             }
@@ -1430,6 +1842,7 @@ pub fn collect_normalized_env_with_clippy_options(
             .map(|(key, value)| EnvVar { key, value })
             .collect(),
         blocked_secret_keys: blocked_secret_keys.into_iter().collect(),
+        blocked_unforwardable_env_keys: blocked_unforwardable_env_keys.into_iter().collect(),
         uses_canonical_path_env_macro,
         env_scan_truncated: rs_scan.truncated,
     }
@@ -1464,6 +1877,7 @@ pub fn synthesize_linux_shadow_env(
                     | "CARGO_CFG_MACOS"
                     | "CARGO_CFG_DARWIN"
                     | "CARGO_CFG_WINDOWS"
+                    | "CARGO_CFG_MSVC"
                     | "CARGO_CFG_APPLE"
             )
         {
@@ -2460,12 +2874,18 @@ fn main() {
         );
 
         // Workspace crate with matching CARGO_MANIFEST_DIR and valid CARGO_MANIFEST_PATH.
-        assert!(can_use_real_manifest_dir_mount(Some(&ws_crate), &env));
+        assert_eq!(
+            can_use_real_manifest_dir_mount(Some(&ws_crate), &env),
+            !cfg!(windows)
+        );
 
         // Without CARGO_MANIFEST_PATH is also valid.
         let mut env_no_mpath = env.clone();
         env_no_mpath.remove("CARGO_MANIFEST_PATH");
-        assert!(can_use_real_manifest_dir_mount(Some(&ws_crate), &env_no_mpath));
+        assert_eq!(
+            can_use_real_manifest_dir_mount(Some(&ws_crate), &env_no_mpath),
+            !cfg!(windows)
+        );
 
         // Registry crate is rejected.
         let mut reg_env = env.clone();
@@ -2543,10 +2963,10 @@ fn main() {
         );
 
         assert!(!can_use_real_manifest_dir_mount(Some(&reg_crate), &reg_env));
-        assert!(can_use_real_manifest_dir_mount_any_crate(
-            Some(&reg_crate),
-            &reg_env
-        ));
+        assert_eq!(
+            can_use_real_manifest_dir_mount_any_crate(Some(&reg_crate), &reg_env),
+            !cfg!(windows)
+        );
 
         let mut mismatch_env = reg_env.clone();
         mismatch_env.insert(
@@ -2691,6 +3111,125 @@ fn main() {
             },
         );
         assert!(with_rust_embed_impl.uses_canonical_path_env_macro);
+    }
+
+    #[test]
+    fn include_concat_env_out_dir_does_not_set_uses_canonical_path_env_macro_while_runtime_env_does() {
+        let tmp = TempDir::new().unwrap();
+        let include_crate = tmp.path().join("include_only");
+        let sibling_crate = tmp.path().join("include_with_sibling");
+        let runtime_crate = tmp.path().join("runtime_out");
+        let unclosed_crate = tmp.path().join("unclosed_include");
+        for d in [&include_crate, &sibling_crate, &runtime_crate, &unclosed_crate] {
+            fs::create_dir_all(d.join("src")).unwrap();
+        }
+        let include_rs = include_crate.join("src/lib.rs");
+        let sibling_rs = sibling_crate.join("src/lib.rs");
+        let runtime_rs = runtime_crate.join("src/lib.rs");
+        let unclosed_rs = unclosed_crate.join("src/lib.rs");
+
+        fs::write(
+            &include_rs,
+            "include!(concat!(env!(\"OUT_DIR\"), \"/foo.rs\"));\n",
+        )
+        .unwrap();
+        fs::write(
+            &sibling_rs,
+            "include!(concat!(env!(\"OUT_DIR\"), \"/\", env!(\"FOO\"), \".rs\"));\n\
+             include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/README.md\"));\n",
+        )
+        .unwrap();
+        fs::write(
+            &runtime_rs,
+            "pub fn f() -> &'static str { let p = env!(\"OUT_DIR\"); p }\n",
+        )
+        .unwrap();
+        fs::write(
+            &unclosed_rs,
+            "include!(concat!(env!(\"OUT_DIR\"), \"/foo.rs\";\n",
+        )
+        .unwrap();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("OUT_DIR".to_string(), "/tmp/fake-out".to_string());
+        client_env.insert("FOO".to_string(), "bar".to_string());
+        client_env.insert("CARGO_MANIFEST_DIR".to_string(), "/tmp/fake-manifest".to_string());
+
+        let include_scan = scan_crate_rs_for_env(
+            Some(&include_crate),
+            Some(&include_rs),
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(include_scan.discovered_keys.contains("OUT_DIR"));
+        assert!(!include_scan.has_non_include_out_dir_env);
+
+        let include_res = collect_normalized_env_with_options(
+            &client_env,
+            Some(&include_crate),
+            Some(Path::new("/tmp/fake-out")),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&include_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(!include_res.uses_canonical_path_env_macro);
+
+        let sibling_scan = scan_crate_rs_for_env(
+            Some(&sibling_crate),
+            Some(&sibling_rs),
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(sibling_scan.discovered_keys.contains("OUT_DIR"));
+        assert!(sibling_scan.discovered_keys.contains("FOO"));
+        assert!(sibling_scan.discovered_keys.contains("CARGO_MANIFEST_DIR"));
+        assert!(!sibling_scan.has_non_include_out_dir_env);
+
+        let sibling_res = collect_normalized_env_with_options(
+            &client_env,
+            Some(&sibling_crate),
+            Some(Path::new("/tmp/fake-out")),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&sibling_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(sibling_res.uses_canonical_path_env_macro);
+
+        let runtime_res = collect_normalized_env_with_options(
+            &client_env,
+            Some(&runtime_crate),
+            Some(Path::new("/tmp/fake-out")),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&runtime_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(runtime_res.uses_canonical_path_env_macro);
+
+        let unclosed_res = collect_normalized_env_with_options(
+            &client_env,
+            Some(&unclosed_crate),
+            Some(Path::new("/tmp/fake-out")),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&unclosed_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(unclosed_res.uses_canonical_path_env_macro);
     }
 
     #[test]
@@ -3166,7 +3705,10 @@ pub fn dummy() {}
         let sibling_str = sibling_out.to_string_lossy().into_owned();
         let mut env = HashMap::new();
         env.insert("OUT_DIR".to_string(), sibling_str.clone());
-        assert!(can_use_real_out_dir_mount(Some(&sibling_out), &env));
+        assert_eq!(
+            can_use_real_out_dir_mount(Some(&sibling_out), &env),
+            !cfg!(windows)
+        );
         assert!(!can_use_real_out_dir_mount(None, &env));
 
         // Mismatch between out_dir_env and client_env["OUT_DIR"] is rejected.
@@ -3393,5 +3935,375 @@ pub fn dummy() {}
             !od_bytes_res.truncated,
             "byte-truncated on_demand_satisfied scan must keep truncated == false"
         );
+    }
+
+    #[test]
+    fn case_insensitive_deny_secret_and_windows_noise_vars() {
+        assert!(is_hard_denied_env("ld_library_path"));
+        assert!(is_hard_denied_env("Shardc_Auth_Token"));
+        assert!(is_hard_denied_env("rustdoc_custom"));
+
+        assert!(!is_secret_env("cargo_bin_exe_api_key"));
+        assert!(!is_secret_env("cargo_target_tmpdir"));
+        assert!(!is_secret_env("cargo_pkg_description"));
+        assert!(is_secret_env("aws_secret_access_key"));
+
+        assert!(!is_host_noise_env("cargo_bin_exe_my_tool"));
+        assert!(!is_host_noise_env("cargo_manifest_dir"));
+        for var in [
+            "userprofile",
+            "AppData",
+            "LOCALAPPDATA",
+            "ComSpec",
+            "PATHEXT",
+            "SystemRoot",
+            "SystemDrive",
+            "PSModulePath",
+            "WT_SESSION",
+            "NUMBER_OF_PROCESSORS",
+            "ProgramFiles(x86)",
+            "VCINSTALLDIR",
+            "WindowsSdkDir",
+            "PROCESSOR_ARCHITECTURE",
+            "VSCMD_VER",
+            "VS170COMNTOOLS",
+            "Path",
+        ] {
+            assert!(is_host_noise_env(var), "expected host noise for {var}");
+        }
+        assert!(is_auto_forward_allowed_env("MY_APP_FEATURE_FLAG"));
+        assert!(!is_auto_forward_allowed_env("SystemRoot"));
+
+        let mut env = HashMap::new();
+        env.insert("Path".to_string(), r"C:\Windows\System32".to_string());
+        env.insert("UserProfile".to_string(), r"C:\Users\alice".to_string());
+        assert_eq!(
+            get_env_case_insensitive(&env, "PATH").map(String::as_str),
+            Some(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            get_env_case_insensitive(&env, "USERPROFILE").map(String::as_str),
+            Some(r"C:\Users\alice")
+        );
+    }
+
+    #[test]
+    fn normalize_env_path_value_rewrites_windows_backslash_and_mixed_paths_to_canonical_unix() {
+        // Drive-root exact and subpath match (no trailing slash on exact match).
+        assert_eq!(
+            normalize_env_path_value(r"C:\", None, Some(r"C:\"), None, false),
+            "/__shardc__/src"
+        );
+        assert_eq!(
+            normalize_env_path_value(r"C:\src\lib.rs", None, Some(r"C:\"), None, false),
+            "/__shardc__/src/src/lib.rs"
+        );
+
+        // Windows directory with mixed separators and nested OUT_DIR.
+        let mdir = r"C:\Users\Jane Doe\proj";
+        let odir = r"C:\Users\Jane Doe\proj\target\debug\build\foo\out";
+        assert_eq!(
+            normalize_env_path_value(
+                r"C:\Users\Jane Doe\proj\Cargo.toml",
+                Some(odir),
+                Some(mdir),
+                None,
+                false,
+            ),
+            "/__shardc__/src/Cargo.toml"
+        );
+        assert_eq!(
+            normalize_env_path_value(
+                r"C:\Users\Jane Doe\proj/assets\icon.png",
+                Some(odir),
+                Some(mdir),
+                None,
+                false,
+            ),
+            "/__shardc__/src/assets/icon.png"
+        );
+        assert_eq!(
+            normalize_env_path_value(
+                r"C:\Users\Jane Doe\proj\target\debug\build\foo\out\gen/out.rs",
+                Some(odir),
+                Some(mdir),
+                None,
+                false,
+            ),
+            "/__shardc__/out/gen/out.rs"
+        );
+        // Preserving OUT_DIR prevents falling back to manifest_dir rewrite.
+        assert_eq!(
+            normalize_env_path_value(
+                r"C:\Users\Jane Doe\proj\target\debug\build\foo\out\gen.rs",
+                Some(odir),
+                Some(mdir),
+                None,
+                true,
+            ),
+            r"C:\Users\Jane Doe\proj\target\debug\build\foo\out\gen.rs"
+        );
+        // Sibling prefix must not falsely match.
+        assert_eq!(
+            normalize_env_path_value(
+                r"C:\Users\Jane Doe\proj2\file.txt",
+                Some(odir),
+                Some(mdir),
+                None,
+                false,
+            ),
+            r"C:\Users\Jane Doe\proj2\file.txt"
+        );
+        // UNC root normalization.
+        assert_eq!(
+            normalize_env_path_value(
+                r"\\server\share\proj\sub\a.txt",
+                None,
+                Some(r"\\server\share\proj"),
+                None,
+                false,
+            ),
+            "/__shardc__/src/sub/a.txt"
+        );
+    }
+
+    #[test]
+    fn synthesize_linux_shadow_env_strips_windows_msvc_cfgs() {
+        let input = vec![
+            ("CARGO_PKG_NAME".to_string(), "win_macro".to_string()),
+            ("CARGO_CFG_TARGET_OS".to_string(), "windows".to_string()),
+            ("CARGO_CFG_TARGET_ENV".to_string(), "msvc".to_string()),
+            ("CARGO_CFG_TARGET_FAMILY".to_string(), "windows".to_string()),
+            ("CARGO_CFG_WINDOWS".to_string(), String::new()),
+            ("CARGO_CFG_MSVC".to_string(), String::new()),
+            ("CARGO_CFG_PANIC".to_string(), "unwind".to_string()),
+        ];
+
+        let env = synthesize_linux_shadow_env(&input, "x86_64-unknown-linux-gnu")
+            .expect("x86_64 linux triple should be supported");
+        let map: HashMap<String, String> = env.into_iter().map(|e| (e.key, e.value)).collect();
+
+        assert!(!map.contains_key("CARGO_CFG_WINDOWS"));
+        assert!(!map.contains_key("CARGO_CFG_MSVC"));
+        assert_eq!(map.get("CARGO_CFG_TARGET_OS").map(String::as_str), Some("linux"));
+        assert_eq!(map.get("CARGO_CFG_TARGET_ENV").map(String::as_str), Some("gnu"));
+        assert_eq!(
+            map.get("CARGO_CFG_TARGET_FAMILY").map(String::as_str),
+            Some("unix")
+        );
+        assert_eq!(map.get("CARGO_CFG_UNIX").map(String::as_str), Some(""));
+        assert_eq!(map.get("CARGO_CFG_PANIC").map(String::as_str), Some("unwind"));
+        assert_eq!(
+            map.get("CARGO_PKG_NAME").map(String::as_str),
+            Some("win_macro")
+        );
+    }
+
+    #[test]
+    fn collect_normalized_env_tracks_blocked_unforwardable_rs_and_learned_keys() {
+        let tmp = TempDir::new().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let lib_rs = src_dir.join("lib.rs");
+
+        // 1. Crate with env!("CARGO") and CARGO=/usr/bin/cargo in client_env:
+        // CARGO is NOT in env_vars, IS in blocked_unforwardable_env_keys.
+        fs::write(&lib_rs, r#"pub const C: &str = env!("CARGO");"#).unwrap();
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO".to_string(), "/usr/bin/cargo".to_string());
+        let res = collect_normalized_env_with_options(
+            &client_env,
+            Some(tmp.path()),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(!res.env_vars.iter().any(|e| e.key == "CARGO"));
+        assert_eq!(res.blocked_unforwardable_env_keys, vec!["CARGO"]);
+
+        // 2. Crate with env!("CARGO") explicitly added to forward_env:
+        // CARGO IS in env_vars, NOT in blocked_unforwardable_env_keys.
+        let forward_cargo = vec!["CARGO".to_string()];
+        let res_fwd = collect_normalized_env_with_options(
+            &client_env,
+            Some(tmp.path()),
+            None,
+            &forward_cargo,
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(res_fwd.env_vars.iter().any(|e| e.key == "CARGO"));
+        assert!(res_fwd.blocked_unforwardable_env_keys.is_empty());
+
+        // 3. Crate with learned_keys = ["CARGO"] (no direct .rs match) and CARGO in client_env:
+        // CARGO IS in blocked_unforwardable_env_keys.
+        fs::write(&lib_rs, "pub fn f() {}").unwrap();
+        let learned = vec!["CARGO".to_string()];
+        let res_learned = collect_normalized_env_with_options(
+            &client_env,
+            Some(tmp.path()),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                learned_keys: &learned,
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(!res_learned.env_vars.iter().any(|e| e.key == "CARGO"));
+        assert_eq!(res_learned.blocked_unforwardable_env_keys, vec!["CARGO"]);
+
+        // 4. Crate with env!("MY_SECRET_TOKEN") and MY_SECRET_TOKEN=xyz in client_env:
+        // present in both blocked_secret_keys and blocked_unforwardable_env_keys.
+        fs::write(&lib_rs, r#"pub const S: &str = env!("MY_SECRET_TOKEN");"#).unwrap();
+        let mut secret_env = HashMap::new();
+        secret_env.insert("MY_SECRET_TOKEN".to_string(), "xyz".to_string());
+        let res_secret = collect_normalized_env_with_options(
+            &secret_env,
+            Some(tmp.path()),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(res_secret.blocked_secret_keys, vec!["MY_SECRET_TOKEN"]);
+        assert_eq!(
+            res_secret.blocked_unforwardable_env_keys,
+            vec!["MY_SECRET_TOKEN"]
+        );
+
+        // 5. Crate with env!("CARGO") when CARGO is NOT in client_env:
+        // NOT in blocked_unforwardable_env_keys.
+        fs::write(&lib_rs, r#"pub const C: &str = env!("CARGO");"#).unwrap();
+        let empty_env = HashMap::new();
+        let res_absent = collect_normalized_env_with_options(
+            &empty_env,
+            Some(tmp.path()),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(res_absent.blocked_unforwardable_env_keys.is_empty());
+
+        // 6. Crate with auto_discovery: false, learned_keys = ["MY_BUILD_VAR"],
+        // and MY_BUILD_VAR=1 in client_env (not in forward_env):
+        // MY_BUILD_VAR is NOT in env_vars, IS in blocked_unforwardable_env_keys,
+        // and blocked_secret_keys remains empty.
+        fs::write(&lib_rs, r#"pub const S: &str = env!("MY_SECRET_TOKEN");"#).unwrap();
+        let mut no_auto_env = HashMap::new();
+        no_auto_env.insert("MY_BUILD_VAR".to_string(), "1".to_string());
+        no_auto_env.insert("MY_SECRET_TOKEN".to_string(), "xyz".to_string());
+        let learned_build = vec!["MY_BUILD_VAR".to_string()];
+        let res_no_auto = collect_normalized_env_with_options(
+            &no_auto_env,
+            Some(tmp.path()),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                learned_keys: &learned_build,
+                auto_discovery: false,
+                ..Default::default()
+            },
+        );
+        assert!(!res_no_auto.env_vars.iter().any(|e| e.key == "MY_BUILD_VAR"));
+        assert_eq!(
+            res_no_auto.blocked_unforwardable_env_keys,
+            vec!["MY_BUILD_VAR"]
+        );
+        assert!(res_no_auto.blocked_secret_keys.is_empty());
+    }
+
+    #[test]
+    fn scan_crate_rs_for_parent_includes_handles_doc_attr_raw_strings_comments_and_skips_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mdir = tmp.path().join("crate");
+        let bin_dir = mdir.join("src/bin");
+        let sub_dir = mdir.join("src");
+        let target_dir = mdir.join("target");
+        let git_dir = mdir.join(".git");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&git_dir).unwrap();
+
+        let main_rs = bin_dir.join("greptime.rs");
+        fs::write(
+            &main_rs,
+            r####"
+#![doc = include_str!("../../../../README.md")]
+const A: &str = include_str!("../../a.md",);
+const B: &[u8] = std::include_bytes!(r"../../assets/x.bin");
+core::include!("../shared.rs");
+const LOCAL: &str = include_str!("local.txt");
+const DYNAMIC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../x"));
+const EXTRA_ARG: &str = include_str!("../../ignored_extra.md", extra);
+// include_str!("../../ignored_line_comment.md");
+/* include_str!("../../ignored_block_comment.md"); */
+const IN_STR: &str = "include_str!(\"../../ignored_in_string.md\")";
+const UNRELATED: &str = my_include_str!("../../ignored_macro.md");
+"####,
+        )
+        .unwrap();
+
+        // Duplicate inclusion inside another file and target/.git files that must be skipped.
+        let lib_rs = sub_dir.join("lib.rs");
+        fs::write(&lib_rs, r#"const L: &str = include_str!("../shared2.md");"#).unwrap();
+        fs::write(
+            target_dir.join("gen.rs"),
+            r#"const T: &str = include_str!("../../from_target.md");"#,
+        )
+        .unwrap();
+        fs::write(
+            git_dir.join("hook.rs"),
+            r#"const G: &str = include_str!("../../from_git.md");"#,
+        )
+        .unwrap();
+
+        let found = scan_crate_rs_for_parent_includes(&mdir, Some(&main_rs));
+        assert_eq!(
+            found,
+            vec![
+                CrateIncludeLiteral {
+                    rs_file: main_rs.clone(),
+                    literal: "../../../../README.md".to_string(),
+                },
+                CrateIncludeLiteral {
+                    rs_file: main_rs.clone(),
+                    literal: "../../a.md".to_string(),
+                },
+                CrateIncludeLiteral {
+                    rs_file: main_rs.clone(),
+                    literal: "../../assets/x.bin".to_string(),
+                },
+                CrateIncludeLiteral {
+                    rs_file: main_rs.clone(),
+                    literal: "../shared.rs".to_string(),
+                },
+                CrateIncludeLiteral {
+                    rs_file: lib_rs.clone(),
+                    literal: "../shared2.md".to_string(),
+                },
+            ]
+        );
+
+        // Even with max_files = 1, input_rs is scanned first and not scanned twice.
+        let capped = scan_crate_rs_for_parent_includes_with_limits(&mdir, Some(&main_rs), 1, 1024 * 1024);
+        assert_eq!(capped.len(), 4);
+        assert!(capped.iter().all(|c| c.rs_file == main_rs));
     }
 }

@@ -2,7 +2,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -238,7 +237,7 @@ impl CasWriter {
         }
 
         let mode_bits = self.store.file_mode_bits(self.key.is_executable);
-        fs::set_permissions(&self.tmp_path, fs::Permissions::from_mode(mode_bits))?;
+        crate::platform::set_unix_mode(&self.tmp_path, mode_bits)?;
 
         let final_path = self.store.blob_path(&self.key)?;
         if let Some(parent) = final_path.parent() {
@@ -427,6 +426,10 @@ impl CasStore {
         } else {
             Err(CasError::InvalidDigest(digest.to_string()))
         }
+    }
+
+    pub fn temp_dir(&self) -> PathBuf {
+        self.root.join("tmp")
     }
 
     pub fn blob_path(&self, key: &CasBlobKey) -> Result<PathBuf, CasError> {
@@ -620,16 +623,15 @@ impl CasStore {
         });
         let final_path = Self::blob_path_in(&self.root, self.mode, &key)?;
 
-        let tmp_path = self.root.join("tmp").join(Uuid::new_v4().to_string());
+        let (tmp_path, mut file) = self.create_tmp_file()?;
         let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
         {
-            let mut file = fs::File::create(&tmp_path)?;
             file.write_all(data)?;
             file.flush()?;
         }
 
         let mode_bits = self.file_mode_bits(key.is_executable);
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode_bits))?;
+        crate::platform::set_unix_mode(&tmp_path, mode_bits)?;
 
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)?;
@@ -674,6 +676,43 @@ impl CasStore {
         src_path: &Path,
         grace: Duration,
     ) -> Result<u64, CasError> {
+        let (_, _, size_bytes) =
+            self.put_verified_file_inner(expected_digest, is_executable, src_path, grace, None)?;
+        Ok(size_bytes)
+    }
+
+    /// Atomically ingests a verified file at `src_path` into CAS and pins it under a single
+    /// mutex acquisition (`pin = true` in `commit_temp_file_locked`), eliminating any eviction
+    /// race when `grace == Duration::ZERO` (mirroring `put_bytes_and_pin`).
+    pub fn put_verified_file_and_pin(
+        self: &Arc<Self>,
+        expected_digest: &str,
+        is_executable: bool,
+        src_path: &Path,
+        grace: Duration,
+    ) -> Result<(PinGuard, PathBuf, u64), CasError> {
+        let (guard, path, size_bytes) = self.put_verified_file_inner(
+            expected_digest,
+            is_executable,
+            src_path,
+            grace,
+            Some(self),
+        )?;
+        Ok((
+            guard.expect("put_verified_file_inner(pin_store=Some) must return PinGuard"),
+            path,
+            size_bytes,
+        ))
+    }
+
+    fn put_verified_file_inner(
+        &self,
+        expected_digest: &str,
+        is_executable: bool,
+        src_path: &Path,
+        grace: Duration,
+        pin_store: Option<&Arc<Self>>,
+    ) -> Result<(Option<PinGuard>, PathBuf, u64), CasError> {
         Self::validate_digest(expected_digest)?;
         let key = self.normalize_key(&CasBlobKey::new(
             expected_digest.to_string(),
@@ -689,7 +728,15 @@ impl CasStore {
                 if let Some(entry) = inner.entries.get_mut(&key) {
                     entry.grace_until = entry.grace_until.max(now + grace);
                     entry.last_used_seq = seq;
-                    return Ok(entry.size_bytes);
+                    if pin_store.is_some() {
+                        entry.pin_count += 1;
+                    }
+                    let size_bytes = entry.size_bytes;
+                    let guard = pin_store.map(|store| PinGuard {
+                        store: Arc::clone(store),
+                        key: key.clone(),
+                    });
+                    return Ok((guard, final_path, size_bytes));
                 }
             }
         }
@@ -709,22 +756,26 @@ impl CasStore {
             .join(format!("put-{}.tmp", Uuid::new_v4()));
         let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-        if meta.nlink() == 1 {
+        if crate::platform::file_identity_from_path(src_path)
+            .map(|id| id.nlink == 1)
+            .unwrap_or(false)
+        {
             if fs::hard_link(src_path, &tmp_path).is_err() {
                 let _ = fs::remove_file(&tmp_path);
-                fs::copy(src_path, &tmp_path)?;
+                self.copy_into_tmp_healing(src_path, &tmp_path)?;
             }
         } else {
-            fs::copy(src_path, &tmp_path)?;
+            self.copy_into_tmp_healing(src_path, &tmp_path)?;
         }
 
         let mode_bits = self.file_mode_bits(key.is_executable);
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode_bits))?;
+        crate::platform::set_unix_mode(&tmp_path, mode_bits)?;
 
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)?;
         }
 
+        let pin = pin_store.is_some();
         let policy = self.snapshot_protected_policy();
         let mut evicted_digests = Vec::new();
         let commit_res = {
@@ -736,16 +787,50 @@ impl CasStore {
                 &key,
                 size_bytes,
                 grace,
-                false,
+                pin,
                 policy.as_ref(),
                 &mut evicted_digests,
             )
+            .map(|()| {
+                pin_store.map(|store| PinGuard {
+                    store: Arc::clone(store),
+                    key: key.clone(),
+                })
+            })
         };
         self.notify_evicted(&evicted_digests);
-        commit_res?;
+        let guard = commit_res?;
         tmp_guard.disarm();
 
-        Ok(size_bytes)
+        Ok((guard, final_path, size_bytes))
+    }
+
+    fn create_tmp_file(&self) -> Result<(PathBuf, fs::File), CasError> {
+        let tmp_dir = self.root.join("tmp");
+        let tmp_path = tmp_dir.join(Uuid::new_v4().to_string());
+        let file = match fs::File::create(&tmp_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&tmp_dir)?;
+                fs::File::create(&tmp_path)?
+            }
+            Err(err) => return Err(CasError::Io(err)),
+        };
+        Ok((tmp_path, file))
+    }
+
+    fn copy_into_tmp_healing(&self, src_path: &Path, tmp_path: &Path) -> Result<(), CasError> {
+        match fs::copy(src_path, tmp_path) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && src_path.is_file() => {
+                if let Some(parent) = tmp_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(src_path, tmp_path)?;
+                Ok(())
+            }
+            Err(err) => Err(CasError::Io(err)),
+        }
     }
 
     pub fn begin_write(
@@ -758,8 +843,7 @@ impl CasStore {
             digest: expected_digest,
             is_executable,
         });
-        let tmp_path = self.root.join("tmp").join(Uuid::new_v4().to_string());
-        let file = fs::File::create(&tmp_path)?;
+        let (tmp_path, file) = self.create_tmp_file()?;
         Ok(CasWriter {
             store: Arc::clone(self),
             key,
@@ -976,11 +1060,21 @@ impl CasStore {
             }
         }
 
-        if let Err(err) = fs::rename(tmp_path, final_path) {
+        let rename_res = match fs::rename(tmp_path, final_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && tmp_path.is_file() => {
+                if let Some(parent) = final_path.parent() {
+                    fs::create_dir_all(parent).map_err(CasError::Io)?;
+                }
+                fs::rename(tmp_path, final_path).map_err(CasError::Io)
+            }
+            Err(err) => Err(CasError::Io(err)),
+        };
+        if let Err(err) = rename_res {
             if removed_stale {
                 evicted_digests.push(key.digest.clone());
             }
-            return Err(CasError::Io(err));
+            return Err(err);
         }
         let seq = inner.alloc_seq();
         inner.entries.insert(
@@ -1096,10 +1190,41 @@ impl CasStore {
 }
 
 pub const ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+pub const ZSTD_MT_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
+pub const ZSTD_MT_MAX_THREADS: u32 = 16;
+pub const LARGE_IO_BUF_BYTES: usize = 256 * 1024;
 pub const ZSTD_LEVEL_DEFAULT: i32 = 3;
 pub const ZSTD_LEVEL_FAST: i32 = 1;
 pub const MAX_PREFERRED_ZSTD_LEVEL: i32 = 9;
 pub const STREAM_ENCODE_MAX_PARALLEL: usize = 4;
+
+/// Returns the number of Zstd multithread worker threads for compressing a blob of
+/// `raw_size_bytes`, or `None` for single-threaded compression (blobs `< 100 MiB` or
+/// single-core hosts).
+pub fn zstd_mt_threads_for_size(raw_size_bytes: u64) -> Option<u32> {
+    if raw_size_bytes < ZSTD_MT_THRESHOLD_BYTES {
+        return None;
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let threads = avail.min(ZSTD_MT_MAX_THREADS as usize) as u32;
+    (threads >= 2).then_some(threads)
+}
+
+/// Configures multi-threaded Zstd compression on `encoder` when `raw_size_bytes >= 100 MiB`.
+/// Unix-only because `zstd/zstdmt` is enabled under `[target.'cfg(unix)'.dependencies]`
+/// (all callers live in Unix-only `s3_cas` and `worker` modules).
+#[cfg(unix)]
+pub fn configure_zstd_encoder_for_size<W: std::io::Write>(
+    encoder: &mut zstd::stream::write::Encoder<'_, W>,
+    raw_size_bytes: u64,
+) -> std::io::Result<()> {
+    if let Some(threads) = zstd_mt_threads_for_size(raw_size_bytes) {
+        encoder.multithread(threads)?;
+    }
+    Ok(())
+}
 
 pub fn adaptive_zstd_level(total_size: u64) -> i32 {
     if total_size <= ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES {
@@ -1371,7 +1496,7 @@ pub fn spawn_stream_encode_file_chunks_with_level(
 
                 let handle = tokio::task::spawn_blocking(move || -> Result<BlobChunk, CasError> {
                     let mut raw = vec![0u8; chunk_len];
-                    file_c.read_exact_at(&mut raw, offset)?;
+                    crate::platform::file_read_exact_at(&file_c, &mut raw, offset)?;
                     let zstd_data = compress_chunk_level(&raw, level)?;
                     drop(raw);
                     Ok(BlobChunk {
@@ -1729,6 +1854,8 @@ impl HotChunkCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;
 
     use crate::proto::EMPTY_BLAKE3_HEX;
@@ -1894,11 +2021,14 @@ mod tests {
         let path_x = store.blob_path(&key_x).unwrap();
         assert_ne!(path_r, path_x);
 
-        let meta_r = fs::metadata(&path_r).unwrap();
-        let meta_x = fs::metadata(&path_x).unwrap();
-        assert_ne!(meta_r.ino(), meta_x.ino());
-        assert_eq!(meta_r.mode() & 0o777, 0o444);
-        assert_eq!(meta_x.mode() & 0o777, 0o555);
+        #[cfg(unix)]
+        {
+            let meta_r = fs::metadata(&path_r).unwrap();
+            let meta_x = fs::metadata(&path_x).unwrap();
+            assert_ne!(meta_r.ino(), meta_x.ino());
+            assert_eq!(meta_r.mode() & 0o777, 0o444);
+            assert_eq!(meta_x.mode() & 0o777, 0o555);
+        }
         assert_eq!(
             store.stats(),
             CasStats {
@@ -2611,6 +2741,7 @@ mod tests {
         assert_eq!(store.evict_to_bytes(0), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cas_put_verified_file_hardlinks_sets_mode_and_dedups() {
         let dir = TempDir::new().unwrap();
@@ -2695,6 +2826,62 @@ mod tests {
                 .put_verified_file(&missing_digest, false, &link_src, Duration::ZERO)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn put_verified_file_and_pin_protects_under_zero_grace() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(
+            dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64,
+        )
+        .unwrap();
+
+        let src_dir = TempDir::new().unwrap();
+        let payload_a = vec![0x41u8; 40];
+        let digest_a = blake3::hash(&payload_a).to_hex().to_string();
+        let src_a1 = src_dir.path().join("a1.bin");
+        let src_a2 = src_dir.path().join("a2.bin");
+        fs::write(&src_a1, &payload_a).unwrap();
+        fs::write(&src_a2, &payload_a).unwrap();
+
+        // Initial insert pins atomically under Duration::ZERO.
+        let (pin1, path1, sz1) = store
+            .put_verified_file_and_pin(&digest_a, true, &src_a1, Duration::ZERO)
+            .unwrap();
+        assert_eq!(sz1, 40);
+        assert!(path1.is_file());
+
+        // Second call hits the existing-entry fast path and also returns an active PinGuard.
+        let (pin2, path2, sz2) = store
+            .put_verified_file_and_pin(&digest_a, true, &src_a2, Duration::ZERO)
+            .unwrap();
+        assert_eq!(sz2, 40);
+        assert_eq!(path2, path1);
+
+        // Exceeding max_bytes (40 + 40 = 80 > 64) triggers eviction; pinned blob_a must survive.
+        let payload_b = vec![0x42u8; 40];
+        let digest_b = store
+            .put_bytes(None, false, &payload_b, Duration::ZERO)
+            .unwrap();
+        let key_a = CasBlobKey::new(digest_a, true);
+        let key_b = CasBlobKey::new(digest_b, false);
+        assert!(store.contains_and_touch(&key_a));
+        assert!(path1.is_file());
+
+        // Dropping pin1 leaves pin2 active; evict_to_bytes(0) evicts blob_b but keeps blob_a.
+        drop(pin1);
+        store.evict_to_bytes(0);
+        assert!(store.contains_and_touch(&key_a));
+        assert!(!store.contains_and_touch(&key_b));
+        assert!(path1.is_file());
+
+        // Dropping pin2 allows eviction to reclaim blob_a.
+        drop(pin2);
+        assert_eq!(store.evict_to_bytes(0), 1);
+        assert_eq!(store.stats().blob_count, 0);
+        assert!(!path1.is_file());
     }
 
     #[test]
@@ -2957,5 +3144,121 @@ mod tests {
             store.blob_path(&expected_key).unwrap()
         );
         assert!(pin.path().unwrap().exists());
+    }
+
+    #[test]
+    fn zstd_mt_threads_threshold_and_roundtrip() {
+        assert_eq!(zstd_mt_threads_for_size(0), None);
+        assert_eq!(zstd_mt_threads_for_size(ZSTD_MT_THRESHOLD_BYTES - 1), None);
+
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let expected = (cpus >= 2).then_some(cpus.min(ZSTD_MT_MAX_THREADS as usize) as u32);
+        assert_eq!(
+            zstd_mt_threads_for_size(ZSTD_MT_THRESHOLD_BYTES),
+            expected
+        );
+        assert_eq!(
+            zstd_mt_threads_for_size(ZSTD_MT_THRESHOLD_BYTES * 2),
+            expected
+        );
+        if cpus >= 2 {
+            let threads = zstd_mt_threads_for_size(ZSTD_MT_THRESHOLD_BYTES).unwrap();
+            assert!((2..=ZSTD_MT_MAX_THREADS).contains(&threads));
+        }
+
+        #[cfg(unix)]
+        {
+            let raw: Vec<u8> = (0..(256 * 1024))
+                .map(|i| ((i * 31 + 7) % 251) as u8)
+                .collect();
+            let expected_digest = blake3::hash(&raw).to_hex().to_string();
+
+            let mut compressed = Vec::new();
+            let mut encoder = zstd::stream::write::Encoder::new(&mut compressed, ZSTD_LEVEL_FAST)
+                .unwrap();
+            encoder.multithread(2).unwrap();
+            encoder.write_all(&raw).unwrap();
+            encoder.finish().unwrap();
+
+            let decoded = zstd::stream::decode_all(compressed.as_slice()).unwrap();
+            assert_eq!(decoded, raw);
+            assert_eq!(
+                blake3::hash(&decoded).to_hex().to_string(),
+                expected_digest
+            );
+
+            // Also verify configure_zstd_encoder_for_size roundtrips cleanly for < 100 MiB.
+            let mut st_compressed = Vec::new();
+            let mut st_encoder =
+                zstd::stream::write::Encoder::new(&mut st_compressed, ZSTD_LEVEL_FAST).unwrap();
+            configure_zstd_encoder_for_size(&mut st_encoder, raw.len() as u64).unwrap();
+            st_encoder.write_all(&raw).unwrap();
+            st_encoder.finish().unwrap();
+            let st_decoded = zstd::stream::decode_all(st_compressed.as_slice()).unwrap();
+            assert_eq!(st_decoded, raw);
+
+            // And verify configure_zstd_encoder_for_size roundtrips cleanly at >= 100 MiB threshold.
+            let mut mt_cfg_compressed = Vec::new();
+            let mut mt_cfg_encoder =
+                zstd::stream::write::Encoder::new(&mut mt_cfg_compressed, ZSTD_LEVEL_FAST).unwrap();
+            configure_zstd_encoder_for_size(&mut mt_cfg_encoder, ZSTD_MT_THRESHOLD_BYTES).unwrap();
+            mt_cfg_encoder.write_all(&raw).unwrap();
+            mt_cfg_encoder.finish().unwrap();
+            let mt_cfg_decoded = zstd::stream::decode_all(mt_cfg_compressed.as_slice()).unwrap();
+            assert_eq!(mt_cfg_decoded, raw);
+            assert_eq!(
+                blake3::hash(&mt_cfg_decoded).to_hex().to_string(),
+                expected_digest
+            );
+        }
+    }
+
+    #[test]
+    fn cas_store_self_heals_after_external_dir_deletion() {
+        let dir = TempDir::new().unwrap();
+        let cas_root = dir.path().join("cas");
+        let cas = CasStore::open(cas_root.clone(), CasKeyMode::DigestOnly, 1024 * 1024).unwrap();
+
+        let payload_a = b"self-heal put_bytes payload";
+        let digest_a = blake3::hash(payload_a).to_hex().to_string();
+        let payload_b = b"self-heal begin_write payload";
+        let digest_b = blake3::hash(payload_b).to_hex().to_string();
+        let payload_c = b"self-heal put_verified_file payload";
+        let digest_c = blake3::hash(payload_c).to_hex().to_string();
+
+        // Wipe entire CAS directory while CasStore is still open (simulating rm -rf ~/.cache/shardc).
+        fs::remove_dir_all(&cas_root).unwrap();
+        assert!(!cas_root.exists());
+
+        // 1. put_bytes_and_pin heals tmp/ and blobs/<ab>/<cd>/.
+        let (d_a, guard_a) = cas
+            .put_bytes_and_pin(Some(&digest_a), false, payload_a, Duration::ZERO)
+            .unwrap();
+        drop(guard_a);
+        assert_eq!(d_a, digest_a);
+        assert_eq!(cas.read_bytes(&CasBlobKey::new(&digest_a, false)).unwrap(), payload_a);
+
+        // 2. Delete tmp/ and blobs/ again, then test begin_write + commit_and_pin.
+        fs::remove_dir_all(&cas_root).unwrap();
+        let mut writer = cas.begin_write(digest_b.clone(), false).unwrap();
+        writer.write_chunk(payload_b).unwrap();
+        // Also delete blobs/ between begin_write and commit_and_pin to test rename healing.
+        let _ = fs::remove_dir_all(cas_root.join("blobs"));
+        let (written, guard_b) = writer.commit_and_pin(Duration::from_secs(60)).unwrap();
+        assert_eq!(written, payload_b.len() as u64);
+        assert_eq!(fs::read(guard_b.path().unwrap()).unwrap(), payload_b);
+        drop(guard_b);
+
+        // 3. Delete CAS root again, then test put_verified_file.
+        fs::remove_dir_all(&cas_root).unwrap();
+        let src = dir.path().join("verified_src.bin");
+        fs::write(&src, payload_c).unwrap();
+        let sz = cas
+            .put_verified_file(&digest_c, false, &src, Duration::ZERO)
+            .unwrap();
+        assert_eq!(sz, payload_c.len() as u64);
+        assert_eq!(cas.read_bytes(&CasBlobKey::new(&digest_c, false)).unwrap(), payload_c);
     }
 }

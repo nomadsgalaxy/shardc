@@ -24,6 +24,9 @@ message ToolchainInfo {
   bool supports_darwin_lld_linking = 13;
   bool clippy_supported = 14;
   bool rustdoc_supported = 15;
+  bool supports_msvc_lld_linking = 16;
+  bool supports_bundled_rust_lld = 17;
+  bool supports_dtlto_leader = 18;
 }
 
 enum InputKind {
@@ -68,6 +71,12 @@ enum DriverKind {
 enum RustdocMergeMode {
   RUSTDOC_MERGE_DEFAULT = 0;
   RUSTDOC_MERGE_FORCE_MERGED = 1;
+}
+
+enum ThinLtoMode {
+  THIN_LTO_MODE_DEFAULT = 0;
+  THIN_LTO_MODE_TRANSPARENT_DTLTO = 1;
+  THIN_LTO_MODE_SCOPED_RLIB_DTLTO = 2;
 }
 
 message ActionResult {
@@ -235,11 +244,22 @@ message GetClusterStatusRequest {
   optional string host_triple = 1;
 }
 
+message ClangTargetCapability {
+  string target_triple = 1;            // e.g. "x86_64-pc-windows-msvc"
+  repeated string languages = 2;       // e.g. ["c", "c++"]
+}
+
 message ClangToolchainInfo {
   string clang_version = 1;            // e.g. "19.1.7"
   string version_banner = 2;           // normalized first line of `clang --version`
   repeated string supported_targets = 3; // e.g. ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
   repeated string supported_languages = 4; // ["c", "c++", "objective-c", "objective-c++"]
+  repeated ClangTargetCapability target_capabilities = 5;
+}
+
+message DtltoClangBackend {
+  uint32 llvm_major = 1;
+  repeated string supported_targets = 2;
 }
 
 message WorkerSummary {
@@ -265,6 +285,9 @@ message WorkerSummary {
   bool supports_ws_manifest = 20;
   bool supports_real_ws_manifest = 21;
   bool supports_self_contained_linking = 22;
+  bool supports_ws_extra_files = 23;
+  repeated DtltoClangBackend dtlto_clang_backends = 24;
+  bool supports_binary_delta = 25;
 }
 
 message ClusterStatus {
@@ -290,6 +313,13 @@ message ClusterStatus {
   // Coordinator-accepted client inline input caps (0/omitted on legacy coordinators -> 64 KiB / 512 KiB).
   uint64 max_inline_input_file_bytes = 15;
   uint64 max_inline_input_total_bytes = 16;
+  // Monotonic CAS eviction sequence number incremented whenever local CAS evicts >= 1
+  // non-S3-backed blob (0 on older coordinators or before any eviction).
+  uint64 cas_eviction_seq = 17;
+  // Per-instance Coordinator CAS epoch UUID (empty on older coordinators; rotates on restart/wipe).
+  string cas_epoch = 18;
+  // True when coordinator supports ClientDtltoService/RunClientDtltoBatch (M6b).
+  bool supports_client_dtlto = 19;
 }
 
 message GetActionResultRequest {
@@ -389,6 +419,10 @@ message ExecuteRequest {
   // Optional real host workspace root directory when combining real_manifest_dir_mount
   // with ws_manifest/Cargo.toml. Must be a strict validated ancestor of CARGO_MANIFEST_DIR.
   string real_ws_manifest_root = 31;
+  ThinLtoMode thinlto_mode = 32;
+  // Optional BLAKE3 hex digest of client's local base binary for striped delta transfer.
+  // Non-keyed; NEVER hashed into ActionKey or RustSingleflightKey.
+  string delta_base_digest = 33;
 }
 
 message MissingBlobsEvent {
@@ -412,6 +446,44 @@ message DirectBlobHint {
   uint64 expires_at_unix_secs = 4;
 }
 
+message DtltoJobTelemetry {
+  uint64 jobs = 1;
+  uint64 hits = 2;
+  uint64 misses = 3;
+  uint64 wall_ms = 4;
+  uint64 local_fallback_jobs = 5;
+  string fallback_reason = 6;
+  // Worker-measured phase timings & prelink status:
+  uint64 stage_ms = 7;
+  uint64 thin_link_ms = 8;
+  uint64 parse_dist_ms = 9;
+  uint64 s3_upload_ms = 10;
+  uint64 materialize_ms = 11;
+  uint64 final_link_ms = 12;
+  bool prelink_hit = 13;
+  string prelink_miss_reason = 14;
+  bool used_mold = 15;
+  // Coordinator-authoritative fleet timings:
+  uint64 coord_head_ms = 16;
+  uint64 fleet_compute_ms = 17;
+  uint64 slowest_task_ms = 18;
+  string slowest_bc_name = 19;
+}
+
+message BinaryDeltaDelivery {
+  string target_digest = 1;
+  string base_digest = 2;
+  string delta_digest = 3;
+  uint64 delta_size = 4;
+  uint64 encode_ms = 5;
+  oneof payload {
+    bytes inline_bytes = 6;
+    bool transient_uploaded = 7;
+    string presigned_get_url = 8;
+    string cas_blob_digest = 9;
+  }
+}
+
 message ExecuteEvent {
   oneof event {
     string accepted_job_id = 1;
@@ -431,6 +503,10 @@ message ExecuteEvent {
   double executed_speed_score = 13; // executing worker speed_score on non-cached Completed (0.0 if unknown/cache hit)
   repeated DirectBlobHint direct_blob_hints = 14;
   optional string matched_action_key = 16;
+  optional DtltoJobTelemetry dtlto_telemetry = 17;
+  optional BinaryDeltaDelivery binary_delta = 18;
+  uint32 assigned_parallel_frontend_threads = 19;
+  uint32 assigned_cpu_slots = 20;
 }
 
 message InstallingToolchainEvent {
@@ -517,6 +593,7 @@ message ExecuteCRequest {
   string session_id = 11;
   uint32 local_idle_slots = 12;
   bool prefer_remote_queue = 13;
+  string msvc_compat_version = 14;     // e.g. "19.44" or "19.44.35207" for x86_64-pc-windows-msvc; empty for non-MSVC targets
 }
 
 message ExecuteCResponse {
@@ -571,6 +648,10 @@ message WorkerRegister {
   uint64 max_job_memory_bytes = 22;
   bool supports_real_ws_manifest = 23;
   bool supports_self_contained_linking = 24;
+  bool supports_ws_extra_files = 25;
+  repeated DtltoClangBackend dtlto_clang_backends = 26;
+  bool supports_binary_delta = 27;
+  bool supports_dtlto_split_debuginfo = 28;
 }
 
 message WorkerHeartbeat {
@@ -587,6 +668,9 @@ message JobCompleted {
   ActionResult result = 2;
   uint64 duration_ms = 3;
   repeated InlineBlob inline_outputs = 4;
+  optional DtltoJobTelemetry dtlto_telemetry = 5;
+  bool dtlto_fallback = 6;
+  optional BinaryDeltaDelivery binary_delta = 7;
 }
 
 message JobExecutionError {
@@ -770,6 +854,12 @@ message WorkerToCoordinator {
     CJobCompleted c_job_completed = 14;
     WorkerDraining draining = 15;
     InstallToolchainFailed install_toolchain_failed = 16;
+    ThinLtoBatchSubmit thin_lto_batch_submit = 17;
+    ThinLtoBatchInputsReady thin_lto_batch_inputs_ready = 18;
+    ThinLtoBatchCancel thin_lto_batch_cancel = 19;
+    ThinLtoBackendDone thin_lto_backend_done = 20;
+    DtltoLeaderParkRequest dtlto_leader_park = 21;
+    DtltoLeaderResumeRequest dtlto_leader_resume = 22;
   }
 }
 
@@ -813,7 +903,7 @@ message AssignJob {
   optional ShardSpec shard_spec = 4;
   optional BitcodeShardSpec bitcode_shard_spec = 5;
   optional uint64 max_cached_binary_bytes = 6;
-  // 0 = disabled; 2..=8 = inject `-Z threads=N` on nightly worker without mutating normalized_args.
+  // 0 = disabled; 2..=16 = inject `-Z threads=N` on nightly worker without mutating normalized_args.
   uint32 parallel_frontend_threads = 7;
   // 0 = legacy default of 1 CPU slot.
   uint32 cpu_slots = 8;
@@ -849,11 +939,435 @@ message CoordinatorToWorker {
     JobSlotsGrant job_slots_grant = 9;
     AssignCJob assign_c_job = 10;
     DrainWorkerSignal drain = 11;
+    ThinLtoRequestBlobs thin_lto_request_blobs = 12;
+    ThinLtoBackendTask thin_lto_backend_task = 13;
+    ThinLtoJobResult thin_lto_job_result = 14;
+    DtltoLeaderParkAck dtlto_leader_park_ack = 15;
+    DtltoLeaderResumeGrant dtlto_leader_resume_grant = 16;
   }
+}
+
+message RequestBinaryDeltaUploadUrlRequest {
+  string job_id = 1;
+  string delta_digest = 2;
+  uint64 delta_size = 3;
+}
+
+message RequestBinaryDeltaUploadUrlResponse {
+  string presigned_put_url = 1;
+  uint64 expires_at_unix_secs = 2;
 }
 
 service WorkerService {
   rpc WorkerSession(stream WorkerToCoordinator) returns (stream CoordinatorToWorker);
+  rpc RequestBinaryDeltaUploadUrl(RequestBinaryDeltaUploadUrlRequest) returns (RequestBinaryDeltaUploadUrlResponse);
+}
+
+// --- Distributed ThinLTO (DTLTO) Protocol (M2a-1) ---
+
+message ThinLtoImportInput {
+  string name = 1;    // canonical filename inside /__shardc__/dtlto/ (e.g. "<blake3>.bc")
+  string digest = 2;  // 64-hex BLAKE3 digest
+}
+
+message ThinLtoJobSpec {
+  uint32 job_index = 1;
+  string primary_bc_name = 2;
+  string primary_bc_digest = 3;
+  string index_bc_name = 4;
+  string index_bc_digest = 5;
+  repeated ThinLtoImportInput imports = 6;
+  // Optional raw byte size of primary_bc (0 = unspecified, backwards compatible).
+  uint64 primary_bc_raw_size = 7;
+  // Optional 64-hex BLAKE3 digest of the job's heaviest imported .bc module
+  // (empty = no imports or unspecified). Pure scheduling hint; NEVER hashed into cache keys.
+  string cluster_affinity_digest = 8;
+  string dwo_file_name = 9;
+  // Optional canonical semantic BLAKE3 digest of index_bc (64-hex lowercase, empty = unspecified).
+  // When non-empty, used by compute_dtlto_object_cache_key in place of raw index_bc_digest
+  // (domain-separated) so non-canonical LLVM ValueID permutations still hit the object cache.
+  // Raw index_bc_digest is still used for CAS/transient blob identity and upload/download.
+  string canonical_index_digest = 10;
+}
+
+message DtltoInputSize {
+  string digest = 1;
+  uint64 raw_size = 2;
+}
+
+message DtltoS3UploadPlan {
+  string item_id = 1;                // "p0", "p1", ... for packs; "<digest>" for standalone >= 1 MiB blob
+  bool is_pack = 2;
+  repeated string member_digests = 3; // exact ordered member digests (len 1 if !is_pack)
+  string presigned_put_url = 4;
+  uint64 expires_at_unix_secs = 5;
+}
+
+message DtltoS3DownloadPlan {
+  string item_id = 1;
+  bool is_pack = 2;
+  // For !is_pack: single digest ([digest]). For is_pack: empty (verified via pack_manifest_digest
+  // to avoid cloning ~160 member digests onto every ThinLtoBackendTask!).
+  repeated string member_digests = 3;
+  string presigned_get_url = 4;
+  uint64 expires_at_unix_secs = 5;
+  // For !is_pack: exact raw size of the single blob (0 for packs).
+  uint64 raw_size = 6;
+  // For is_pack: 64-hex BLAKE3 digest of ordered pack member list (empty for !is_pack).
+  string pack_manifest_digest = 7;
+}
+
+message ThinLtoBatchSubmit {
+  string batch_id = 1;
+  string parent_job_id = 2;
+  uint32 llvm_major = 3;
+  string target_triple = 4;
+  // Validated backend flags only (NO compiler binary, NO -c, NO input/index/output paths).
+  repeated string common_backend_args = 5;
+  repeated ThinLtoJobSpec jobs = 6;
+  repeated DtltoInputSize input_sizes = 7;
+}
+
+message ThinLtoRequestBlobs {
+  string batch_id = 1;
+  string parent_job_id = 2;
+  // Deduplicated digests the Link Leader must upload to DtltoService/UploadTransientBlobs.
+  // Empty when all miss inputs are already present & pinned (or all jobs hit cache in M3).
+  repeated string missing_digests = 3;
+  // Non-empty iff Coordinator rejected the batch (fail-closed -> leader whole-link fallback).
+  string rejected_reason = 4;
+  repeated DtltoS3UploadPlan s3_upload_plans = 5;
+}
+
+message ThinLtoBatchInputsReady {
+  string batch_id = 1;
+  string parent_job_id = 2;
+}
+
+message ThinLtoBatchCancel {
+  string batch_id = 1;
+  string parent_job_id = 2;
+  string reason = 3;
+}
+
+message ThinLtoBackendTask {
+  string task_id = 1;
+  string batch_id = 2;
+  string parent_job_id = 3;
+  uint32 job_index = 4;
+  uint32 llvm_major = 5;
+  string target_triple = 6;
+  repeated string common_backend_args = 7;
+  string primary_bc_name = 8;
+  string primary_bc_digest = 9;
+  string index_bc_name = 10;
+  string index_bc_digest = 11;
+  repeated ThinLtoImportInput imports = 12;
+  string tenant_id = 13;
+  uint64 min_memory_bytes = 14;
+  repeated DtltoS3DownloadPlan s3_download_plans = 15;
+  string dwo_file_name = 16;
+}
+
+message ThinLtoBackendDone {
+  string task_id = 1;
+  string batch_id = 2;
+  string parent_job_id = 3;
+  uint32 job_index = 4;
+  bool ok = 5;
+  string obj_digest = 6;
+  uint64 obj_raw_size = 7;
+  bytes obj_zstd_inline = 8;
+  string error = 9;
+  uint64 duration_ms = 10;
+  bool oom_killed = 11;
+  uint64 oom_limit_bytes = 12;
+  bool obj_is_transient_s3 = 13;
+  string dwo_digest = 14;
+  uint64 dwo_raw_size = 15;
+}
+
+message ThinLtoJobResult {
+  string batch_id = 1;
+  string parent_job_id = 2;
+  uint32 job_index = 3;
+  bool compile_locally = 4;
+  string obj_digest = 5;
+  uint64 obj_raw_size = 6;
+  bytes obj_zstd_inline = 7;
+  string error = 8;
+  bool from_cache = 9;
+  string transient_obj_presigned_get_url = 10;
+  string dwo_digest = 11;
+  uint64 dwo_raw_size = 12;
+}
+
+message DtltoLeaderParkRequest {
+  string job_id = 1;
+}
+
+message DtltoLeaderParkAck {
+  string job_id = 1;
+  bool parked = 2;
+  string reason = 3;
+}
+
+message DtltoLeaderResumeRequest {
+  string job_id = 1;
+  uint32 desired_extra_slots = 2;
+}
+
+message DtltoLeaderResumeGrant {
+  string job_id = 1;
+  // Total slots now held by this job (1 base + 0..=desired_extra_slots). 0 iff rejected/cancelled.
+  uint32 granted_slots = 2;
+}
+
+message DtltoTransientChunk {
+  string batch_id = 1;
+  string digest = 2;
+  uint64 total_size = 3;
+  uint64 offset = 4;
+  bytes zstd_data = 5;
+  uint64 raw_len = 6;
+}
+
+message DtltoTransientUploadResponse {
+  uint32 blobs_uploaded = 1;
+  uint64 bytes_uploaded = 2;
+}
+
+enum DtltoOutputArtifactKind {
+  DTLTO_OUTPUT_ARTIFACT_KIND_OBJ = 0;
+  DTLTO_OUTPUT_ARTIFACT_KIND_DWO = 1;
+}
+
+message RequestDtltoOutputUploadUrlRequest {
+  string batch_id = 1;
+  string parent_job_id = 2;
+  uint32 job_index = 3;
+  string obj_digest = 4;
+  uint64 obj_raw_size = 5;
+  string task_id = 6;
+  DtltoOutputArtifactKind artifact_kind = 7;
+}
+
+message RequestDtltoOutputUploadUrlResponse {
+  bool already_present = 1;
+  bool is_transient_fallback = 2;
+  string presigned_put_url = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message ConfirmDtltoOutputUploadRequest {
+  string batch_id = 1;
+  string parent_job_id = 2;
+  uint32 job_index = 3;
+  string obj_digest = 4;
+  uint64 obj_raw_size = 5;
+  bool is_transient_fallback = 6;
+  string task_id = 7;
+  DtltoOutputArtifactKind artifact_kind = 8;
+}
+
+message ConfirmDtltoOutputUploadResponse {
+  bool confirmed = 1;
+  string error = 2;
+}
+
+message JobDwoOutputSpec {
+  string dwo_digest = 1;
+  uint64 dwo_raw_size = 2;
+}
+
+message VerifyAndPinJobDwoOutputsRequest {
+  string parent_job_id = 1;
+  repeated JobDwoOutputSpec dwos = 2;
+}
+
+message VerifyAndPinJobDwoOutputsResponse {
+  bool ok = 1;
+  repeated string missing_digests = 2;
+}
+
+message RlibSplitSliceSpec {
+  string file_name = 1;
+  string digest = 2;
+  uint64 raw_size = 3;
+}
+
+message RlibSplitMemberSpec {
+  uint32 member_idx = 1;
+  uint64 orig_bitcode_size = 2;
+  repeated RlibSplitSliceSpec slices = 3;
+}
+
+message RlibSplitManifestProto {
+  repeated RlibSplitMemberSpec members = 1;
+}
+
+enum RlibSplitSliceDisposition {
+  RLIB_SPLIT_SLICE_DISPOSITION_UNSPECIFIED = 0;
+  RLIB_SPLIT_SLICE_DISPOSITION_ALREADY_PRESENT = 1;
+  RLIB_SPLIT_SLICE_DISPOSITION_PRESIGNED_PUT = 2;
+  RLIB_SPLIT_SLICE_DISPOSITION_GRPC_UPLOAD = 3;
+}
+
+message RlibSplitPlannedSlice {
+  string digest = 1;
+  RlibSplitSliceDisposition disposition = 2;
+  string presigned_put_url = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message RequestRlibSplitUploadPlanRequest {
+  string job_id = 1;
+  string rlib_digest = 2;
+  bool extract_embedded_llvmbc = 3;
+  uint32 split_llvm_major = 4;
+  bool split_uniquified = 5;
+  uint32 split_manifest_version = 6;
+  RlibSplitManifestProto manifest = 7;
+}
+
+message RequestRlibSplitUploadPlanResponse {
+  bool accepted = 1;
+  string rejected_reason = 2;
+  string ticket_id = 3;
+  repeated RlibSplitPlannedSlice planned_slices = 4;
+}
+
+message ConfirmRlibSplitUploadRequest {
+  string ticket_id = 1;
+}
+
+message ConfirmRlibSplitUploadResponse {
+  bool confirmed = 1;
+  string error = 2;
+}
+
+message LookupRlibSplitCacheRequest {
+  string link_job_id = 1;
+  string rlib_digest = 2;
+  bool extract_embedded_llvmbc = 3;
+  uint32 split_llvm_major = 4;
+  bool split_uniquified = 5;
+  uint32 split_manifest_version = 6;
+}
+
+message RlibSplitSliceDownload {
+  string digest = 1;
+  uint64 raw_size = 2;
+  string presigned_get_url = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message LookupRlibSplitCacheResponse {
+  bool hit = 1;
+  optional RlibSplitManifestProto manifest = 2;
+  repeated RlibSplitSliceDownload downloads = 3;
+}
+
+service DtltoService {
+  rpc UploadTransientBlobs(stream DtltoTransientChunk) returns (DtltoTransientUploadResponse);
+  rpc RequestDtltoOutputUploadUrl(RequestDtltoOutputUploadUrlRequest) returns (RequestDtltoOutputUploadUrlResponse);
+  rpc ConfirmDtltoOutputUpload(ConfirmDtltoOutputUploadRequest) returns (ConfirmDtltoOutputUploadResponse);
+  rpc VerifyAndPinJobDwoOutputs(VerifyAndPinJobDwoOutputsRequest)
+      returns (VerifyAndPinJobDwoOutputsResponse);
+  rpc RequestRlibSplitUploadPlan(RequestRlibSplitUploadPlanRequest) returns (RequestRlibSplitUploadPlanResponse);
+  rpc ConfirmRlibSplitUpload(ConfirmRlibSplitUploadRequest) returns (ConfirmRlibSplitUploadResponse);
+  rpc LookupRlibSplitCache(LookupRlibSplitCacheRequest) returns (LookupRlibSplitCacheResponse);
+}
+
+// --- Client-Led Hybrid DTLTO Service (M6b) ---
+
+message ClientDtltoSubmit {
+  uint32 llvm_major = 1;
+  string target_triple = 2;
+  // Validated backend flags only (NO compiler binary, NO -c, NO input/index/output paths).
+  repeated string common_backend_args = 3;
+  repeated ThinLtoJobSpec jobs = 4;
+  repeated DtltoInputSize input_sizes = 5;
+}
+
+message ClientDtltoPlannedUploadItem {
+  string item_id = 1;                  // "p0", "p1", ... for packs; "<digest>" for standalone
+  bool is_pack = 2;
+  repeated string member_digests = 3;  // exact ordered member digests (len 1 if !is_pack)
+  uint64 total_raw_bytes = 4;          // sum of planned raw input bytes
+}
+
+message ClientDtltoBatchPlan {
+  string batch_id = 1;                 // server-generated opaque batch ID ("cdtlto-<uuid>")
+  string rejected_reason = 2;          // non-empty iff rejected
+  repeated ClientDtltoPlannedUploadItem upload_items = 3;
+  uint32 cache_hit_count = 4;
+  uint32 miss_job_count = 5;
+}
+
+message ClientDtltoUploadSize {
+  string item_id = 1;
+  uint64 compressed_bytes = 2;         // exact Zstd-1 byte length signed into Content-Length
+}
+
+message ClientDtltoRequestUploadUrls {
+  string batch_id = 1;
+  repeated ClientDtltoUploadSize items = 2;
+}
+
+message ClientDtltoSignedUploadUrl {
+  string item_id = 1;
+  string presigned_put_url = 2;        // SigV4 URL signing exact `content-length;host`
+  uint64 compressed_bytes = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message ClientDtltoUploadUrls {
+  string batch_id = 1;
+  repeated ClientDtltoSignedUploadUrl urls = 2;
+  string rejected_reason = 3;
+}
+
+message ClientDtltoInputsReady {
+  string batch_id = 1;
+}
+
+message ClientDtltoCancel {
+  string batch_id = 1;
+  string reason = 2;
+}
+
+message ClientDtltoJobResult {
+  string batch_id = 1;
+  uint32 job_index = 2;
+  bool compile_locally = 3;
+  string obj_digest = 4;
+  uint64 obj_raw_size = 5;
+  bytes obj_zstd_inline = 6;           // populated for small or local-only CAS .o outputs
+  string obj_presigned_get_url = 7;    // populated for S3-resident (persistent or transient) .o outputs
+  string error = 8;
+  bool from_cache = 9;
+}
+
+message ClientDtltoToCoordinator {
+  oneof msg {
+    ClientDtltoSubmit submit = 1;
+    ClientDtltoRequestUploadUrls request_upload_urls = 2;
+    ClientDtltoInputsReady inputs_ready = 3;
+    ClientDtltoCancel cancel = 4;
+  }
+}
+
+message CoordinatorToClientDtlto {
+  oneof msg {
+    ClientDtltoBatchPlan batch_plan = 1;
+    ClientDtltoUploadUrls upload_urls = 2;
+    ClientDtltoJobResult job_result = 3;
+  }
+}
+
+service ClientDtltoService {
+  rpc RunClientDtltoBatch(stream ClientDtltoToCoordinator) returns (stream CoordinatorToClientDtlto);
 }
 
 // --- Identity & Admin Services (M9a-1) ---
@@ -1127,6 +1641,7 @@ message PurgeTenantCacheResponse {
   uint64 local_cas_blobs_deleted = 6;
   uint64 s3_blobs_queued = 7;
   uint64 skipped_pinned_blobs = 8;
+  uint64 dtlto_object_entries_deleted = 9;
 }
 
 service AdminService {
@@ -1225,6 +1740,39 @@ enum CrateOutcomeProto {
   CRATE_OUTCOME_COMPILE_ERROR = 5;
 }
 
+enum BuildScriptOutcomeProto {
+  BUILD_SCRIPT_OUTCOME_UNSPECIFIED = 0;
+  BUILD_SCRIPT_OUTCOME_LOCAL_HIT = 1;
+  BUILD_SCRIPT_OUTCOME_REMOTE_HIT = 2;
+  BUILD_SCRIPT_OUTCOME_PUBLISHED = 3;
+  BUILD_SCRIPT_OUTCOME_MISS = 4;
+  BUILD_SCRIPT_OUTCOME_DISQUALIFIED = 5;
+  BUILD_SCRIPT_OUTCOME_BYPASS = 6;
+}
+
+message BuildScriptSummaryProto {
+  uint32 local_hits = 1;
+  uint32 remote_hits = 2;
+  uint32 inline_fast_path_hits = 3;
+  uint32 misses = 4;
+  uint32 published = 5;
+  uint32 bypasses = 6;
+  uint32 disqualifications = 7;
+  uint32 tier1_hits = 8;
+  uint32 tier2_hits = 9;
+  map<string, uint32> disqualification_reasons = 10;
+  map<string, uint32> bypass_reasons = 11;
+}
+
+message BuildScriptEventProto {
+  string crate_name = 1;
+  string crate_version = 2;
+  BuildScriptTier tier = 3;
+  BuildScriptOutcomeProto outcome = 4;
+  string reason_code = 5;
+  uint64 duration_ms = 6;
+}
+
 message CrateSpanProto {
   string crate_name = 1;
   CrateKindProto kind = 2;
@@ -1245,6 +1793,7 @@ message CrateSpanProto {
   uint64 compile_ms = 17;
   uint64 download_ms = 18;
   uint64 download_bytes = 19;
+  optional DtltoJobTelemetry dtlto_telemetry = 20;
 }
 
 message ReportBuildRequest {
@@ -1265,6 +1814,9 @@ message ReportBuildRequest {
   map<string, uint32> offload_category_counts = 15;
   map<string, uint32> fallback_reason_counts = 16;
   string client_version = 17;
+  optional BuildScriptSummaryProto build_script_summary = 18;
+  repeated BuildScriptEventProto build_script_events = 19;
+  optional DtltoJobTelemetry dtlto_summary = 20;
 }
 
 message ReportBuildResponse {
@@ -1290,6 +1842,8 @@ message BuildSummaryProto {
   map<string, uint32> offload_category_counts = 16;
   map<string, uint32> fallback_reason_counts = 17;
   string client_version = 18;
+  optional BuildScriptSummaryProto build_script_summary = 19;
+  optional DtltoJobTelemetry dtlto_summary = 20;
 }
 
 message BuildAggregatesProto {
@@ -1331,6 +1885,7 @@ message GetBuildRequest {
 message GetBuildResponse {
   BuildSummaryProto summary = 1;
   repeated CrateSpanProto spans = 2;
+  repeated BuildScriptEventProto build_script_events = 3;
 }
 
 service BuildTelemetryService {
@@ -1399,4 +1954,145 @@ service PrewarmService {
   rpc LeasePrewarmSpecs(LeasePrewarmSpecsRequest) returns (LeasePrewarmSpecsResponse);
   rpc ReportPrewarmResult(ReportPrewarmResultRequest) returns (ReportPrewarmResultResponse);
   rpc GetPrewarmStats(GetPrewarmStatsRequest) returns (GetPrewarmStatsResponse);
+}
+
+// --- Build Script Cache Service (Client / Prewarmer -> Coordinator) ---
+
+enum BuildScriptTier {
+  BUILD_SCRIPT_TIER_UNSPECIFIED = 0;
+  BUILD_SCRIPT_TIER_TIER1_PORTABLE = 1;
+  BUILD_SCRIPT_TIER_TIER2_OBSERVED = 2;
+}
+
+message BuildScriptPathSpec {
+  oneof kind {
+    string absolute_path = 1;
+    BuildScriptDepRootPath dep_root = 2;
+  }
+}
+
+message BuildScriptDepRootPath {
+  string env_key = 1;   // e.g. "DEP_OPENSSL_INCLUDE"
+  string rel_path = 2;  // "" means the DEP_* root itself; otherwise validated rel path
+}
+
+message BuildScriptExternalDep {
+  oneof kind {
+    BuildScriptFileExists file_exists = 1;
+    BuildScriptPathSpec dir_exists = 2;
+    BuildScriptPathMissing path_missing = 3;
+    BuildScriptSymlinkTarget symlink_target = 4;
+    BuildScriptPathExecutable path_executable = 5;
+    BuildScriptDirListing dir_listing = 6;
+  }
+}
+
+message BuildScriptFileExists {
+  BuildScriptPathSpec path_spec = 1;
+  bytes blake3_digest = 2; // raw 32-byte BLAKE3 digest
+}
+
+message BuildScriptPathMissing {
+  BuildScriptPathSpec path_spec = 1;
+  bool follow_symlinks = 2;
+}
+
+message BuildScriptSymlinkTarget {
+  BuildScriptPathSpec path_spec = 1;
+  string target = 2;
+}
+
+message BuildScriptPathExecutable {
+  string name = 1;
+  optional string resolved_path = 2; // absent when which(name) == None
+  optional bytes blake3_digest = 3;  // raw 32-byte BLAKE3 digest iff resolved_path is set
+}
+
+message BuildScriptDirListing {
+  BuildScriptPathSpec path_spec = 1;
+  bytes sorted_names_blake3 = 2; // raw 32-byte BLAKE3 digest
+}
+
+message BuildScriptManifestVariant {
+  BuildScriptTier tier = 1;
+  repeated string watched_env_vars = 2;
+  repeated BuildScriptExternalDep observed_external_deps = 3;
+  // Populated (valid 64-hex BLAKE3) ONLY for 0-dep/0-env Tier1Portable variants
+  // (eligible for the 1-RTT inline fast path). MUST be empty for any variant with
+  // non-empty `watched_env_vars`, non-empty `observed_external_deps`, or
+  // `Tier2Observed` (because `concrete_key` hashes runtime env/file values and
+  // embedding it would break exact-byte variant deduplication!).
+  string concrete_key = 4;
+}
+
+/// Stored inside `build_script_manifests` SQLite rows (each variant kept zstd-compressed).
+message BuildScriptManifestRow {
+  repeated bytes variants_zstd = 1; // newest/highest-priority first (or ordered for LRU)
+}
+
+message BuildScriptResult {
+  int32 exit_code = 1;
+  bytes canonical_stdout = 2;
+  bytes canonical_stderr = 3;
+  string out_dir_tree_digest = 4;        // 64-hex BLAKE3 of zstd(MRTB0001) in CAS
+  uint64 out_dir_tree_size_bytes = 5;    // exact CAS blob size (> 0, <= max_cached_build_script_bytes)
+  uint64 out_dir_uncompressed_bytes = 6; // uncompressed MRTB0001 size (>= 12, <= max_cached_build_script_bytes)
+  repeated string empty_dirs = 7;
+  repeated string rewrite_rel_paths = 8;
+  BuildScriptTier tier = 9;
+}
+
+message GetBuildScriptManifestRequest {
+  string tier1_manifest_key = 1; // optional (empty when user LD_LIBRARY_PATH disables Tier 1)
+  string tier2_manifest_key = 2; // optional (empty when Tier 2 disabled)
+  string session_id = 3;
+}
+
+message GetBuildScriptManifestResponse {
+  string cache_epoch = 1;
+  repeated bytes tier1_variants_zstd = 2; // merged tenant + public, zstd(BuildScriptManifestVariant)
+  repeated bytes tier2_variants_zstd = 3; // merged tenant + public, zstd(BuildScriptManifestVariant)
+  optional string inline_fast_path_concrete_key = 4;
+  optional BuildScriptResult inline_fast_path_result = 5;
+  optional InlineBlob inline_tree_blob = 6; // is_zstd == false (raw zstd-at-rest CAS bytes)
+}
+
+message PutBuildScriptManifestRequest {
+  string manifest_key = 1;
+  bytes variant_zstd = 2; // zstd-compressed encoded BuildScriptManifestVariant
+}
+
+message PutBuildScriptManifestResponse {
+  bool stored = 1;
+}
+
+message GetBuildScriptResultRequest {
+  string concrete_key = 1;
+  string session_id = 2;
+}
+
+message GetBuildScriptResultResponse {
+  // Named `hit` (mirroring `GetCObjectResultResponse.hit`) rather than design doc's
+  // prose alias `found`; M2b client code uses `hit`.
+  bool hit = 1;
+  optional BuildScriptResult result = 2;
+  optional InlineBlob inline_tree_blob = 3; // is_zstd == false (raw zstd-at-rest CAS bytes)
+}
+
+message PutBuildScriptResultRequest {
+  string concrete_key = 1;
+  BuildScriptResult result = 2;
+  optional InlineBlob inline_tree_blob = 3; // is_zstd == false (raw zstd-at-rest CAS bytes)
+  string session_id = 4;
+}
+
+message PutBuildScriptResultResponse {
+  bool stored = 1;
+}
+
+service BuildScriptCacheService {
+  rpc GetBuildScriptManifest(GetBuildScriptManifestRequest) returns (GetBuildScriptManifestResponse);
+  rpc PutBuildScriptManifest(PutBuildScriptManifestRequest) returns (PutBuildScriptManifestResponse);
+  rpc GetBuildScriptResult(GetBuildScriptResultRequest) returns (GetBuildScriptResultResponse);
+  rpc PutBuildScriptResult(PutBuildScriptResultRequest) returns (PutBuildScriptResultResponse);
 }

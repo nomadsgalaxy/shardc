@@ -252,8 +252,11 @@ fn mock_toolchain() -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -263,6 +266,7 @@ fn mock_clang_toolchain() -> ClangToolchainInfo {
         version_banner: "clang 19.1.7".to_string(),
         supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
         supported_languages: vec!["c".to_string(), "c++".to_string()],
+        target_capabilities: Vec::new(),
     }
 }
 
@@ -417,10 +421,14 @@ fn sample_build_report(
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         }],
         offload_category_counts: std::collections::HashMap::new(),
         fallback_reason_counts: std::collections::HashMap::new(),
         client_version: String::new(),
+        build_script_summary: None,
+        build_script_events: Vec::new(),
+        dtlto_summary: None,
     }
 }
 
@@ -805,6 +813,9 @@ async fn m15a_worker_oom_sandbox_and_cancelled_job_classification() {
                 }),
                 duration_ms: 50,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

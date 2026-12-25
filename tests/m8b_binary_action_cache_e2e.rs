@@ -181,8 +181,11 @@ fn make_opposite_arch_bitcode_toolchain(
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -694,6 +697,11 @@ impl MockWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
                                 | Some(coordinator_to_worker::Msg::AssignCJob(_))
                                 | Some(coordinator_to_worker::Msg::Drain(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoBackendTask(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -1579,6 +1587,14 @@ impl WorkerService for ProxyWorkerControlService {
         });
 
         Ok(Response::new(ReceiverStream::new(to_worker_rx)))
+    }
+    async fn request_binary_delta_upload_url(
+        &self,
+        _request: tonic::Request<shardc::proto::RequestBinaryDeltaUploadUrlRequest>,
+    ) -> Result<tonic::Response<shardc::proto::RequestBinaryDeltaUploadUrlResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "binary delta upload url not yet wired",
+        ))
     }
 }
 

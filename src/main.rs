@@ -14,10 +14,121 @@ use shardc::client::onboard::{
     EnableOptions, InitOptions, LoginOptions, run_disable, run_enable, run_init, run_login,
 };
 use shardc::client::wrap::{StatusOptions, run_status_with_options, run_wrap};
-use shardc::config::Config;
+use shardc::config::{Config, normalize_crate_name_list};
+#[cfg(unix)]
 use shardc::coordinator::run_coordinator;
+#[cfg(unix)]
 use shardc::worker::run_worker;
 use tracing_subscriber::EnvFilter;
+
+fn is_rustdoc_wrapper_no_config(candidate: &Path, self_exe: &Path) -> bool {
+    if candidate.as_os_str().is_empty() {
+        return false;
+    }
+    if candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            shardc::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc-rustdoc")
+        })
+    {
+        return true;
+    }
+    if candidate == self_exe {
+        return true;
+    }
+    if shardc::platform::files_match_by_identity_or_hash(candidate, self_exe) {
+        return true;
+    }
+    if let Ok(canon_candidate) = shardc::platform::canonicalize_clean(candidate) {
+        if canon_candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                shardc::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc-rustdoc")
+            })
+        {
+            return true;
+        }
+        if let Ok(canon_self) = shardc::platform::canonicalize_clean(self_exe)
+            && canon_candidate == canon_self
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_real_rustdoc_no_config_with_env(
+    cwd: &Path,
+    real_rustdoc_env: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+    self_exe: &Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    if let Some(raw_val) = real_rustdoc_env.filter(|s| !s.is_empty()) {
+        let raw_str = raw_val.to_string_lossy();
+        if raw_str.contains('/') || raw_str.contains('\\') {
+            let candidate = shardc::client::classify::lexical_normalize(&cwd.join(Path::new(raw_val)));
+            if !is_rustdoc_wrapper_no_config(&candidate, self_exe)
+                && !shardc::client::cargo_cmd::is_competing_wrapper_path(&candidate)
+            {
+                return Ok(candidate);
+            }
+        } else if let Some(path_val) = path_env.filter(|s| !s.is_empty()) {
+            for dir in std::env::split_paths(path_val) {
+                let base = if dir.as_os_str().is_empty() {
+                    cwd.to_path_buf()
+                } else if dir.is_relative() {
+                    cwd.join(&dir)
+                } else {
+                    dir
+                };
+                let candidate = shardc::client::classify::lexical_normalize(&base.join(raw_val));
+                if shardc::platform::is_executable_file(&candidate)
+                    && !is_rustdoc_wrapper_no_config(&candidate, self_exe)
+                    && !shardc::client::cargo_cmd::is_competing_wrapper_path(&candidate)
+                {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    if let Some(path_val) = path_env.filter(|s| !s.is_empty()) {
+        for dir in std::env::split_paths(path_val) {
+            let base = if dir.as_os_str().is_empty() {
+                cwd.to_path_buf()
+            } else if dir.is_relative() {
+                cwd.join(&dir)
+            } else {
+                dir
+            };
+            let candidate = shardc::client::classify::lexical_normalize(
+                &base.join(shardc::platform::exe_name("rustdoc")),
+            );
+            if shardc::platform::is_executable_file(&candidate)
+                && !is_rustdoc_wrapper_no_config(&candidate, self_exe)
+                && !shardc::client::cargo_cmd::is_competing_wrapper_path(&candidate)
+            {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    anyhow::bail!("could not locate a non-wrapper rustdoc executable in PATH")
+}
+
+fn resolve_real_rustdoc_no_config(cwd: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let real_rustdoc_env = std::env::var_os("SHARDC_REAL_RUSTDOC");
+    let path_env = std::env::var_os("PATH");
+    let self_exe = std::env::current_exe().unwrap_or_default();
+    resolve_real_rustdoc_no_config_with_env(
+        cwd,
+        real_rustdoc_env.as_deref(),
+        path_env.as_deref(),
+        &self_exe,
+    )
+}
 
 fn init_tracing(default_level: &str) {
     let filter =
@@ -30,12 +141,33 @@ fn init_tracing(default_level: &str) {
 
 fn run() -> anyhow::Result<i32> {
     let raw_os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let invoked_exec_stub = raw_os_args
-        .first()
-        .and_then(|a| Path::new(a).file_name())
-        .is_some_and(|name| name == shardc::client::cargo_cmd::EXEC_STUB_BIN_NAME);
+    let invoked_exec_stub = raw_os_args.first().is_some_and(|a| {
+        let lossy = a.to_string_lossy();
+        lossy
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|name| {
+                shardc::platform::strip_exe_suffix(name)
+                    .eq_ignore_ascii_case(shardc::client::cargo_cmd::EXEC_STUB_BIN_NAME)
+            })
+    });
     if invoked_exec_stub {
         return shardc::client::exec_stub::run_exec_stub_cli(&raw_os_args);
+    }
+    #[cfg(windows)]
+    if raw_os_args
+        .get(1)
+        .is_some_and(|a| a == std::ffi::OsStr::new(shardc::stub::PE_EXEC_STUB_INTERNAL_SUBCOMMAND))
+    {
+        return shardc::client::exec_stub::run_exec_stub_cli(&raw_os_args[1..]);
+    }
+    #[cfg(unix)]
+    if raw_os_args.get(1).is_some_and(|a| {
+        a == std::ffi::OsStr::new(shardc::worker::rlib_unpack::INTERNAL_UNIQUIFY_BC_SUBCOMMAND)
+    }) {
+        return shardc::worker::rlib_unpack::run_internal_uniquify_bc_cli(&raw_os_args);
     }
 
     let raw_args: Vec<String> = std::env::args().collect();
@@ -46,20 +178,46 @@ fn run() -> anyhow::Result<i32> {
         Err(e) => e.exit(),
     };
 
+    #[cfg(windows)]
+    if !matches!(
+        invocation,
+        Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } | Invocation::CcWrapper { .. }
+    ) && let Ok(exe) = std::env::current_exe()
+        && let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str()))
+    {
+        shardc::platform::cleanup_stale_old_files(dir, name);
+    }
+
+    #[cfg(unix)]
     if let Invocation::LldDriver { args } = invocation {
         return Ok(shardc::worker::lld_driver::run_lld_driver_from_env(&args));
     }
+    #[cfg(not(unix))]
+    if let Invocation::LldDriver { .. } = invocation {
+        anyhow::bail!("shardc-lld-driver is only supported on Unix/Linux");
+    }
 
+    #[cfg(unix)]
     if let Invocation::DoctestCapture { args } = invocation {
         return Ok(shardc::worker::doctest_capture::run_doctest_capture_from_env(&args));
     }
+    #[cfg(not(unix))]
+    if let Invocation::DoctestCapture { .. } = invocation {
+        anyhow::bail!("shardc-doctest-capture is only supported on Unix/Linux");
+    }
 
+    #[cfg(unix)]
     if let Invocation::CargoLocate { args } = invocation {
         return Ok(shardc::worker::cargo_locate::run_cargo_locate_from_args(
             &args,
         ));
     }
+    #[cfg(not(unix))]
+    if let Invocation::CargoLocate { .. } = invocation {
+        anyhow::bail!("shardc-cargo-locate is only supported on Unix/Linux");
+    }
 
+    #[cfg(unix)]
     if let Invocation::InternalBitcodeCompile { args } = invocation {
         return match shardc::worker::bitcode::run_internal_bitcode_compile_cli(&args) {
             Ok(()) => Ok(0),
@@ -69,7 +227,43 @@ fn run() -> anyhow::Result<i32> {
             }
         };
     }
+    #[cfg(not(unix))]
+    if let Invocation::InternalBitcodeCompile { .. } = invocation {
+        anyhow::bail!("__internal-bitcode-compile is only supported on Unix/Linux");
+    }
 
+    #[cfg(unix)]
+    if let Invocation::InternalDtltoDistributor { args } = invocation {
+        return Ok(shardc::worker::lld_driver::run_dtlto_distributor_from_args(&args));
+    }
+    #[cfg(not(unix))]
+    if let Invocation::InternalDtltoDistributor { .. } = invocation {
+        anyhow::bail!("__internal-dtlto-distributor is only supported on Unix/Linux");
+    }
+
+    #[cfg(unix)]
+    if let Invocation::LocalDtltoCc { args } = invocation {
+        return Ok(shardc::client::local_dtlto::run_local_dtlto_cc_from_env(
+            &args,
+        ));
+    }
+    #[cfg(not(unix))]
+    if let Invocation::LocalDtltoCc { .. } = invocation {
+        anyhow::bail!("shardc-local-dtlto-cc is only supported on Unix/Linux");
+    }
+
+    #[cfg(unix)]
+    if let Invocation::LocalDtltoLd { args } = invocation {
+        return Ok(shardc::client::local_dtlto::run_local_dtlto_ld_from_env(
+            &args,
+        ));
+    }
+    #[cfg(not(unix))]
+    if let Invocation::LocalDtltoLd { .. } = invocation {
+        anyhow::bail!("local-dtlto ld.lld shim is only supported on Unix/Linux");
+    }
+
+    #[cfg(unix)]
     if let Invocation::GuestInit { args } = invocation {
         return match shardc::guest::run_guest_init_cli(&args) {
             Ok(()) => Ok(0),
@@ -79,7 +273,12 @@ fn run() -> anyhow::Result<i32> {
             }
         };
     }
+    #[cfg(not(unix))]
+    if let Invocation::GuestInit { .. } = invocation {
+        anyhow::bail!("shardc-guest-init is only supported on Unix/Linux");
+    }
 
+    #[cfg(unix)]
     if let Invocation::InternalGuestWorker { args } = invocation {
         return match shardc::guest::run_internal_guest_worker_cli(&args) {
             Ok(()) => Ok(0),
@@ -88,6 +287,10 @@ fn run() -> anyhow::Result<i32> {
                 Ok(1)
             }
         };
+    }
+    #[cfg(not(unix))]
+    if let Invocation::InternalGuestWorker { .. } = invocation {
+        anyhow::bail!("__internal-guest-worker is only supported on Unix/Linux");
     }
 
     if let Invocation::CargoShim { ref args } = invocation {
@@ -98,6 +301,56 @@ fn run() -> anyhow::Result<i32> {
         if decision == shardc::client::cargo_cmd::CargoShimDecision::Passthrough {
             let cwd = std::env::current_dir()?;
             return shardc::client::cargo_cmd::exec_real_cargo_passthrough(args, &cwd);
+        }
+    }
+
+    if std::env::var_os(shardc::client::build_script_observer::ENV_IN_BUILD_SCRIPT_OBSERVER)
+        .as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        match &invocation {
+            Invocation::Wrapper { rustc_path, args } => {
+                let status = std::process::Command::new(rustc_path)
+                    .args(args)
+                    .env_remove("SHARDC_AUTH_TOKEN")
+                    .status()?;
+                return Ok(shardc::platform::exit_code_from_status(&status));
+            }
+            Invocation::Rustdoc { args } => {
+                let cwd = std::env::current_dir()?;
+                let rustdoc_bin = match resolve_real_rustdoc_no_config(&cwd) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        eprintln!("Error: {err:#}");
+                        return Ok(127);
+                    }
+                };
+                let status = std::process::Command::new(&rustdoc_bin)
+                    .args(args)
+                    .env_remove("SHARDC_AUTH_TOKEN")
+                    .status()?;
+                return Ok(shardc::platform::exit_code_from_status(&status));
+            }
+            _ => {}
+        }
+    }
+
+    if let Invocation::CcWrapper {
+        is_cxx,
+        is_msvc,
+        ref args,
+    } = invocation
+    {
+        let cwd = std::env::current_dir()?;
+        let invoked_arg0 = raw_args.first().map(Path::new);
+        if let Some(res) = shardc::client::cc_wrap::try_sync_cc_passthrough_fast_path(
+            is_cxx,
+            is_msvc,
+            invoked_arg0,
+            args,
+            &cwd,
+        ) {
+            return res;
         }
     }
 
@@ -147,6 +400,7 @@ fn run() -> anyhow::Result<i32> {
     };
     init_tracing(default_log_level);
 
+    #[cfg(unix)]
     if let Invocation::Command(Cli {
         command:
             Command::VmmLauncher {
@@ -201,9 +455,36 @@ fn run() -> anyhow::Result<i32> {
         shardc::vmm_launcher::run_vmm_launcher_cli(launcher_cfg)?;
         return Ok(0);
     }
+    #[cfg(not(unix))]
+    if let Invocation::Command(Cli {
+        command: Command::VmmLauncher { .. },
+        ..
+    }) = invocation
+    {
+        anyhow::bail!("vmm-launcher is only supported on Unix/Linux");
+    }
 
     let cwd = std::env::current_dir()?;
+    if let Invocation::CcWrapper {
+        is_cxx,
+        is_msvc,
+        args,
+    } = invocation
+    {
+        let config = Config::load(None)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return rt.block_on(shardc::client::cc_wrap::run_cc_wrapper_with_mode(
+            &config, is_cxx, is_msvc, &args, &cwd,
+        ));
+    }
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .max(4);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .build()?;
 
@@ -216,11 +497,8 @@ fn run() -> anyhow::Result<i32> {
             let config = Config::load(None)?;
             rt.block_on(run_rustdoc_wrapper(&config, &args, &cwd))
         }
-        Invocation::CcWrapper { is_cxx, args } => {
-            let config = Config::load(None)?;
-            rt.block_on(shardc::client::cc_wrap::run_cc_wrapper(
-                &config, is_cxx, &args, &cwd,
-            ))
+        Invocation::CcWrapper { .. } => {
+            unreachable!("handled above with single-threaded Tokio runtime")
         }
         Invocation::LldDriver { .. } => unreachable!("handled synchronously before Tokio runtime"),
         Invocation::DoctestCapture { .. } => {
@@ -230,6 +508,12 @@ fn run() -> anyhow::Result<i32> {
             unreachable!("handled synchronously before Tokio runtime")
         }
         Invocation::InternalBitcodeCompile { .. } => {
+            unreachable!("handled synchronously before Tokio runtime")
+        }
+        Invocation::InternalDtltoDistributor { .. } => {
+            unreachable!("handled synchronously before Tokio runtime")
+        }
+        Invocation::LocalDtltoCc { .. } | Invocation::LocalDtltoLd { .. } => {
             unreachable!("handled synchronously before Tokio runtime")
         }
         Invocation::GuestInit { .. } => {
@@ -456,7 +740,11 @@ fn run() -> anyhow::Result<i32> {
                     _ => unreachable!(),
                 };
             }
-            let mut config = Config::load(cli.config.as_deref())?;
+            let mut config = if cli.no_config {
+                Config::load_without_file()?
+            } else {
+                Config::load(cli.config.as_deref())?
+            };
             if cli.no_cache {
                 config.client.no_cache = true;
             }
@@ -464,6 +752,26 @@ fn run() -> anyhow::Result<i32> {
                 config.client.thin_target = Some(true);
             } else if cli.no_thin_target {
                 config.client.thin_target = Some(false);
+            }
+            if let Some(scope) = cli.thinlto_scope {
+                config.client.thinlto_scope = scope;
+            }
+            if let Some(leader) = cli.thinlto_leader {
+                config.client.thinlto_leader = leader;
+            }
+            if !cli.thinlto_crates.is_empty() {
+                let mut crates = normalize_crate_name_list(
+                    cli.thinlto_crates.iter().flat_map(|s| s.split(',')),
+                );
+                crates.sort();
+                crates.dedup();
+                config.client.thinlto_crates = crates;
+            }
+            if let Some(cgu) = cli.thinlto_codegen_units {
+                config.client.thinlto_codegen_units = cgu;
+            }
+            if let Some(mode) = cli.split_debuginfo {
+                config.client.split_debuginfo = mode;
             }
             if let Some(ca_cert) = cli.tls_ca_cert {
                 config.client.tls_ca_cert = Some(ca_cert.clone());
@@ -477,6 +785,7 @@ fn run() -> anyhow::Result<i32> {
                 config.coordinator.auth_token_file = Some(token_file);
             }
             match cli.command {
+                #[cfg(unix)]
                 Command::Coordinator {
                     listen,
                     data_dir,
@@ -590,6 +899,11 @@ fn run() -> anyhow::Result<i32> {
                     rt.block_on(run_coordinator(&config))?;
                     Ok(0)
                 }
+                #[cfg(not(unix))]
+                Command::Coordinator { .. } => {
+                    anyhow::bail!("coordinator is only supported on Unix/Linux");
+                }
+                #[cfg(unix)]
                 Command::Worker {
                     coordinator,
                     data_dir,
@@ -825,10 +1139,16 @@ fn run() -> anyhow::Result<i32> {
                                 .as_ref()
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_else(|| "none".to_string());
+                            let dtlto_majors: Vec<u32> = res
+                                .dtlto_clang_backends
+                                .iter()
+                                .map(|b| b.info.llvm_major)
+                                .collect();
                             println!(
-                                "Wrote worker discovery cache to {}: {} toolchains, clang={clang_ver}, dsymutil={dsymutil_str}, llvm-ar={llvm_ar_str}",
+                                "Wrote worker discovery cache to {}: {} toolchains, clang={clang_ver}, dtlto_clangs={} ({dtlto_majors:?}), dsymutil={dsymutil_str}, llvm-ar={llvm_ar_str}",
                                 cache_path.display(),
                                 res.toolchains.len(),
+                                res.dtlto_clang_backends.len(),
                             );
                         }
                         if prepack_erofs_toolchains {
@@ -861,6 +1181,10 @@ fn run() -> anyhow::Result<i32> {
                     );
                     rt.block_on(run_worker(&config))?;
                     Ok(0)
+                }
+                #[cfg(not(unix))]
+                Command::Worker { .. } => {
+                    anyhow::bail!("worker is only supported on Unix/Linux");
                 }
                 Command::Wrap { args } => {
                     let Some((rustc, rest)) = args.split_first() else {
@@ -1094,5 +1418,181 @@ fn main() -> ExitCode {
             eprintln!("Error: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn make_exec(path: &Path, contents: &[u8]) {
+        fs::write(path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn resolve_real_rustdoc_no_config_honors_explicit_and_bare_env_and_skips_wrappers() {
+        let tmp = TempDir::new().unwrap();
+        let self_exe = tmp.path().join("shardc");
+        make_exec(&self_exe, b"self-shardc-binary");
+
+        let explicit_dir = tmp.path().join("explicit");
+        let path_a = tmp.path().join("path_a");
+        let path_b = tmp.path().join("path_b");
+        fs::create_dir_all(&explicit_dir).unwrap();
+        fs::create_dir_all(&path_a).unwrap();
+        fs::create_dir_all(&path_b).unwrap();
+
+        let custom_rustdoc = explicit_dir.join(shardc::platform::exe_name("custom-rustdoc"));
+        make_exec(&custom_rustdoc, b"real-custom-rustdoc");
+
+        // Explicit path works.
+        let resolved = resolve_real_rustdoc_no_config_with_env(
+            tmp.path(),
+            Some(custom_rustdoc.as_os_str()),
+            None,
+            &self_exe,
+        )
+        .unwrap();
+        assert_eq!(resolved, custom_rustdoc);
+
+        // Explicit wrapper path (`shardc-rustdoc` or competing wrapper) is skipped.
+        let bad_wrapper = explicit_dir.join(shardc::platform::exe_name("shardc-rustdoc"));
+        make_exec(&bad_wrapper, b"wrapper");
+        let fallback_rustdoc = path_b.join(shardc::platform::exe_name("rustdoc"));
+        make_exec(&fallback_rustdoc, b"real-rustdoc");
+        let path_joined = std::env::join_paths([&path_a, &path_b]).unwrap();
+        let resolved_fallback = resolve_real_rustdoc_no_config_with_env(
+            tmp.path(),
+            Some(bad_wrapper.as_os_str()),
+            Some(&path_joined),
+            &self_exe,
+        )
+        .unwrap();
+        assert_eq!(resolved_fallback, fallback_rustdoc);
+
+        // Bare filename in SHARDC_REAL_RUSTDOC scans PATH (never returning unresolved bare name),
+        // skipping copies of self_exe and selecting real executable in path_b.
+        let bare_name = shardc::platform::exe_name("my-rustdoc");
+        make_exec(&path_a.join(&bare_name), b"self-shardc-binary");
+        let real_bare = path_b.join(&bare_name);
+        make_exec(&real_bare, b"real-my-rustdoc");
+        let resolved_bare = resolve_real_rustdoc_no_config_with_env(
+            tmp.path(),
+            Some(OsStr::new(&bare_name)),
+            Some(&path_joined),
+            &self_exe,
+        )
+        .unwrap();
+        assert_eq!(resolved_bare, real_bare);
+
+        // Bare filename matching only competing wrapper (`sccache`) fails to resolve it and falls back or errors.
+        let sccache_name = shardc::platform::exe_name("sccache");
+        make_exec(&path_a.join(&sccache_name), b"competing");
+        let resolved_competing = resolve_real_rustdoc_no_config_with_env(
+            tmp.path(),
+            Some(OsStr::new(&sccache_name)),
+            Some(path_a.as_os_str()),
+            &self_exe,
+        );
+        assert!(resolved_competing.is_err());
+    }
+
+    #[test]
+    fn resolve_real_rustdoc_no_config_skips_hardlink_copy_and_competing_wrappers_in_path() {
+        let tmp = TempDir::new().unwrap();
+        let self_exe = tmp.path().join("shardc");
+        make_exec(&self_exe, b"self-shardc-binary-unique");
+
+        let dir_copy = tmp.path().join("dir_copy");
+        let dir_hardlink = tmp.path().join("dir_hardlink");
+        let dir_sccache = tmp.path().join("dir_sccache");
+        let dir_real = tmp.path().join("dir_real");
+        for d in [&dir_copy, &dir_hardlink, &dir_sccache, &dir_real] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let rustdoc_name = shardc::platform::exe_name("rustdoc");
+        // Byte copy of self_exe named `rustdoc`
+        make_exec(&dir_copy.join(&rustdoc_name), b"self-shardc-binary-unique");
+        // Hardlink to self_exe named `rustdoc`
+        fs::hard_link(&self_exe, dir_hardlink.join(&rustdoc_name)).unwrap();
+        // Competing wrapper directory (`.../kache/shims/rustdoc`) and symlink to `sccache`
+        let kache_shims = dir_sccache.join("kache").join("shims");
+        fs::create_dir_all(&kache_shims).unwrap();
+        make_exec(&kache_shims.join(&rustdoc_name), b"competing-kache");
+        #[cfg(unix)]
+        let sccache_link_dir = {
+            let d = dir_sccache.join("sccache_links");
+            fs::create_dir_all(&d).unwrap();
+            let target = d.join("sccache");
+            make_exec(&target, b"competing-sccache");
+            std::os::unix::fs::symlink(&target, d.join(&rustdoc_name)).unwrap();
+            d
+        };
+        #[cfg(unix)]
+        let shardc_rustdoc_link_dir = {
+            let d = dir_sccache.join("shardc_rustdoc_links");
+            fs::create_dir_all(&d).unwrap();
+            let target = d.join("shardc-rustdoc");
+            make_exec(&target, b"wrapper-different-bytes");
+            std::os::unix::fs::symlink(&target, d.join(&rustdoc_name)).unwrap();
+            d
+        };
+        // Real rustdoc
+        let real_rustdoc = dir_real.join(&rustdoc_name);
+        make_exec(&real_rustdoc, b"real-rustdoc-binary");
+
+        #[cfg(unix)]
+        let path_joined = std::env::join_paths([
+            &dir_copy,
+            &dir_hardlink,
+            &kache_shims,
+            &sccache_link_dir,
+            &shardc_rustdoc_link_dir,
+            &dir_real,
+        ])
+        .unwrap();
+        #[cfg(not(unix))]
+        let path_joined =
+            std::env::join_paths([&dir_copy, &dir_hardlink, &kache_shims, &dir_real]).unwrap();
+        let resolved =
+            resolve_real_rustdoc_no_config_with_env(tmp.path(), None, Some(&path_joined), &self_exe)
+                .unwrap();
+        assert_eq!(resolved, real_rustdoc);
+    }
+
+    #[test]
+    fn resolve_real_rustdoc_no_config_errors_when_no_real_rustdoc_exists() {
+        let tmp = TempDir::new().unwrap();
+        let self_exe = tmp.path().join("shardc");
+        make_exec(&self_exe, b"self-shardc-binary");
+
+        let only_copy_dir = tmp.path().join("only_copy");
+        fs::create_dir_all(&only_copy_dir).unwrap();
+        make_exec(
+            &only_copy_dir.join(shardc::platform::exe_name("rustdoc")),
+            b"self-shardc-binary",
+        );
+
+        let err = resolve_real_rustdoc_no_config_with_env(
+            tmp.path(),
+            None,
+            Some(only_copy_dir.as_os_str()),
+            &self_exe,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("non-wrapper rustdoc"));
+
+        let err_empty =
+            resolve_real_rustdoc_no_config_with_env(tmp.path(), None, None, &self_exe).unwrap_err();
+        assert!(err_empty.to_string().contains("non-wrapper rustdoc"));
     }
 }

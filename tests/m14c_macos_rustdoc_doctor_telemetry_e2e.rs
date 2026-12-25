@@ -1119,6 +1119,8 @@ fn build_darwin_rustdoc_request(
         driver_kind: DriverKind::RustdocTest as i32,
         rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -1426,10 +1428,14 @@ async fn connect_mock_worker(
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
+            dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
+            supports_dtlto_split_debuginfo: false,
         })),
     })
     .await

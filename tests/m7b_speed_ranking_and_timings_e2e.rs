@@ -394,6 +394,11 @@ impl MockWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
                                 | Some(coordinator_to_worker::Msg::AssignCJob(_))
                                 | Some(coordinator_to_worker::Msg::Drain(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoBackendTask(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -479,8 +484,11 @@ fn sample_toolchain() -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -541,6 +549,8 @@ fn make_rs_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -597,6 +607,9 @@ async fn send_success_completion_with_duration(
                 }),
                 duration_ms,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -730,6 +743,9 @@ async fn run_unit_timing_roundtrip_case(case: UnitTimingRoundtripCase<'_>) {
                     }),
                     duration_ms: w1_duration_ms,
                     inline_outputs: vec![encode_inline_blob(rlib1_digest, rlib1_bytes)],
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -858,6 +874,9 @@ async fn run_unit_timing_roundtrip_case(case: UnitTimingRoundtripCase<'_>) {
                     }),
                     duration_ms: expected_estimated_duration_ms,
                     inline_outputs: vec![encode_inline_blob(rlib2_digest, rlib2_bytes)],
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await

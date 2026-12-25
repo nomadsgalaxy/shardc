@@ -7,10 +7,11 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Context;
 use tempfile::{NamedTempFile, TempDir};
 
-pub const INTERNAL_BITCODE_COMPILE_SUBCOMMAND: &str = "__internal-bitcode-compile";
+pub use crate::action_key::BitcodeCodeGenSpec;
+pub use crate::cli::INTERNAL_BITCODE_COMPILE_SUBCOMMAND;
 pub const MAX_BITCODE_INPUT_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_BITCODE_SPEC_BYTES: usize = 64 * 1024;
-pub const MAX_BITCODE_OBJECT_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_BITCODE_OBJECT_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB
 pub const MAX_WATCHED_BITCODE_CGUS: usize = 512;
 const MAX_AR_STDERR_BYTES: usize = 16 * 1024;
 
@@ -28,7 +29,13 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const ELFDATA2MSB: u8 = 2;
 const SHT_PROGBITS: u32 = 1;
+const SHT_NOBITS: u32 = 8;
+const SHF_COMPRESSED: u64 = 0x800;
 const SHF_EXCLUDE: u64 = 0x8000_0000;
+const MAX_ELF_SHENTSIZE: usize = 4096;
+const MAX_ELF_SHNUM: usize = 1_048_576;
+const MAX_ELF_SECTION_TABLE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ELF_SHSTRTAB_BYTES: u64 = 64 * 1024 * 1024;
 const LLVM_LTO_NAME: &[u8] = b".llvm.lto";
 const LLVM_BC_PADDED: &[u8; 10] = b".llvmbc\0\0\0";
 
@@ -36,75 +43,6 @@ const LLVM_BC_PADDED: &[u8; 10] = b".llvmbc\0\0\0";
 pub struct LlvmLibProbe {
     pub llvm_lib_path: PathBuf,
     pub llvm_targets: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BitcodeCodeGenSpec {
-    /// "1", "2", "3", "s", or "z"
-    pub opt_level: String,
-    /// Empty string means target default CPU.
-    pub target_cpu: String,
-    /// Empty string means target default features (comma-separated if multiple `-C target-feature`).
-    pub target_features: String,
-    /// LLVMRelocMode: 0=Default, 1=Static, 2=PIC (Linux ELF default), 3=DynamicNoPic, 4=ROPI, 5=RWPI, 6=ROPI_RWPI
-    pub reloc_model: u32,
-    /// LLVMCodeModel: 0=Default, 2=Tiny, 3=Small, 4=Kernel, 5=Medium, 6=Large
-    pub code_model: u32,
-    /// When true, run `assign-guid,embed-bitcode<thinlto>` on LLVM 23+ (falling back to
-    /// `embed-bitcode<thinlto>` on LLVM 18–22 where `assign-guid` is absent) and rewrite `.llvm.lto` -> `.llvmbc`.
-    pub embed_bitcode: bool,
-}
-
-impl Default for BitcodeCodeGenSpec {
-    fn default() -> Self {
-        Self {
-            opt_level: "2".to_string(),
-            target_cpu: String::new(),
-            target_features: String::new(),
-            reloc_model: 2, // PIC
-            code_model: 0,  // Default
-            embed_bitcode: true,
-        }
-    }
-}
-
-impl BitcodeCodeGenSpec {
-    pub fn to_proto(&self) -> crate::proto::BitcodeCodeGenSpecProto {
-        crate::proto::BitcodeCodeGenSpecProto {
-            opt_level: self.opt_level.clone(),
-            target_cpu: self.target_cpu.clone(),
-            target_features: self.target_features.clone(),
-            reloc_model: self.reloc_model,
-            code_model: self.code_model,
-            embed_bitcode: self.embed_bitcode,
-        }
-    }
-
-    pub fn try_from_proto(proto: &crate::proto::BitcodeCodeGenSpecProto) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            matches!(proto.opt_level.as_str(), "1" | "2" | "3" | "s" | "z"),
-            "invalid bitcode codegen opt_level {:?}",
-            proto.opt_level
-        );
-        anyhow::ensure!(
-            proto.reloc_model <= 6,
-            "invalid bitcode reloc_model {} (must be 0..=6)",
-            proto.reloc_model
-        );
-        anyhow::ensure!(
-            proto.code_model == 0 || (2..=6).contains(&proto.code_model),
-            "invalid bitcode code_model {} (must be 0 or 2..=6)",
-            proto.code_model
-        );
-        Ok(Self {
-            opt_level: proto.opt_level.clone(),
-            target_cpu: proto.target_cpu.clone(),
-            target_features: proto.target_features.clone(),
-            reloc_model: proto.reloc_model,
-            code_model: proto.code_model,
-            embed_bitcode: proto.embed_bitcode,
-        })
-    }
 }
 
 /// Returns true iff `bytes` begins with raw LLVM bitcode magic (`42 43 c0 de`) or a
@@ -175,20 +113,28 @@ pub fn validate_bitcode_cgu_id(cgu_id: &str) -> bool {
 }
 
 /// Validates a compiled bitcode object buffer for `target_triple`:
-/// - `Some(t)` where `is_darwin_target(t)`: delegates to
-///   `crate::worker::clang::is_valid_object_for_target(bytes, t)` (ARM64 Mach-O `MH_OBJECT`).
-/// - `Some(_)` (non-Darwin): delegates to `crate::elf::is_elf_bytes(bytes)`.
+/// - `Some(t)` where `is_darwin_target(t) || t.ends_with("-windows-msvc")`: delegates to
+///   `crate::worker::clang::is_valid_object_for_target(bytes, t)` (ARM64 Mach-O `MH_OBJECT` or
+///   x86_64 COFF relocatable object).
+/// - `Some(_)` (non-Darwin, non-MSVC): delegates to `crate::elf::is_elf_bytes(bytes)`.
 /// - `None` (peer `CompileBitcodeCgu` worker without full triple):
-///   `crate::elf::is_elf_bytes(bytes) || crate::worker::clang::is_valid_object_for_target(bytes, "aarch64-apple-darwin")`.
+///   `crate::elf::is_elf_bytes(bytes) || crate::worker::clang::is_valid_object_for_target(bytes, "aarch64-apple-darwin") || crate::worker::clang::is_valid_object_for_target(bytes, "x86_64-pc-windows-msvc")`.
 pub fn is_valid_bitcode_object_bytes(bytes: &[u8], target_triple: Option<&str>) -> bool {
     match target_triple {
-        Some(t) if crate::worker::toolchain::is_darwin_target(t) => {
+        Some(t)
+            if crate::worker::toolchain::is_darwin_target(t)
+                || t.ends_with("-windows-msvc") =>
+        {
             crate::worker::clang::is_valid_object_for_target(bytes, t)
         }
         Some(_) => crate::elf::is_elf_bytes(bytes),
         None => {
             crate::elf::is_elf_bytes(bytes)
                 || crate::worker::clang::is_valid_object_for_target(bytes, "aarch64-apple-darwin")
+                || crate::worker::clang::is_valid_object_for_target(
+                    bytes,
+                    "x86_64-pc-windows-msvc",
+                )
         }
     }
 }
@@ -526,6 +472,263 @@ pub fn rename_llvm_lto_to_llvmbc(obj_bytes: &mut [u8]) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// Locates a named section (e.g. `b".llvmbc"`) inside an ELF32/ELF64 relocatable object
+/// spanning `[obj_offset .. obj_offset + obj_len)` in `reader` without loading the full object.
+/// Handles little/big-endian, `SHN_XINDEX` (`e_shnum == 0`, `e_shstrndx == 0xffff`), bounds caps
+/// (`e_shentsize <= 4096`, `shnum <= 65_536`, `.shstrtab <= 16 MiB`), streams section headers
+/// sequentially into a single reusable `e_shentsize`-byte buffer (true O(1) section-header RAM),
+/// validates `.shstrtab` (`sh_type != SHT_NOBITS`, `sh_flags & SHF_COMPRESSED == 0`, checked OOB
+/// via `checked_add`, `<= 16 MiB`), checks `SHF_COMPRESSED` (`0x800`) BEFORE skipping `sh_size == 0`,
+/// skips `SHT_NOBITS` / 0-size non-compressed sections, and fails closed (`Err`) on `SHF_COMPRESSED`,
+/// duplicate matching sections, or any OOB / integer-overflow spans (`checked_add` everywhere).
+/// Returns `Ok(Some((rel_section_offset, section_len)))` or `Ok(None)` if absent.
+pub fn find_elf_section_span_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    obj_offset: u64,
+    obj_len: u64,
+    section_name: &[u8],
+) -> anyhow::Result<Option<(u64, u64)>> {
+    use std::io::SeekFrom;
+
+    let _obj_end = obj_offset
+        .checked_add(obj_len)
+        .ok_or_else(|| anyhow::anyhow!("ELF object span overflow"))?;
+    anyhow::ensure!(obj_len >= 16, "invalid ELF magic or truncated header");
+
+    let mut ident = [0u8; 16];
+    reader.seek(SeekFrom::Start(obj_offset))?;
+    reader.read_exact(&mut ident)?;
+    anyhow::ensure!(&ident[..4] == ELF_MAGIC, "invalid ELF magic");
+
+    let is_64 = match ident[EI_CLASS] {
+        ELFCLASS32 => false,
+        ELFCLASS64 => true,
+        other => anyhow::bail!("unsupported ELF class {other}"),
+    };
+    let endian = match ident[EI_DATA] {
+        ELFDATA2LSB => ElfEndian::Little,
+        ELFDATA2MSB => ElfEndian::Big,
+        other => anyhow::bail!("unsupported ELF endianness {other}"),
+    };
+
+    let (min_ehdr, min_shdr) = if is_64 { (64usize, 64usize) } else { (52usize, 40usize) };
+    anyhow::ensure!(obj_len >= min_ehdr as u64, "truncated ELF header");
+
+    let mut ehdr = [0u8; 64];
+    ehdr[..16].copy_from_slice(&ident);
+    reader.read_exact(&mut ehdr[16..min_ehdr])?;
+
+    let (e_shoff, e_shentsize, e_shnum, e_shstrndx) = if is_64 {
+        (
+            endian.read_u64(&ehdr, 40)?,
+            endian.read_u16(&ehdr, 58)? as usize,
+            endian.read_u16(&ehdr, 60)?,
+            endian.read_u16(&ehdr, 62)?,
+        )
+    } else {
+        (
+            u64::from(endian.read_u32(&ehdr, 32)?),
+            endian.read_u16(&ehdr, 46)? as usize,
+            endian.read_u16(&ehdr, 48)?,
+            endian.read_u16(&ehdr, 50)?,
+        )
+    };
+
+    if e_shoff == 0 {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        e_shentsize >= min_shdr && e_shentsize <= MAX_ELF_SHENTSIZE,
+        "ELF e_shentsize {e_shentsize} outside {min_shdr}..={MAX_ELF_SHENTSIZE}"
+    );
+
+    let mut shdr_buf = vec![0u8; e_shentsize];
+
+    let (shnum, shstrndx) = if e_shnum == 0 || e_shstrndx == 0xffff {
+        let sh0_end = e_shoff
+            .checked_add(e_shentsize as u64)
+            .ok_or_else(|| anyhow::anyhow!("ELF section 0 header offset overflow"))?;
+        anyhow::ensure!(sh0_end <= obj_len, "ELF section 0 header out of bounds");
+        let abs_sh0_off = obj_offset
+            .checked_add(e_shoff)
+            .ok_or_else(|| anyhow::anyhow!("ELF section 0 absolute offset overflow"))?;
+        reader.seek(SeekFrom::Start(abs_sh0_off))?;
+        reader.read_exact(&mut shdr_buf)?;
+        let (sh0_size, sh0_link) = if is_64 {
+            (
+                endian.read_u64(&shdr_buf, 32)?,
+                endian.read_u32(&shdr_buf, 40)?,
+            )
+        } else {
+            (
+                u64::from(endian.read_u32(&shdr_buf, 20)?),
+                endian.read_u32(&shdr_buf, 24)?,
+            )
+        };
+        let resolved_shnum = if e_shnum == 0 {
+            usize::try_from(sh0_size).context("ELF sh0.sh_size overflows usize")?
+        } else {
+            usize::from(e_shnum)
+        };
+        let resolved_shstrndx = if e_shstrndx == 0xffff {
+            usize::try_from(sh0_link).context("ELF sh0.sh_link overflows usize")?
+        } else {
+            usize::from(e_shstrndx)
+        };
+        (resolved_shnum, resolved_shstrndx)
+    } else {
+        (usize::from(e_shnum), usize::from(e_shstrndx))
+    };
+
+    anyhow::ensure!(
+        shnum <= MAX_ELF_SHNUM,
+        "ELF shnum {shnum} exceeds max {MAX_ELF_SHNUM}"
+    );
+    if shnum == 0 || shstrndx == 0 {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        shstrndx < shnum,
+        "ELF shstrndx {shstrndx} >= shnum {shnum}"
+    );
+
+    let sh_table_bytes = (shnum as u64)
+        .checked_mul(e_shentsize as u64)
+        .ok_or_else(|| anyhow::anyhow!("ELF section header table size overflow"))?;
+    anyhow::ensure!(
+        sh_table_bytes <= MAX_ELF_SECTION_TABLE_BYTES,
+        "ELF section header table size {sh_table_bytes} exceeds max {MAX_ELF_SECTION_TABLE_BYTES}"
+    );
+    let sh_table_end = e_shoff
+        .checked_add(sh_table_bytes)
+        .ok_or_else(|| anyhow::anyhow!("ELF section header table end overflow"))?;
+    anyhow::ensure!(
+        sh_table_end <= obj_len,
+        "ELF section header table out of bounds"
+    );
+    let _abs_sh_table_end = obj_offset
+        .checked_add(sh_table_end)
+        .ok_or_else(|| anyhow::anyhow!("ELF section header table absolute end overflow"))?;
+
+    let strtab_hdr_rel = (shstrndx as u64)
+        .checked_mul(e_shentsize as u64)
+        .and_then(|off| e_shoff.checked_add(off))
+        .ok_or_else(|| anyhow::anyhow!("ELF .shstrtab header offset overflow"))?;
+    let strtab_hdr_abs = obj_offset
+        .checked_add(strtab_hdr_rel)
+        .ok_or_else(|| anyhow::anyhow!("ELF .shstrtab header absolute offset overflow"))?;
+    reader.seek(SeekFrom::Start(strtab_hdr_abs))?;
+    reader.read_exact(&mut shdr_buf)?;
+
+    let (strtab_type, strtab_flags, strtab_off, strtab_size) = if is_64 {
+        (
+            endian.read_u32(&shdr_buf, 4)?,
+            endian.read_u64(&shdr_buf, 8)?,
+            endian.read_u64(&shdr_buf, 24)?,
+            endian.read_u64(&shdr_buf, 32)?,
+        )
+    } else {
+        (
+            endian.read_u32(&shdr_buf, 4)?,
+            u64::from(endian.read_u32(&shdr_buf, 8)?),
+            u64::from(endian.read_u32(&shdr_buf, 16)?),
+            u64::from(endian.read_u32(&shdr_buf, 20)?),
+        )
+    };
+    anyhow::ensure!(
+        strtab_type != SHT_NOBITS,
+        "ELF .shstrtab cannot have type SHT_NOBITS"
+    );
+    anyhow::ensure!(
+        (strtab_flags & SHF_COMPRESSED) == 0,
+        "ELF .shstrtab cannot be SHF_COMPRESSED"
+    );
+    anyhow::ensure!(
+        strtab_size <= MAX_ELF_SHSTRTAB_BYTES,
+        "ELF .shstrtab size {strtab_size} exceeds max {MAX_ELF_SHSTRTAB_BYTES}"
+    );
+    let strtab_end = strtab_off
+        .checked_add(strtab_size)
+        .ok_or_else(|| anyhow::anyhow!("ELF .shstrtab end overflow"))?;
+    anyhow::ensure!(strtab_end <= obj_len, "ELF .shstrtab section out of bounds");
+    let abs_strtab_off = obj_offset
+        .checked_add(strtab_off)
+        .ok_or_else(|| anyhow::anyhow!("ELF .shstrtab absolute offset overflow"))?;
+
+    let mut strtab = vec![0u8; strtab_size as usize];
+    reader.seek(SeekFrom::Start(abs_strtab_off))?;
+    reader.read_exact(&mut strtab)?;
+    anyhow::ensure!(strtab.last() == Some(&0), "unterminated ELF .shstrtab");
+
+    let abs_sh1_off = e_shoff
+        .checked_add(e_shentsize as u64)
+        .and_then(|rel| obj_offset.checked_add(rel))
+        .ok_or_else(|| anyhow::anyhow!("ELF section 1 header offset overflow"))?;
+    reader.seek(SeekFrom::Start(abs_sh1_off))?;
+
+    let mut found: Option<(u64, u64)> = None;
+    let remaining_entries = shnum - 1;
+    let batch_entries = (64 * 1024 / e_shentsize).max(1).min(remaining_entries);
+    let mut batch_buf = vec![0u8; batch_entries * e_shentsize];
+    let mut entries_done = 0usize;
+    while entries_done < remaining_entries {
+        let count = (remaining_entries - entries_done).min(batch_entries);
+        let byte_len = count * e_shentsize;
+        reader.read_exact(&mut batch_buf[..byte_len])?;
+        for chunk in batch_buf[..byte_len].chunks_exact(e_shentsize) {
+            let sh_name = endian.read_u32(chunk, 0)? as usize;
+            anyhow::ensure!(
+                sh_name < strtab.len(),
+                "ELF sh_name offset {sh_name} out of .shstrtab bounds"
+            );
+            let tail = &strtab[sh_name..];
+            if !(tail.starts_with(section_name) && tail.get(section_name.len()) == Some(&0)) {
+                continue;
+            }
+            let sh_type = endian.read_u32(chunk, 4)?;
+            let (sh_flags, sh_offset, sh_size) = if is_64 {
+                (
+                    endian.read_u64(chunk, 8)?,
+                    endian.read_u64(chunk, 24)?,
+                    endian.read_u64(chunk, 32)?,
+                )
+            } else {
+                (
+                    u64::from(endian.read_u32(chunk, 8)?),
+                    u64::from(endian.read_u32(chunk, 16)?),
+                    u64::from(endian.read_u32(chunk, 20)?),
+                )
+            };
+            if (sh_flags & SHF_COMPRESSED) != 0 {
+                anyhow::bail!(
+                    "ELF section {} has SHF_COMPRESSED set",
+                    String::from_utf8_lossy(section_name)
+                );
+            }
+            if sh_type == SHT_NOBITS || sh_size == 0 {
+                continue;
+            }
+            let sec_end = sh_offset
+                .checked_add(sh_size)
+                .ok_or_else(|| anyhow::anyhow!("ELF section span overflow"))?;
+            anyhow::ensure!(sec_end <= obj_len, "ELF section out of bounds");
+            let _abs_sec_end = obj_offset
+                .checked_add(sec_end)
+                .ok_or_else(|| anyhow::anyhow!("ELF section absolute span overflow"))?;
+            if found.is_some() {
+                anyhow::bail!(
+                    "duplicate ELF section {}",
+                    String::from_utf8_lossy(section_name)
+                );
+            }
+            found = Some((sh_offset, sh_size));
+        }
+        entries_done += count;
+    }
+
+    Ok(found)
+}
+
 fn validate_rlib_member_name(member_name: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !member_name.is_empty()
@@ -743,20 +946,51 @@ pub fn extract_rlib_member(rlib_path: &Path, member_name: &str) -> anyhow::Resul
     extract_rlib_member_with_ar(rlib_path, member_name, None)
 }
 
-/// Archive repacking accepting an optional custom `ar` binary and Darwin format flag:
-/// - When `use_darwin_format` is `true`, fails closed if `ar_bin` is `None`, uses `ar_bin` for
-///   `list_rlib_members_with_ar`, `extract_rlib_member_with_ar`, and repacks via
-///   `<ar_bin> --format=darwin rcsD <tmp_rlib> <objs...>`.
-/// - When `use_darwin_format` is `false`, uses `ar_bin.unwrap_or(Path::new("ar"))` with `rcsD`.
-pub fn repack_rlib_with_objects_for_target(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RlibArchiveFormat {
+    Gnu,
+    Darwin,
+    Coff,
+}
+
+impl RlibArchiveFormat {
+    pub fn from_target_triple(target_triple: &str) -> Self {
+        if crate::worker::toolchain::is_darwin_target(target_triple) {
+            Self::Darwin
+        } else if target_triple.ends_with("-windows-msvc") {
+            Self::Coff
+        } else {
+            Self::Gnu
+        }
+    }
+
+    pub fn requires_llvm_ar(self) -> bool {
+        matches!(self, Self::Darwin | Self::Coff)
+    }
+
+    pub fn llvm_ar_format_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Gnu => None,
+            Self::Darwin => Some("--format=darwin"),
+            Self::Coff => Some("--format=coff"),
+        }
+    }
+}
+
+/// Archive repacking accepting an optional custom `ar` binary and explicit [`RlibArchiveFormat`]:
+/// - When `format.requires_llvm_ar()` is `true`, fails closed if `ar_bin` is `None`, uses `ar_bin`
+///   for `list_rlib_members_with_ar`, `extract_rlib_member_with_ar`, and repacks via
+///   `<ar_bin> [--format=darwin|--format=coff] rcsD <tmp_rlib> <objs...>`.
+/// - When `format` is `RlibArchiveFormat::Gnu`, uses `ar_bin.unwrap_or(Path::new("ar"))` with `rcsD`.
+pub fn repack_rlib_with_objects_for_format(
     rlib_path: &Path,
     replacements: &HashMap<String, PathBuf>,
     ar_bin: Option<&Path>,
-    use_darwin_format: bool,
+    format: RlibArchiveFormat,
 ) -> anyhow::Result<()> {
-    let resolved_ar: &Path = if use_darwin_format {
+    let resolved_ar: &Path = if format.requires_llvm_ar() {
         ar_bin.ok_or_else(|| {
-            anyhow::anyhow!("Darwin .rlib repacking requires llvm-ar binary (fail-closed)")
+            anyhow::anyhow!("{format:?} .rlib repacking requires llvm-ar binary (fail-closed)")
         })?
     } else {
         ar_bin.unwrap_or_else(|| Path::new("ar"))
@@ -821,8 +1055,8 @@ pub fn repack_rlib_with_objects_for_target(
 
         let mut ar_args: Vec<&std::ffi::OsStr> =
             Vec::with_capacity(3 + staged_paths.len());
-        if use_darwin_format {
-            ar_args.push(std::ffi::OsStr::new("--format=darwin"));
+        if let Some(flag) = format.llvm_ar_format_arg() {
+            ar_args.push(std::ffi::OsStr::new(flag));
         }
         ar_args.push(std::ffi::OsStr::new("rcsD"));
         ar_args.push(tmp_rlib_path.as_os_str());
@@ -869,6 +1103,23 @@ pub fn repack_rlib_with_objects_for_target(
     Ok(())
 }
 
+/// Archive repacking accepting an optional custom `ar` binary and Darwin format flag:
+/// - When `use_darwin_format` is `true`, delegates to `RlibArchiveFormat::Darwin`.
+/// - When `use_darwin_format` is `false`, delegates to `RlibArchiveFormat::Gnu`.
+pub fn repack_rlib_with_objects_for_target(
+    rlib_path: &Path,
+    replacements: &HashMap<String, PathBuf>,
+    ar_bin: Option<&Path>,
+    use_darwin_format: bool,
+) -> anyhow::Result<()> {
+    let format = if use_darwin_format {
+        RlibArchiveFormat::Darwin
+    } else {
+        RlibArchiveFormat::Gnu
+    };
+    repack_rlib_with_objects_for_format(rlib_path, replacements, ar_bin, format)
+}
+
 /// Replaces `.rcgu.o` members in `rlib_path` deterministically via `ar rcsD` and verifies zero
 /// `*.rcgu.o` members start with `LLVM_BITCODE_MAGIC` (`42 43 c0 de`).
 pub fn repack_rlib_with_objects(
@@ -896,9 +1147,14 @@ mod linux_impl {
         triple.contains("-darwin") || triple.contains("-apple-")
     }
 
+    pub(super) fn is_windows_msvc_module_triple(triple: &str) -> bool {
+        triple.contains("-windows-msvc")
+    }
+
     #[allow(non_snake_case)]
     struct LlvmRuntime {
         llvm_targets: Vec<String>,
+        llvm_major_version: Option<u32>,
         LLVMContextCreate: unsafe extern "C" fn() -> *mut c_void,
         LLVMContextDispose: unsafe extern "C" fn(ctx: *mut c_void),
         LLVMCreateMemoryBufferWithMemoryRangeCopy: unsafe extern "C" fn(
@@ -1020,9 +1276,23 @@ mod linux_impl {
             ("WebAssembly", &["wasm32", "wasm64"]),
         ];
 
+        let llvm_major_version = unsafe {
+            dlsym_opt::<
+                unsafe extern "C" fn(*mut libc::c_uint, *mut libc::c_uint, *mut libc::c_uint),
+            >(handle, c"LLVMGetVersion")
+            .map(|get_version| {
+                let mut major: libc::c_uint = 0;
+                let mut minor: libc::c_uint = 0;
+                let mut patch: libc::c_uint = 0;
+                get_version(&mut major, &mut minor, &mut patch);
+                major
+            })
+        };
+
         let mut rt = unsafe {
             LlvmRuntime {
                 llvm_targets: Vec::new(),
+                llvm_major_version,
                 LLVMContextCreate: dlsym_req(handle, c"LLVMContextCreate")?,
                 LLVMContextDispose: dlsym_req(handle, c"LLVMContextDispose")?,
                 LLVMCreateMemoryBufferWithMemoryRangeCopy: dlsym_req(
@@ -1245,6 +1515,40 @@ mod linux_impl {
         Ok(Err(msg))
     }
 
+    pub(super) fn resolve_llvm_opt_pass_and_codegen_level(
+        opt_level: &str,
+        llvm_major_version: Option<u32>,
+    ) -> anyhow::Result<(&'static str, u32)> {
+        // LLVM 23 removed `default<Os>` and `default<Oz>` from PassBuilder with a fatal error
+        // ("The optimization level 'Os' is no longer supported. Use O2 in conjunction with the
+        // optsize attribute instead."). `rustc` already annotates functions with `optsize`
+        // (`-C opt-level=s`) and `minsize optsize` (`-C opt-level=z`) in the emitted `.rcgu.bc`,
+        // so `default<O2>` preserves size optimization on LLVM >= 23.
+        let use_o2_for_size = llvm_major_version.is_some_and(|major| major >= 23);
+        match opt_level {
+            "1" => Ok(("default<O1>", 1u32)),
+            "2" => Ok(("default<O2>", 2u32)),
+            "3" => Ok(("default<O3>", 3u32)),
+            "s" => Ok((
+                if use_o2_for_size {
+                    "default<O2>"
+                } else {
+                    "default<Os>"
+                },
+                2u32,
+            )),
+            "z" => Ok((
+                if use_o2_for_size {
+                    "default<O2>"
+                } else {
+                    "default<Oz>"
+                },
+                2u32,
+            )),
+            other => anyhow::bail!("unsupported bitcode opt_level {other:?}"),
+        }
+    }
+
     pub fn compile_bc_to_obj(
         llvm_lib_path: &Path,
         bc_bytes: &[u8],
@@ -1261,19 +1565,14 @@ mod linux_impl {
             "invalid LLVM code_model {}",
             spec.code_model
         );
-        let (opt_pass, llvm_opt_level) = match spec.opt_level.as_str() {
-            "1" => ("default<O1>", 1u32),
-            "2" => ("default<O2>", 2u32),
-            "3" => ("default<O3>", 3u32),
-            "s" => ("default<Os>", 2u32),
-            "z" => ("default<Oz>", 2u32),
-            other => anyhow::bail!("unsupported bitcode opt_level {other:?}"),
-        };
+        resolve_llvm_opt_pass_and_codegen_level(&spec.opt_level, None)?;
         let c_cpu = CString::new(spec.target_cpu.as_str()).context("invalid target_cpu")?;
         let c_features =
             CString::new(spec.target_features.as_str()).context("invalid target_features")?;
 
         let rt = load_or_get_runtime(llvm_lib_path)?;
+        let (opt_pass, llvm_opt_level) =
+            resolve_llvm_opt_pass_and_codegen_level(&spec.opt_level, rt.llvm_major_version)?;
 
         // Declaration order enforces drop order: out_mem_buf -> pb_opts -> tm -> tm_opts -> module -> in_mem_buf -> ctx.
         let ctx_ptr = unsafe { (rt.LLVMContextCreate)() };
@@ -1388,7 +1687,13 @@ mod linux_impl {
             dispose: rt.LLVMDisposePassBuilderOptions,
         };
 
-        let is_darwin_module = is_darwin_module_triple(&triple_cstr.to_string_lossy());
+        let triple_str = triple_cstr.to_string_lossy();
+        let is_darwin_module = is_darwin_module_triple(&triple_str);
+        let is_windows_msvc_module = is_windows_msvc_module_triple(&triple_str);
+        anyhow::ensure!(
+            !(spec.embed_bitcode && is_windows_msvc_module),
+            "COFF bitcode compilation does not support embed_bitcode=true (fail-closed)"
+        );
         if spec.embed_bitcode && is_darwin_module {
             if let Err(msg) =
                 run_llvm_passes_once(&rt, module.ptr, tm.ptr, pb_opts.ptr, opt_pass)?
@@ -1825,7 +2130,7 @@ pub async fn compile_bc_to_obj_in_sandbox(
                 let obj_bytes = compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)?;
                 anyhow::ensure!(
                     is_valid_bitcode_object_bytes(&obj_bytes, target_triple_owned.as_deref()),
-                    "compile_bc_to_obj output is empty or not a valid ELF/Mach-O object ({} bytes)",
+                    "compile_bc_to_obj output is empty or not a valid ELF/Mach-O/COFF object ({} bytes)",
                     obj_bytes.len()
                 );
                 Ok(obj_bytes)
@@ -3303,5 +3608,839 @@ fn main() {
         assert!(!validate_bitcode_cgu_id(
             &"a".repeat(crate::guest_proto::MAX_BITCODE_CGU_ID_BYTES + 1)
         ));
+    }
+
+    fn make_minimal_valid_coff_x86_64_obj() -> Vec<u8> {
+        let mut buf = vec![0u8; 20 + 40 + 4];
+        // IMAGE_FILE_HEADER: Machine = AMD64 (0x8664), NumberOfSections = 1, PtrToSymtab = 0, NumSymbols = 0, OptHdr = 0
+        buf[0..2].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[2..4].copy_from_slice(&1u16.to_le_bytes());
+        // IMAGE_SECTION_HEADER: ".text"
+        buf[20..28].copy_from_slice(b".text\0\0\0");
+        buf[36..40].copy_from_slice(&4u32.to_le_bytes()); // SizeOfRawData = 4
+        buf[40..44].copy_from_slice(&60u32.to_le_bytes()); // PointerToRawData = 60
+        buf[56..60].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // CNT_CODE | MEM_EXECUTE | MEM_READ
+        buf[60..64].copy_from_slice(&[0xc3, 0x90, 0x90, 0x90]);
+        buf
+    }
+
+    #[test]
+    fn is_valid_bitcode_object_bytes_accepts_coff_x86_64_for_windows_msvc_and_none_triple() {
+        let coff = make_minimal_valid_coff_x86_64_obj();
+        assert!(is_valid_bitcode_object_bytes(
+            &coff,
+            Some("x86_64-pc-windows-msvc")
+        ));
+        assert!(is_valid_bitcode_object_bytes(&coff, None));
+        assert!(!is_valid_bitcode_object_bytes(
+            &coff,
+            Some("x86_64-unknown-linux-gnu")
+        ));
+        assert!(!is_valid_bitcode_object_bytes(
+            &coff,
+            Some("aarch64-apple-darwin")
+        ));
+        assert!(!is_valid_bitcode_object_bytes(
+            &coff,
+            Some("aarch64-pc-windows-msvc")
+        ));
+        assert!(!is_valid_bitcode_object_bytes(
+            b"MZ\x90\x00not-a-coff-object",
+            Some("x86_64-pc-windows-msvc")
+        ));
+        assert!(!is_valid_bitcode_object_bytes(
+            b"MZ\x90\x00not-a-coff-object",
+            None
+        ));
+    }
+
+    #[test]
+    fn rlib_archive_format_and_windows_msvc_module_triple_detection() {
+        assert_eq!(
+            RlibArchiveFormat::from_target_triple("x86_64-unknown-linux-gnu"),
+            RlibArchiveFormat::Gnu
+        );
+        assert!(!RlibArchiveFormat::Gnu.requires_llvm_ar());
+        assert_eq!(RlibArchiveFormat::Gnu.llvm_ar_format_arg(), None);
+
+        assert_eq!(
+            RlibArchiveFormat::from_target_triple("aarch64-apple-darwin"),
+            RlibArchiveFormat::Darwin
+        );
+        assert!(RlibArchiveFormat::Darwin.requires_llvm_ar());
+        assert_eq!(
+            RlibArchiveFormat::Darwin.llvm_ar_format_arg(),
+            Some("--format=darwin")
+        );
+
+        assert_eq!(
+            RlibArchiveFormat::from_target_triple("x86_64-pc-windows-msvc"),
+            RlibArchiveFormat::Coff
+        );
+        assert!(RlibArchiveFormat::Coff.requires_llvm_ar());
+        assert_eq!(
+            RlibArchiveFormat::Coff.llvm_ar_format_arg(),
+            Some("--format=coff")
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(linux_impl::is_windows_msvc_module_triple(
+                "x86_64-pc-windows-msvc"
+            ));
+            assert!(linux_impl::is_windows_msvc_module_triple(
+                "x86_64-pc-windows-msvc19.38.0"
+            ));
+            assert!(!linux_impl::is_windows_msvc_module_triple(
+                "x86_64-unknown-linux-gnu"
+            ));
+            assert!(!linux_impl::is_windows_msvc_module_triple(
+                "aarch64-apple-darwin"
+            ));
+        }
+    }
+
+    #[test]
+    fn repack_rlib_with_objects_for_format_coff_requires_llvm_ar_and_repacks_coff_archive() {
+        let dir = TempDir::new().unwrap();
+        let long_member = "long_crate_name_test.rcgu.o";
+        let rlib_path = dir.path().join("libcoff_test.rlib");
+
+        // 1. Fail-closed when ar_bin is None for RlibArchiveFormat::Coff.
+        let mut fake_replacements = HashMap::new();
+        fake_replacements.insert(long_member.to_string(), dir.path().join("missing.o"));
+        let err = repack_rlib_with_objects_for_format(
+            &rlib_path,
+            &fake_replacements,
+            None,
+            RlibArchiveFormat::Coff,
+        )
+        .expect_err("Coff format without llvm-ar must fail closed");
+        assert!(
+            err.to_string().contains("requires llvm-ar"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. When llvm-ar is available on the test host, construct a synthetic COFF .rlib via
+        //    `<llvm-ar> --format=coff rcSD` containing lib.rmeta + >16-char bitcode member,
+        //    repack with a valid COFF x86_64 .obj, and verify no bitcode + `\0` longname table.
+        let Some(llvm_ar) = crate::worker::toolchain::discover_darwin_llvm_ar(None) else {
+            eprintln!(
+                "skipping live llvm-ar COFF repack check: no llvm-ar installed on test host"
+            );
+            return;
+        };
+
+        let rmeta_src = dir.path().join("lib.rmeta");
+        std::fs::write(&rmeta_src, b"rust\0\0\0\x01metadata").unwrap();
+        let bc_src = dir.path().join(long_member);
+        let mut fake_bc = LLVM_BITCODE_MAGIC.to_vec();
+        fake_bc.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&bc_src, &fake_bc).unwrap();
+
+        let init_out = Command::new(&llvm_ar)
+            .args(["--format=coff", "rcSD"])
+            .arg(&rlib_path)
+            .arg(&rmeta_src)
+            .arg(&bc_src)
+            .output()
+            .expect("failed to invoke llvm-ar --format=coff rcSD");
+        assert!(
+            init_out.status.success(),
+            "llvm-ar --format=coff rcSD failed: {}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+
+        let valid_coff_obj = make_minimal_valid_coff_x86_64_obj();
+        let obj_path = dir.path().join("compiled_cgu0.o");
+        std::fs::write(&obj_path, &valid_coff_obj).unwrap();
+
+        let mut replacements = HashMap::new();
+        replacements.insert(long_member.to_string(), obj_path);
+
+        repack_rlib_with_objects_for_format(
+            &rlib_path,
+            &replacements,
+            Some(&llvm_ar),
+            RlibArchiveFormat::Coff,
+        )
+        .expect("Coff repack with llvm-ar must succeed");
+
+        let members = list_rlib_members_with_ar(&rlib_path, Some(&llvm_ar))
+            .expect("list_rlib_members_with_ar must succeed");
+        assert!(members.contains(&"lib.rmeta".to_string()));
+        assert!(members.contains(&long_member.to_string()));
+
+        let extracted = extract_rlib_member_with_ar(&rlib_path, long_member, Some(&llvm_ar))
+            .expect("extract_rlib_member_with_ar must succeed");
+        assert_eq!(extracted, valid_coff_obj);
+
+        let rlib_bytes = std::fs::read(&rlib_path).unwrap();
+        let mut cursor = std::io::Cursor::new(&rlib_bytes);
+        crate::worker::guest_verify::verify_rlib_has_no_bitcode_members(
+            &mut cursor,
+            rlib_bytes.len() as u64,
+            "libcoff_test.rlib",
+        )
+        .expect("verify_rlib_has_no_bitcode_members must accept repacked COFF .rlib");
+
+        // Verify the `//` longname table uses `\0`-terminated COFF entries.
+        let mut pos = 8usize;
+        let mut found_coff_longnames = false;
+        while pos + 60 <= rlib_bytes.len() {
+            let hdr = &rlib_bytes[pos..pos + 60];
+            let name = &hdr[0..16];
+            let size_str = std::str::from_utf8(&hdr[48..58]).unwrap().trim();
+            let size: usize = size_str.parse().unwrap();
+            let payload_start = pos + 60;
+            let payload_end = payload_start + size;
+            if name.starts_with(b"// ") || name == b"//              " {
+                let raw_payload = &rlib_bytes[payload_start..payload_end];
+                let payload = raw_payload.strip_suffix(b"\n").unwrap_or(raw_payload);
+                assert!(
+                    payload.ends_with(b"\0") && !payload.contains(&b'\n'),
+                    "expected COFF NUL-terminated `//` longname table, got {raw_payload:?}"
+                );
+                assert!(
+                    payload
+                        .windows(long_member.len() + 1)
+                        .any(|w| &w[..long_member.len()] == long_member.as_bytes()
+                            && w[long_member.len()] == 0),
+                    "expected {long_member} NUL-terminated in `//` table: {payload:?}"
+                );
+                found_coff_longnames = true;
+                break;
+            }
+            pos = payload_end + (size & 1);
+        }
+        assert!(
+            found_coff_longnames,
+            "expected `//` longname member in repacked COFF .rlib"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_llvm_opt_pass_maps_size_levels_for_llvm_23_and_older() {
+        for ver in [None, Some(19), Some(22)] {
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("1", ver).unwrap(),
+                ("default<O1>", 1)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("2", ver).unwrap(),
+                ("default<O2>", 2)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("3", ver).unwrap(),
+                ("default<O3>", 3)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("s", ver).unwrap(),
+                ("default<Os>", 2)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("z", ver).unwrap(),
+                ("default<Oz>", 2)
+            );
+        }
+        for ver in [Some(23), Some(24)] {
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("1", ver).unwrap(),
+                ("default<O1>", 1)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("2", ver).unwrap(),
+                ("default<O2>", 2)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("3", ver).unwrap(),
+                ("default<O3>", 3)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("s", ver).unwrap(),
+                ("default<O2>", 2)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("z", ver).unwrap(),
+                ("default<O2>", 2)
+            );
+        }
+        for bad in ["0", "4", "", "Os"] {
+            assert!(linux_impl::resolve_llvm_opt_pass_and_codegen_level(bad, Some(23)).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_bc_to_obj_supports_opt_level_s_and_z() {
+        let tc = crate::worker::toolchain::discover_toolchains()
+            .into_iter()
+            .find(|t| t.llvm_lib_path.is_some())
+            .expect("expected Linux toolchain with libLLVM.so");
+        let llvm_lib_path = tc.llvm_lib_path.unwrap();
+        let dir = TempDir::new().unwrap();
+        let lib_rs = dir.path().join("size_opt.rs");
+        std::fs::write(
+            &lib_rs,
+            "#[inline(never)]\npub fn size_add(a: u32, b: u32) -> u32 { a.wrapping_add(b) }\n",
+        )
+        .unwrap();
+
+        for opt in ["s", "z"] {
+            let emit_dir = dir.path().join(format!("emit_{opt}"));
+            std::fs::create_dir_all(&emit_dir).unwrap();
+            let rustc_out = Command::new(&tc.rustc_bin)
+                .args([
+                    "--crate-name",
+                    "size_opt",
+                    "--crate-type",
+                    "rlib",
+                    "--emit=llvm-bc",
+                    "-C",
+                    &format!("opt-level={opt}"),
+                    "-C",
+                    "codegen-units=1",
+                    "-C",
+                    "no-prepopulate-passes",
+                    "-C",
+                    "lto=no",
+                ])
+                .arg("--out-dir")
+                .arg(&emit_dir)
+                .arg(&lib_rs)
+                .output()
+                .unwrap();
+            assert!(
+                rustc_out.status.success(),
+                "rustc -C opt-level={opt} failed: {}",
+                String::from_utf8_lossy(&rustc_out.stderr)
+            );
+            let bc_path = std::fs::read_dir(&emit_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("bc"))
+                .expect("expected emitted .bc file");
+            let bc_bytes = std::fs::read(&bc_path).unwrap();
+            let spec = BitcodeCodeGenSpec {
+                opt_level: opt.to_string(),
+                ..Default::default()
+            };
+            let obj_bytes = compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)
+                .unwrap_or_else(|e| panic!("compile_bc_to_obj(opt-level={opt}) failed: {e:#}"));
+            assert!(
+                is_valid_bitcode_object_bytes(&obj_bytes, None),
+                "expected valid ELF object for opt-level={opt}"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct TestElfSection<'a> {
+        name: &'a [u8],
+        sh_type: u32,
+        sh_flags: u64,
+        data: &'a [u8],
+        oob_offset: Option<u64>,
+        oob_size: Option<u64>,
+    }
+
+    fn build_test_elf64_le_with_sections(
+        sections: &[TestElfSection<'_>],
+        use_shn_xindex: bool,
+        corrupt_shstrtab_compressed: bool,
+    ) -> Vec<u8> {
+        let mut shstrtab = vec![0u8];
+        let mut name_offsets = Vec::with_capacity(sections.len());
+        for sec in sections {
+            name_offsets.push(shstrtab.len() as u32);
+            shstrtab.extend_from_slice(sec.name);
+            shstrtab.push(0);
+        }
+        let shstrtab_name_off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let mut buf = vec![0u8; 64];
+        let mut sec_offsets = Vec::with_capacity(sections.len());
+        for sec in sections {
+            let off = buf.len() as u64;
+            buf.extend_from_slice(sec.data);
+            sec_offsets.push(off);
+        }
+        let shstrtab_off = buf.len() as u64;
+        let shstrtab_size = shstrtab.len() as u64;
+        buf.extend_from_slice(&shstrtab);
+        while buf.len() % 8 != 0 {
+            buf.push(0);
+        }
+
+        let shoff = buf.len() as u64;
+        let shnum = 1 + sections.len() + 1;
+        let shstrndx = 1 + sections.len();
+
+        buf[0..4].copy_from_slice(ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = ELFDATA2LSB;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        if use_shn_xindex {
+            buf[60..62].copy_from_slice(&0u16.to_le_bytes());
+            buf[62..64].copy_from_slice(&0xffffu16.to_le_bytes());
+        } else {
+            buf[60..62].copy_from_slice(&(shnum as u16).to_le_bytes());
+            buf[62..64].copy_from_slice(&(shstrndx as u16).to_le_bytes());
+        }
+
+        // Section 0 (null header; carries sh_size=shnum and sh_link=shstrndx when SHN_XINDEX)
+        let mut sh0 = [0u8; 64];
+        if use_shn_xindex {
+            sh0[32..40].copy_from_slice(&(shnum as u64).to_le_bytes());
+            sh0[40..44].copy_from_slice(&(shstrndx as u32).to_le_bytes());
+        }
+        buf.extend_from_slice(&sh0);
+
+        for (i, sec) in sections.iter().enumerate() {
+            let mut sh = [0u8; 64];
+            sh[0..4].copy_from_slice(&name_offsets[i].to_le_bytes());
+            sh[4..8].copy_from_slice(&sec.sh_type.to_le_bytes());
+            sh[8..16].copy_from_slice(&sec.sh_flags.to_le_bytes());
+            let off = sec.oob_offset.unwrap_or(sec_offsets[i]);
+            let size = sec.oob_size.unwrap_or(sec.data.len() as u64);
+            sh[24..32].copy_from_slice(&off.to_le_bytes());
+            sh[32..40].copy_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&sh);
+        }
+
+        let mut sh_strtab = [0u8; 64];
+        sh_strtab[0..4].copy_from_slice(&shstrtab_name_off.to_le_bytes());
+        sh_strtab[4..8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        if corrupt_shstrtab_compressed {
+            sh_strtab[8..16].copy_from_slice(&SHF_COMPRESSED.to_le_bytes());
+        }
+        sh_strtab[24..32].copy_from_slice(&shstrtab_off.to_le_bytes());
+        sh_strtab[32..40].copy_from_slice(&shstrtab_size.to_le_bytes());
+        buf.extend_from_slice(&sh_strtab);
+
+        buf
+    }
+
+    #[test]
+    fn find_elf_section_span_reader_handles_elf64_shn_xindex_and_rejects_compressed() {
+        let bc_payload = b"BC\xc0\xde-embedded-bitcode-payload";
+        let elf_ok = build_test_elf64_le_with_sections(
+            &[
+                TestElfSection {
+                    name: b".text",
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: 0x6,
+                    data: b"\xc3",
+                    oob_offset: None,
+                    oob_size: None,
+                },
+                TestElfSection {
+                    name: b".llvmbc",
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: SHF_EXCLUDE,
+                    data: bc_payload,
+                    oob_offset: None,
+                    oob_size: None,
+                },
+            ],
+            true,
+            false,
+        );
+        // Test with non-zero obj_offset inside a larger stream (simulating an ar member).
+        let mut framed = vec![0xaa; 37];
+        framed.extend_from_slice(&elf_ok);
+        framed.extend_from_slice(b"trailing");
+        let mut cur = std::io::Cursor::new(&framed);
+        let (rel_off, len) =
+            find_elf_section_span_reader(&mut cur, 37, elf_ok.len() as u64, b".llvmbc")
+                .expect("valid SHN_XINDEX ELF64 should parse")
+                .expect("expected .llvmbc section");
+        assert_eq!(len, bc_payload.len() as u64);
+        let abs_start = 37 + rel_off as usize;
+        assert_eq!(&framed[abs_start..abs_start + len as usize], bc_payload);
+
+        // Absent .llvmbc -> Ok(None)
+        let elf_absent = build_test_elf64_le_with_sections(
+            &[TestElfSection {
+                name: b".text",
+                sh_type: SHT_PROGBITS,
+                sh_flags: 0x6,
+                data: b"\xc3",
+                oob_offset: None,
+                oob_size: None,
+            }],
+            false,
+            false,
+        );
+        assert_eq!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_absent),
+                0,
+                elf_absent.len() as u64,
+                b".llvmbc"
+            )
+            .unwrap(),
+            None
+        );
+
+        // SHT_NOBITS and 0-size non-compressed .llvmbc -> Ok(None)
+        let elf_nobits = build_test_elf64_le_with_sections(
+            &[
+                TestElfSection {
+                    name: b".llvmbc",
+                    sh_type: SHT_NOBITS,
+                    sh_flags: 0,
+                    data: b"",
+                    oob_offset: None,
+                    oob_size: Some(64),
+                },
+                TestElfSection {
+                    name: b".llvmbc",
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: 0,
+                    data: b"",
+                    oob_offset: None,
+                    oob_size: None,
+                },
+            ],
+            false,
+            false,
+        );
+        assert_eq!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_nobits),
+                0,
+                elf_nobits.len() as u64,
+                b".llvmbc"
+            )
+            .unwrap(),
+            None
+        );
+
+        // 0-byte with SHF_COMPRESSED -> Err (SHF_COMPRESSED checked BEFORE sh_size == 0)
+        let elf_zero_compressed = build_test_elf64_le_with_sections(
+            &[TestElfSection {
+                name: b".llvmbc",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_COMPRESSED,
+                data: b"",
+                oob_offset: None,
+                oob_size: None,
+            }],
+            false,
+            false,
+        );
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_zero_compressed),
+                0,
+                elf_zero_compressed.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+
+        // Non-empty SHF_COMPRESSED -> Err
+        let elf_compressed = build_test_elf64_le_with_sections(
+            &[TestElfSection {
+                name: b".llvmbc",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_COMPRESSED | SHF_EXCLUDE,
+                data: bc_payload,
+                oob_offset: None,
+                oob_size: None,
+            }],
+            false,
+            false,
+        );
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_compressed),
+                0,
+                elf_compressed.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+
+        // Compressed .shstrtab -> Err
+        let elf_bad_strtab = build_test_elf64_le_with_sections(&[], false, true);
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_bad_strtab),
+                0,
+                elf_bad_strtab.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+
+        // Duplicate .llvmbc -> Err
+        let elf_dup = build_test_elf64_le_with_sections(
+            &[
+                TestElfSection {
+                    name: b".llvmbc",
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: SHF_EXCLUDE,
+                    data: bc_payload,
+                    oob_offset: None,
+                    oob_size: None,
+                },
+                TestElfSection {
+                    name: b".llvmbc",
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: SHF_EXCLUDE,
+                    data: bc_payload,
+                    oob_offset: None,
+                    oob_size: None,
+                },
+            ],
+            false,
+            false,
+        );
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_dup),
+                0,
+                elf_dup.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+
+        // OOB / integer overflow span -> Err
+        let elf_oob = build_test_elf64_le_with_sections(
+            &[TestElfSection {
+                name: b".llvmbc",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_EXCLUDE,
+                data: bc_payload,
+                oob_offset: Some(u64::MAX - 4),
+                oob_size: Some(32),
+            }],
+            false,
+            false,
+        );
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_oob),
+                0,
+                elf_oob.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn find_elf_section_span_reader_rejects_unterminated_shstrtab_and_scans_large_strtab_linearly() {
+        // Unterminated .shstrtab -> Err in O(1) before scanning sections.
+        let mut elf_unterminated = build_test_elf64_le_with_sections(
+            &[TestElfSection {
+                name: b".llvmbc",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_EXCLUDE,
+                data: b"BC\xc0\xde",
+                oob_offset: None,
+                oob_size: None,
+            }],
+            false,
+            false,
+        );
+        // Locate shstrtab section header (last 64-byte header) to flip its last byte from NUL.
+        let sh_strtab_hdr_start = elf_unterminated.len() - 64;
+        let strtab_off = u64::from_le_bytes(
+            elf_unterminated[sh_strtab_hdr_start + 24..sh_strtab_hdr_start + 32]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let strtab_size = u64::from_le_bytes(
+            elf_unterminated[sh_strtab_hdr_start + 32..sh_strtab_hdr_start + 40]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert_eq!(elf_unterminated[strtab_off + strtab_size - 1], 0);
+        elf_unterminated[strtab_off + strtab_size - 1] = b'X';
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_unterminated),
+                0,
+                elf_unterminated.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+
+        // Large non-matching .shstrtab with many sections pointing to a 512 KiB name must scan
+        // in O(shnum) without quadratic strlen scans.
+        let long_name = vec![b'a'; 512 * 1024];
+        let mut sections = Vec::with_capacity(2001);
+        for _ in 0..2000 {
+            sections.push(TestElfSection {
+                name: &long_name,
+                sh_type: SHT_PROGBITS,
+                sh_flags: 0,
+                data: b"",
+                oob_offset: None,
+                oob_size: None,
+            });
+        }
+        // Build with 2000 non-matching sections that share the same huge sh_name offset (offset 1)
+        // by overriding sh_name after construction, plus a final .llvmbc section.
+        sections.clear();
+        sections.push(TestElfSection {
+            name: &long_name,
+            sh_type: SHT_PROGBITS,
+            sh_flags: 0,
+            data: b"",
+            oob_offset: None,
+            oob_size: None,
+        });
+        for _ in 0..1999 {
+            sections.push(TestElfSection {
+                name: b".x",
+                sh_type: SHT_PROGBITS,
+                sh_flags: 0,
+                data: b"",
+                oob_offset: None,
+                oob_size: None,
+            });
+        }
+        let payload = b"BC\xc0\xde-linear";
+        sections.push(TestElfSection {
+            name: b".llvmbc",
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_EXCLUDE,
+            data: payload,
+            oob_offset: None,
+            oob_size: None,
+        });
+        let mut elf_large = build_test_elf64_le_with_sections(&sections, false, false);
+        let e_shoff = u64::from_le_bytes(elf_large[40..48].try_into().unwrap()) as usize;
+        // Point sections 2..=2000 to offset 1 (the 512 KiB non-matching string).
+        for idx in 2..=2000 {
+            let hdr_off = e_shoff + idx * 64;
+            elf_large[hdr_off..hdr_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let span = find_elf_section_span_reader(
+            &mut std::io::Cursor::new(&elf_large),
+            0,
+            elf_large.len() as u64,
+            b".llvmbc",
+        )
+        .unwrap()
+        .expect("expected .llvmbc section");
+        assert_eq!(span.1, payload.len() as u64);
+        assert_eq!(
+            &elf_large[span.0 as usize..span.0 as usize + span.1 as usize],
+            payload
+        );
+    }
+
+    #[test]
+    fn find_elf_section_span_handles_extended_shnum_above_65536() {
+        // Real large crates (e.g. aws-sdk-glue at cgu=1 with -ffunction-sections) produce ELF64
+        // objects with > 65,536 sections via SHN_XINDEX (e_shnum=0, sh0.sh_size=N, e_shstrndx=0xffff,
+        // sh0.sh_link=idx). Verify scanning works cleanly both with and without `.llvmbc`.
+        let total_shnum: usize = 70_000;
+        let shstrtab: &[u8] = b"\0.text\0.llvmbc\0.shstrtab\0";
+        let payload: &[u8] = b"BC\xc0\xde-xindex";
+
+        let make_extended_elf = |include_llvmbc: bool| -> Vec<u8> {
+            let mut out = vec![0u8; 64];
+            let strtab_off = out.len() as u64;
+            out.extend_from_slice(shstrtab);
+            let payload_off = out.len() as u64;
+            out.extend_from_slice(payload);
+            while !out.len().is_multiple_of(8) {
+                out.push(0);
+            }
+            let e_shoff = out.len() as u64;
+            let shstrndx = (total_shnum - 1) as u32;
+
+            // ELF64 LE header with e_shnum = 0 and e_shstrndx = 0xffff (SHN_XINDEX).
+            out[0..4].copy_from_slice(ELF_MAGIC);
+            out[4] = ELFCLASS64;
+            out[5] = ELFDATA2LSB;
+            out[6] = 1;
+            out[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+            out[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+            out[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum = 0 -> sh0.sh_size
+            out[62..64].copy_from_slice(&0xffffu16.to_le_bytes()); // e_shstrndx = SHN_XINDEX -> sh0.sh_link
+
+            out.resize(out.len() + total_shnum * 64, 0);
+            let mut write_shdr = |idx: usize, sh_name: u32, sh_type: u32, sh_flags: u64, sh_off: u64, sh_size: u64, sh_link: u32| {
+                let base = e_shoff as usize + idx * 64;
+                out[base..base + 4].copy_from_slice(&sh_name.to_le_bytes());
+                out[base + 4..base + 8].copy_from_slice(&sh_type.to_le_bytes());
+                out[base + 8..base + 16].copy_from_slice(&sh_flags.to_le_bytes());
+                out[base + 24..base + 32].copy_from_slice(&sh_off.to_le_bytes());
+                out[base + 32..base + 40].copy_from_slice(&sh_size.to_le_bytes());
+                out[base + 40..base + 44].copy_from_slice(&sh_link.to_le_bytes());
+            };
+            // Section 0 carries extended shnum in sh_size and extended shstrndx in sh_link.
+            write_shdr(0, 0, 0, 0, 0, total_shnum as u64, shstrndx);
+            for idx in 1..(total_shnum - 2) {
+                write_shdr(idx, 1, SHT_PROGBITS, 0, 0, 0, 0); // ".text"
+            }
+            if include_llvmbc {
+                write_shdr(
+                    total_shnum - 2,
+                    7, // ".llvmbc"
+                    SHT_PROGBITS,
+                    SHF_EXCLUDE,
+                    payload_off,
+                    payload.len() as u64,
+                    0,
+                );
+            } else {
+                write_shdr(total_shnum - 2, 1, SHT_PROGBITS, 0, 0, 0, 0);
+            }
+            write_shdr(
+                total_shnum - 1,
+                15, // ".shstrtab"
+                3,  // SHT_STRTAB
+                0,
+                strtab_off,
+                shstrtab.len() as u64,
+                0,
+            );
+            out
+        };
+
+        let native_elf = make_extended_elf(false);
+        assert_eq!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&native_elf),
+                0,
+                native_elf.len() as u64,
+                b".llvmbc",
+            )
+            .unwrap(),
+            None
+        );
+
+        let bc_elf = make_extended_elf(true);
+        let span = find_elf_section_span_reader(
+            &mut std::io::Cursor::new(&bc_elf),
+            0,
+            bc_elf.len() as u64,
+            b".llvmbc",
+        )
+        .unwrap()
+        .expect("expected .llvmbc section in extended-shnum ELF");
+        assert_eq!(
+            &bc_elf[span.0 as usize..span.0 as usize + span.1 as usize],
+            payload
+        );
     }
 }

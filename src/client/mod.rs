@@ -1,3 +1,5 @@
+pub mod build_script_cache;
+pub mod build_script_observer;
 pub mod cache;
 pub mod cargo_cmd;
 pub mod cc_wrap;
@@ -10,8 +12,11 @@ pub mod doctor;
 pub mod env;
 pub mod exec_stub;
 pub mod hydrate;
+pub mod ipc;
 pub mod linker_script;
 pub mod local_ac;
+#[cfg(unix)]
+pub mod local_dtlto;
 pub(crate) mod materialize;
 pub mod mcp;
 pub mod onboard;

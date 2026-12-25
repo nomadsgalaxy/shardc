@@ -3,8 +3,9 @@ use std::path::Path;
 
 use crate::proto::{
     CANONICAL_PREFIX, DriverKind, EnvVar, ExecuteRequest, ExecuteShardsRequest, InlineBlob,
-    InputFile, InputKind, LinkMode, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
-    MAX_INLINE_INPUT_TOTAL_BYTES, RemapOverride, RustdocMergeMode,
+    InputFile, InputKind, LinkMode, MAX_INLINE_C_PREPROCESSED_RAW_BYTES,
+    MAX_INLINE_C_PREPROCESSED_WIRE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_INLINE_INPUT_TOTAL_BYTES, RemapOverride, RustdocMergeMode, ThinLtoMode,
 };
 
 const CANONICAL_EMIT_DIR: &str = "/__shardc__/emit";
@@ -252,7 +253,7 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
         );
     }
     if link_mode == LinkMode::SelfContained {
-        if !crate::worker::toolchain::is_self_contained_wasm_target(&req.target_triple) {
+        if !crate::toolchain::is_self_contained_wasm_target(&req.target_triple) {
             return Err(format!(
                 "LINK_MODE_SELF_CONTAINED is only supported for wasm32-unknown-unknown, got {:?}",
                 req.target_triple
@@ -265,14 +266,117 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
         }
     }
 
-    if !crate::worker::toolchain::validate_toolchain_spec(&req.target_triple)
+    if !crate::toolchain::validate_toolchain_spec(&req.target_triple)
         || req.target_triple.to_ascii_lowercase().ends_with(".json")
     {
         return Err(format!("invalid target_triple: {:?}", req.target_triple));
     }
 
+    if link_mode != LinkMode::None
+        && crate::action_key::args_have_linker_plugin_lto(&req.normalized_args)
+    {
+        if driver_kind == DriverKind::RustdocTest {
+            return Err(
+                "DRIVER_KIND_RUSTDOC_TEST does not support -C linker-plugin-lto linking"
+                    .to_string(),
+            );
+        }
+        if link_mode != LinkMode::ClientVirtualSysroot {
+            return Err(
+                "-C linker-plugin-lto linking requires LINK_MODE_CLIENT_VIRTUAL_SYSROOT"
+                    .to_string(),
+            );
+        }
+        if crate::toolchain::is_darwin_target(&req.target_triple)
+            || crate::toolchain::is_windows_msvc_target(&req.target_triple)
+            || crate::toolchain::is_self_contained_wasm_target(&req.target_triple)
+            || !req.target_triple.contains("linux")
+            || req.target_triple.contains("musl")
+        {
+            return Err(format!(
+                "-C linker-plugin-lto linking is only supported for Linux non-musl targets, got {:?}",
+                req.target_triple
+            ));
+        }
+        if crate::action_key::request_is_proc_macro(req) {
+            return Err(
+                "-C linker-plugin-lto linking is not allowed for proc-macro crates".to_string(),
+            );
+        }
+    }
+
+    let thinlto_mode = ThinLtoMode::try_from(req.thinlto_mode)
+        .map_err(|_| format!("unsupported thinlto_mode: {}", req.thinlto_mode))?;
+    if thinlto_mode == ThinLtoMode::TransparentDtlto {
+        if driver_kind != DriverKind::Rustc {
+            return Err(
+                "THIN_LTO_MODE_TRANSPARENT_DTLTO is only allowed for DRIVER_KIND_RUSTC"
+                    .to_string(),
+            );
+        }
+        if link_mode != LinkMode::ClientVirtualSysroot {
+            return Err(
+                "THIN_LTO_MODE_TRANSPARENT_DTLTO requires LINK_MODE_CLIENT_VIRTUAL_SYSROOT"
+                    .to_string(),
+            );
+        }
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str()) {
+            return Err(format!(
+                "THIN_LTO_MODE_TRANSPARENT_DTLTO is only supported for Linux DTLTO targets, got {:?}",
+                req.target_triple
+            ));
+        }
+        if !crate::action_key::args_are_compiled_bin_or_test(&req.normalized_args) {
+            return Err(
+                "THIN_LTO_MODE_TRANSPARENT_DTLTO requires a compiled bin or --test target"
+                    .to_string(),
+            );
+        }
+        if !crate::action_key::args_have_effective_thin_lto_only(&req.normalized_args) {
+            return Err(
+                "THIN_LTO_MODE_TRANSPARENT_DTLTO requires effective -C lto=thin without -C linker-plugin-lto, -C instrument-coverage, or Cranelift"
+                    .to_string(),
+            );
+        }
+    } else if thinlto_mode == ThinLtoMode::ScopedRlibDtlto {
+        if driver_kind != DriverKind::Rustc {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO is only allowed for DRIVER_KIND_RUSTC"
+                    .to_string(),
+            );
+        }
+        if link_mode != LinkMode::ClientVirtualSysroot {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO requires LINK_MODE_CLIENT_VIRTUAL_SYSROOT"
+                    .to_string(),
+            );
+        }
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str()) {
+            return Err(format!(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO is only supported for Linux DTLTO targets, got {:?}",
+                req.target_triple
+            ));
+        }
+        if crate::action_key::request_is_proc_macro(req) {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO is not allowed for proc-macro crates".to_string(),
+            );
+        }
+        if crate::action_key::args_have_linker_plugin_lto(&req.normalized_args) {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO requires -C linker-plugin-lto to be stripped from final link args"
+                    .to_string(),
+            );
+        }
+    }
+
     validate_clippy_conf_manifest(&req.input_manifest, driver_kind)?;
     validate_ws_manifest_manifest(
+        &req.input_manifest,
+        &req.normalized_env,
+        &req.real_ws_manifest_root,
+    )?;
+    validate_ws_extra_manifest(
         &req.input_manifest,
         &req.normalized_env,
         &req.real_ws_manifest_root,
@@ -424,6 +528,102 @@ pub fn validate_ws_manifest_manifest(
             "real_ws_manifest_root requires ws_manifest/Cargo.toml in input_manifest".to_string(),
         );
     }
+    Ok(())
+}
+
+/// Validates `ws_extra/` entries in `manifest`:
+/// - `kind == InputKind::Regular`, `!is_executable`, `symlink_target.is_empty()`
+/// - valid `ws_extra/<rel>` via `parse_valid_ws_extra_rel`
+/// - cardinality `<= MAX_WS_EXTRA_FILES`, no duplicates, and no pairwise file/dir prefix collision
+///   (e.g. `ws_extra/foo` and `ws_extra/foo/bar`)
+/// - `real_ws_manifest_root.is_empty()` (cannot combine `ws_extra/` with `real_ws_manifest_root`)
+/// - `canonical_ws_rel_dir_from_env(normalized_env)` is `Some(ws_rel)` with `!ws_rel.is_empty()`
+/// - `!ws_extra_rel_conflicts_with_ws_rel(rel, ws_rel)`
+pub fn validate_ws_extra_manifest(
+    manifest: &[InputFile],
+    normalized_env: &[EnvVar],
+    real_ws_manifest_root: &str,
+) -> Result<(), String> {
+    let mut seen_rels: HashSet<&str> = HashSet::new();
+    let mut ancestor_dirs: HashSet<&str> = HashSet::new();
+    let mut ws_extra_count = 0usize;
+
+    for entry in manifest {
+        if entry.canonical_path == "ws_extra"
+            || entry.canonical_path.starts_with(crate::action_key::WS_EXTRA_PREFIX)
+        {
+            ws_extra_count += 1;
+            if ws_extra_count > crate::action_key::MAX_WS_EXTRA_FILES {
+                return Err(format!(
+                    "ws_extra manifest entries exceed MAX_WS_EXTRA_FILES ({})",
+                    crate::action_key::MAX_WS_EXTRA_FILES
+                ));
+            }
+            if entry.kind != InputKind::Regular as i32 {
+                return Err(format!(
+                    "ws_extra manifest entry {:?} must be INPUT_KIND_REGULAR",
+                    entry.canonical_path
+                ));
+            }
+            if entry.is_executable || !entry.symlink_target.is_empty() {
+                return Err(format!(
+                    "ws_extra manifest entry {:?} must not be executable or have symlink_target",
+                    entry.canonical_path
+                ));
+            }
+            let Some(rel) = crate::action_key::parse_valid_ws_extra_rel(&entry.canonical_path)
+            else {
+                return Err(format!(
+                    "invalid ws_extra canonical_path: {:?}",
+                    entry.canonical_path
+                ));
+            };
+            if !seen_rels.insert(rel) {
+                return Err(format!(
+                    "duplicate ws_extra manifest entry: {:?}",
+                    entry.canonical_path
+                ));
+            }
+            for (idx, _) in rel.match_indices('/') {
+                ancestor_dirs.insert(&rel[..idx]);
+            }
+        }
+    }
+
+    if seen_rels.is_empty() {
+        return Ok(());
+    }
+
+    if !real_ws_manifest_root.is_empty() {
+        return Err("ws_extra entries cannot be combined with real_ws_manifest_root".to_string());
+    }
+
+    let Some(ws_rel) = crate::action_key::canonical_ws_rel_dir_from_env(normalized_env) else {
+        return Err(
+            "ws_extra entries require canonical workspace layout CARGO_MANIFEST_DIR".to_string(),
+        );
+    };
+    if ws_rel.is_empty() {
+        return Err(
+            "ws_extra entries require non-empty workspace member relative path".to_string(),
+        );
+    }
+
+    for &rel in &seen_rels {
+        if ancestor_dirs.contains(rel) {
+            return Err(format!(
+                "ws_extra file/directory prefix collision at {:?}",
+                format!("{}{rel}", crate::action_key::WS_EXTRA_PREFIX)
+            ));
+        }
+        if crate::action_key::ws_extra_rel_conflicts_with_ws_rel(rel, ws_rel) {
+            return Err(format!(
+                "ws_extra entry {:?} conflicts with workspace member path {ws_rel:?}",
+                format!("{}{rel}", crate::action_key::WS_EXTRA_PREFIX)
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -995,11 +1195,203 @@ impl DarwinLinkArgValidator {
     }
 }
 
+fn is_ascii_dec_u32(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok()
+}
+
+fn is_ascii_dec_u64(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
+}
+
+fn is_ascii_dec_or_hex_u32(s: &str) -> bool {
+    is_ascii_dec_u32(s)
+        || s.strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .is_some_and(|hex| {
+                !hex.is_empty()
+                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    && u32::from_str_radix(hex, 16).is_ok()
+            })
+}
+
+fn is_ascii_dec_or_hex_u64(s: &str) -> bool {
+    is_ascii_dec_u64(s)
+        || s.strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .is_some_and(|hex| {
+                !hex.is_empty()
+                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    && u64::from_str_radix(hex, 16).is_ok()
+            })
+}
+
+/// Stateless validator for `-C link-arg` / `-C link-args` tokens targeting
+/// `x86_64-pc-windows-msvc` under `LinkMode::ClientVirtualSysroot` (`lld-link`).
+#[derive(Debug, Clone, Default)]
+pub struct MsvcLinkArgValidator;
+
+impl MsvcLinkArgValidator {
+    pub fn is_idle(&self) -> bool {
+        true
+    }
+
+    pub fn push_token(&mut self, tok: &str) -> Result<(), String> {
+        if tok.is_empty()
+            || !tok.is_ascii()
+            || tok.len() > 256
+            || tok
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+            || tok.starts_with('@')
+            || tok.contains('\\')
+            || tok.contains("..")
+        {
+            return Err(format!("disallowed MSVC link-arg token: {tok:?}"));
+        }
+
+        let Some(body) = tok.strip_prefix('/').or_else(|| tok.strip_prefix('-')) else {
+            return Err(format!(
+                "MSVC link-arg token must start with '/' or '-': {tok:?}"
+            ));
+        };
+
+        let (raw_flag, opt_val) = match body.split_once(':') {
+            Some((f, v)) => (f, Some(v)),
+            None => (body, None),
+        };
+        if raw_flag.is_empty() || opt_val == Some("") {
+            return Err(format!("invalid MSVC link-arg flag syntax: {tok:?}"));
+        }
+
+        let flag = raw_flag.to_ascii_uppercase();
+        let allowed = match (flag.as_str(), opt_val) {
+            (
+                "NOLOGO"
+                | "DLL"
+                | "DEBUG"
+                | "DYNAMICBASE"
+                | "HIGHENTROPYVA"
+                | "NXCOMPAT"
+                | "LARGEADDRESSAWARE"
+                | "CETCOMPAT"
+                | "RELEASE"
+                | "BREPRO"
+                | "NODEFAULTLIB"
+                | "WX",
+                None,
+            ) => true,
+            ("DEBUG", Some(val)) => matches!(
+                val.to_ascii_uppercase().as_str(),
+                "NONE" | "FULL" | "FASTLINK" | "GHASH" | "NOGHASH"
+            ),
+            ("OPT", Some(val)) => {
+                !val.is_empty()
+                    && val.split(',').all(|item| {
+                        matches!(
+                            item.to_ascii_uppercase().as_str(),
+                            "REF" | "NOREF" | "ICF" | "NOICF" | "LBR" | "NOLBR"
+                        )
+                    })
+            }
+            (
+                "INCREMENTAL"
+                | "DYNAMICBASE"
+                | "HIGHENTROPYVA"
+                | "NXCOMPAT"
+                | "LARGEADDRESSAWARE"
+                | "FIXED"
+                | "WX",
+                Some(val),
+            ) => val.eq_ignore_ascii_case("NO"),
+            ("SUBSYSTEM", Some(val)) => {
+                let (kind, opt_ver) = match val.split_once(',') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (val, None),
+                };
+                let kind_ok = matches!(
+                    kind.to_ascii_uppercase().as_str(),
+                    "CONSOLE" | "WINDOWS" | "NATIVE" | "POSIX" | "EFI_APPLICATION"
+                );
+                let ver_ok = match opt_ver {
+                    None => true,
+                    Some(ver) => match ver.split_once('.') {
+                        Some((maj, min)) => is_ascii_dec_u32(maj) && is_ascii_dec_u32(min),
+                        None => is_ascii_dec_u32(ver),
+                    },
+                };
+                kind_ok && ver_ok
+            }
+            ("STACK" | "HEAP", Some(val)) => match val.split_once(',') {
+                Some((reserve, commit)) => {
+                    is_ascii_dec_or_hex_u64(reserve) && is_ascii_dec_or_hex_u64(commit)
+                }
+                None => is_ascii_dec_or_hex_u64(val),
+            },
+            ("ENTRY", Some(val)) => {
+                !val.is_empty()
+                    && val
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'$' | b'?'))
+            }
+            ("MACHINE", Some(val)) => {
+                val.eq_ignore_ascii_case("X64") || val.eq_ignore_ascii_case("AMD64")
+            }
+            ("GUARD", Some(val)) => {
+                matches!(val.to_ascii_uppercase().as_str(), "CF" | "NO" | "EHCONT")
+            }
+            ("MANIFEST", Some(val)) => {
+                if val.eq_ignore_ascii_case("NO") || val.eq_ignore_ascii_case("EMBED") {
+                    true
+                } else if let Some((prefix, id_part)) = val.split_once(',') {
+                    prefix.eq_ignore_ascii_case("EMBED")
+                        && id_part
+                            .split_once('=')
+                            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("ID") && is_ascii_dec_u32(v))
+                } else {
+                    false
+                }
+            }
+            ("NODEFAULTLIB" | "DEFAULTLIB", Some(val)) => {
+                crate::toolchain::is_safe_filename(val)
+                    && val
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            }
+            ("EXPORT", Some(val)) => {
+                !val.is_empty()
+                    && val.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'_' | b'@' | b'$' | b'?' | b'=' | b',')
+                    })
+            }
+            ("PDBALTPATH", Some(val)) => val.eq_ignore_ascii_case("%_PDB%"),
+            ("IGNORE", Some(val)) => !val.is_empty() && val.split(',').all(is_ascii_dec_u32),
+            ("DEPENDENTLOADFLAG" | "ALIGN" | "FILEALIGN", Some(val)) => is_ascii_dec_or_hex_u32(val),
+            ("VERSION", Some(val)) => match val.split_once('.') {
+                Some((maj, min)) => is_ascii_dec_u32(maj) && is_ascii_dec_u32(min),
+                None => is_ascii_dec_u32(val),
+            },
+            _ => false,
+        };
+
+        if !allowed {
+            return Err(format!("disallowed MSVC link-arg token: {tok:?}"));
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 fn validate_codegen_value(
     val: &str,
     link_mode: LinkMode,
     is_darwin: bool,
+    is_windows_msvc: bool,
     darwin_link_arg_state: &mut DarwinLinkArgValidator,
+    msvc_link_arg_state: &mut MsvcLinkArgValidator,
 ) -> Result<(), String> {
     if val.is_empty() || val.starts_with('=') {
         return Err(format!("invalid -C/--codegen value: {val:?}"));
@@ -1062,9 +1454,13 @@ fn validate_codegen_value(
                 ));
             }
             let use_darwin_validator = is_darwin && link_mode == LinkMode::ClientVirtualSysroot;
+            let use_msvc_validator =
+                is_windows_msvc && link_mode == LinkMode::ClientVirtualSysroot;
             if key == "link-arg" {
                 if use_darwin_validator {
                     darwin_link_arg_state.push_token(rhs)?;
+                } else if use_msvc_validator {
+                    msvc_link_arg_state.push_token(rhs)?;
                 } else {
                     validate_link_arg_token(rhs)?;
                 }
@@ -1074,6 +1470,8 @@ fn validate_codegen_value(
                     count += 1;
                     if use_darwin_validator {
                         darwin_link_arg_state.push_token(tok)?;
+                    } else if use_msvc_validator {
+                        msvc_link_arg_state.push_token(tok)?;
                     } else {
                         validate_link_arg_token(tok)?;
                     }
@@ -1297,8 +1695,10 @@ fn validate_normalized_args(
         }
     }
 
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let is_darwin = crate::toolchain::is_darwin_target(target_triple);
+    let is_windows_msvc = crate::toolchain::is_windows_msvc_target(target_triple);
     let mut darwin_link_arg_state = DarwinLinkArgValidator::default();
+    let mut msvc_link_arg_state = MsvcLinkArgValidator::default();
     let mut after_double_dash = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -1330,7 +1730,14 @@ fn validate_normalized_args(
             .or_else(|| take_long_flag_val(args, i, "--codegen"))
         {
             let (val, step) = res?;
-            validate_codegen_value(val, link_mode, is_darwin, &mut darwin_link_arg_state)?;
+            validate_codegen_value(
+                val,
+                link_mode,
+                is_darwin,
+                is_windows_msvc,
+                &mut darwin_link_arg_state,
+                &mut msvc_link_arg_state,
+            )?;
             i += step;
             continue;
         }
@@ -1474,6 +1881,9 @@ fn validate_normalized_args(
     if is_darwin && link_mode == LinkMode::ClientVirtualSysroot {
         darwin_link_arg_state.finish()?;
     }
+    if is_windows_msvc && link_mode == LinkMode::ClientVirtualSysroot {
+        msvc_link_arg_state.finish()?;
+    }
 
     Ok(())
 }
@@ -1494,8 +1904,10 @@ pub fn validate_rustdoc_normalized_args(
         }
     }
 
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let is_darwin = crate::toolchain::is_darwin_target(target_triple);
+    let is_windows_msvc = crate::toolchain::is_windows_msvc_target(target_triple);
     let mut darwin_link_arg_state = DarwinLinkArgValidator::default();
+    let mut msvc_link_arg_state = MsvcLinkArgValidator::default();
     let mut after_double_dash = false;
     let mut saw_test = false;
     let mut i = 0usize;
@@ -1533,7 +1945,14 @@ pub fn validate_rustdoc_normalized_args(
             .or_else(|| take_long_flag_val(args, i, "--codegen"))
         {
             let (val, step) = res?;
-            validate_codegen_value(val, link_mode, is_darwin, &mut darwin_link_arg_state)?;
+            validate_codegen_value(
+                val,
+                link_mode,
+                is_darwin,
+                is_windows_msvc,
+                &mut darwin_link_arg_state,
+                &mut msvc_link_arg_state,
+            )?;
             i += step;
             continue;
         }
@@ -1649,6 +2068,9 @@ pub fn validate_rustdoc_normalized_args(
     }
     if is_darwin && link_mode == LinkMode::ClientVirtualSysroot {
         darwin_link_arg_state.finish()?;
+    }
+    if is_windows_msvc && link_mode == LinkMode::ClientVirtualSysroot {
+        msvc_link_arg_state.finish()?;
     }
 
     Ok(())
@@ -1768,7 +2190,31 @@ pub const SUPPORTED_REMOTE_C_TARGETS: &[&str] = &[
     "aarch64-apple-darwin",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
 ];
+
+pub fn supported_remote_c_languages_for_target(target_triple: &str) -> &'static [&'static str] {
+    if crate::toolchain::is_windows_msvc_target(target_triple) {
+        &["c", "c++"]
+    } else {
+        SUPPORTED_REMOTE_C_LANGUAGES
+    }
+}
+
+pub fn clang_supports_target_lang(
+    info: &crate::proto::ClangToolchainInfo,
+    target_triple: &str,
+    language: &str,
+) -> bool {
+    if !info.target_capabilities.is_empty() {
+        info.target_capabilities.iter().any(|cap| {
+            cap.target_triple == target_triple && cap.languages.iter().any(|l| l == language)
+        })
+    } else {
+        info.supported_targets.iter().any(|t| t == target_triple)
+            && info.supported_languages.iter().any(|l| l == language)
+    }
+}
 
 pub const MAX_REMOTE_C_PREPROCESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 pub const MAX_REMOTE_C_OBJECT_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB execution bound (distinct from cache cap)
@@ -1991,6 +2437,219 @@ fn is_allowed_remote_c_flag(flag: &str) -> bool {
     )
 }
 
+/// Validates `msvc_compat_version` (`-fms-compatibility-version`):
+/// empty for non-MSVC targets; `major.minor[.patch]` with `major >= 19` for MSVC targets.
+pub fn validate_c_msvc_compat_version(
+    target_triple: &str,
+    msvc_compat_version: &str,
+) -> Result<(), String> {
+    if !crate::toolchain::is_windows_msvc_target(target_triple) {
+        if msvc_compat_version.is_empty() {
+            return Ok(());
+        }
+        return Err(format!(
+            "msvc_compat_version must be empty for non-MSVC target {target_triple:?}, got {msvc_compat_version:?}"
+        ));
+    }
+
+    if msvc_compat_version.is_empty() || msvc_compat_version.len() > 32 {
+        return Err(format!(
+            "msvc_compat_version must be 1..=32 bytes for MSVC target {target_triple:?}, got {msvc_compat_version:?}"
+        ));
+    }
+    let parts: Vec<&str> = msvc_compat_version.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return Err(format!(
+            "invalid msvc_compat_version {msvc_compat_version:?}: expected 2 or 3 dot-separated segments"
+        ));
+    }
+    for part in &parts {
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (*part != "0" && part.starts_with('0'))
+        {
+            return Err(format!(
+                "invalid msvc_compat_version segment in {msvc_compat_version:?}"
+            ));
+        }
+        if part.parse::<u32>().is_err() {
+            return Err(format!(
+                "msvc_compat_version segment out of u32 range in {msvc_compat_version:?}"
+            ));
+        }
+    }
+    let major: u32 = parts[0].parse().map_err(|_| {
+        format!("invalid msvc_compat_version major version: {msvc_compat_version:?}")
+    })?;
+    if major < 19 {
+        return Err(format!(
+            "msvc_compat_version major version must be >= 19, got {msvc_compat_version:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Strict exact canonical `clang-cl` casing allowlist for remote MSVC C/C++ codegen flags.
+pub fn is_allowed_remote_msvc_c_flag(flag: &str) -> bool {
+    if !flag.is_ascii()
+        || flag.is_empty()
+        || flag.len() > 256
+        || flag.chars().any(|c| c.is_control() || c.is_whitespace())
+        || flag.contains('\\')
+        || flag.contains("..")
+        || flag.contains('@')
+    {
+        return false;
+    }
+    let Some(body) = flag.strip_prefix('/').or_else(|| flag.strip_prefix('-')) else {
+        return false;
+    };
+    if body.contains('/') {
+        return false;
+    }
+
+    if matches!(
+        body,
+        // Optimization & codegen
+        "O1" | "O2"
+            | "Od"
+            | "Ox"
+            | "Os"
+            | "Ot"
+            | "Oi"
+            | "Oi-"
+            | "Oy"
+            | "Oy-"
+            | "Ob0"
+            | "Ob1"
+            | "Ob2"
+            | "Ob3"
+            | "Gy"
+            | "Gy-"
+            | "Gw"
+            | "Gw-"
+            | "GF"
+            | "GF-"
+            | "GS"
+            | "GS-"
+            | "GR"
+            | "GR-"
+            | "J"
+            | "bigobj"
+            | "nologo"
+            | "Brepro"
+            | "FS"
+            | "utf-8"
+            | "permissive"
+            | "permissive-"
+            // CRT selection
+            | "MD"
+            | "MT"
+            | "MDd"
+            | "MTd"
+            // CodeView embedded debuginfo
+            | "Z7"
+            // Exception handling
+            | "EHs"
+            | "EHsc"
+            | "EHa"
+            | "EHc"
+            | "EHc-"
+            | "EHs-"
+            | "EHa-"
+            // Warnings
+            | "w"
+            | "W0"
+            | "W1"
+            | "W2"
+            | "W3"
+            | "W4"
+            | "Wall"
+            | "WX"
+            | "WX-"
+            // Standards (exact canonical clang-cl lowercase across LLVM 19+)
+            | "std:c11"
+            | "std:c17"
+            | "std:c++14"
+            | "std:c++17"
+            | "std:c++20"
+            | "std:c++latest"
+            // Floating-point / arch / guard / volatile / diagnostics
+            | "fp:precise"
+            | "fp:fast"
+            | "fp:strict"
+            | "fp:except"
+            | "fp:except-"
+            | "arch:AVX"
+            | "arch:AVX2"
+            | "arch:AVX512"
+            | "guard:cf"
+            | "guard:cf-"
+            | "volatile:iso"
+            | "volatile:ms"
+            | "diagnostics:column"
+            | "diagnostics:caret"
+            | "diagnostics:classic"
+            // Conformance /Zc:*
+            | "Zc:__cplusplus"
+            | "Zc:inline"
+            | "Zc:wchar_t"
+            | "Zc:wchar_t-"
+            | "Zc:forScope"
+            | "Zc:rvalueCast"
+            | "Zc:strictStrings"
+            | "Zc:threadSafeInit"
+            | "Zc:threadSafeInit-"
+            | "Zc:alignedNew"
+            | "Zc:alignedNew-"
+            | "Zc:sizedDealloc"
+            | "Zc:sizedDealloc-"
+    ) {
+        return true;
+    }
+
+    if let Some(rest) = body
+        .strip_prefix("wd")
+        .or_else(|| body.strip_prefix("we"))
+        .or_else(|| body.strip_prefix("wl"))
+        .or_else(|| body.strip_prefix("wo"))
+        .or_else(|| body.strip_prefix("w1"))
+        .or_else(|| body.strip_prefix("w2"))
+        .or_else(|| body.strip_prefix("w3"))
+        .or_else(|| body.strip_prefix("w4"))
+    {
+        return (1..=6).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+
+    false
+}
+
+/// Validates every post-preprocess compile flag for `target_triple` against the
+/// target-appropriate strict allowlist (shared by Client pre-check, Coordinator, and Worker).
+pub fn validate_c_compile_flags_for_target(
+    target_triple: &str,
+    flags: &[String],
+) -> Result<(), String> {
+    if flags.len() > MAX_REMOTE_C_COMPILE_FLAGS {
+        return Err(format!(
+            "too many compile flags ({} > max {MAX_REMOTE_C_COMPILE_FLAGS})",
+            flags.len()
+        ));
+    }
+    if crate::toolchain::is_windows_msvc_target(target_triple) {
+        for flag in flags {
+            if !is_allowed_remote_msvc_c_flag(flag) {
+                return Err(format!(
+                    "MSVC compile flag not in remote allowlist: {flag:?}"
+                ));
+            }
+        }
+        Ok(())
+    } else {
+        validate_c_compile_flags(flags)
+    }
+}
+
 /// Validates every post-preprocess compile flag against a strict allowlist (shared by
 /// Client pre-check, Coordinator, and Worker defense-in-depth).
 pub fn validate_c_compile_flags(flags: &[String]) -> Result<(), String> {
@@ -2033,7 +2692,7 @@ fn validate_c_deployment_target(
     target_triple: &str,
     deployment_target: &str,
 ) -> Result<(), String> {
-    if crate::worker::toolchain::is_darwin_target(target_triple) {
+    if crate::toolchain::is_darwin_target(target_triple) {
         if deployment_target.is_empty() {
             return Ok(());
         }
@@ -2092,13 +2751,17 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
             req.target_triple
         ));
     }
-    if clang_cpp_output_language(&req.language).is_none() {
+    if !supported_remote_c_languages_for_target(&req.target_triple)
+        .contains(&req.language.as_str())
+        || clang_cpp_output_language(&req.language).is_none()
+    {
         return Err(format!(
-            "unsupported remote C language: {:?}",
-            req.language
+            "unsupported remote C language {:?} for target {:?}",
+            req.language, req.target_triple
         ));
     }
     validate_c_deployment_target(&req.target_triple, &req.deployment_target)?;
+    validate_c_msvc_compat_version(&req.target_triple, &req.msvc_compat_version)?;
     crate::cas::CasStore::validate_digest(&req.preprocessed_digest)
         .map_err(|e| format!("invalid preprocessed_digest: {e}"))?;
     if req.preprocessed_size_bytes == 0
@@ -2109,7 +2772,7 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
             req.preprocessed_size_bytes
         ));
     }
-    if !crate::worker::codegen_plugin::is_safe_filename(&req.output_rel_path)
+    if !crate::toolchain::is_safe_filename(&req.output_rel_path)
         || req.output_rel_path.len() > 255
         || req.output_rel_path.bytes().any(|b| b == 0x7f)
     {
@@ -2118,22 +2781,22 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
             req.output_rel_path
         ));
     }
-    validate_c_compile_flags(&req.compile_flags)?;
+    validate_c_compile_flags_for_target(&req.target_triple, &req.compile_flags)?;
     if let Some(ref inline) = req.inline_preprocessed {
         if inline.digest != req.preprocessed_digest {
             return Err(
                 "inline_preprocessed digest does not match preprocessed_digest".to_string(),
             );
         }
-        if req.preprocessed_size_bytes > MAX_INLINE_INPUT_FILE_BYTES as u64 {
+        if req.preprocessed_size_bytes > MAX_INLINE_C_PREPROCESSED_RAW_BYTES as u64 {
             return Err(format!(
-                "inline_preprocessed size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                "inline_preprocessed size {} exceeds MAX_INLINE_C_PREPROCESSED_RAW_BYTES ({MAX_INLINE_C_PREPROCESSED_RAW_BYTES})",
                 req.preprocessed_size_bytes
             ));
         }
-        if inline.data.len() > MAX_INLINE_INPUT_FILE_BYTES {
+        if inline.data.len() > MAX_INLINE_C_PREPROCESSED_WIRE_BYTES {
             return Err(format!(
-                "inline_preprocessed wire size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                "inline_preprocessed wire size {} exceeds MAX_INLINE_C_PREPROCESSED_WIRE_BYTES ({MAX_INLINE_C_PREPROCESSED_WIRE_BYTES})",
                 inline.data.len()
             ));
         }
@@ -2156,6 +2819,106 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
         }
     }
     Ok(())
+}
+
+/// Prefix of the single-line marker emitted by the client requesting trusted worker-side
+/// pre-expansion and splicing of allowlisted Clang x86 SIMD intrinsic headers into a
+/// pure `-x cpp-output` / `-x c++-cpp-output` translation unit.
+pub const X86_INTRIN_SPLICE_PREFIX: &[u8] = b"/* shardc:splice-x86-intrin:v1 ";
+pub const X86_INTRIN_SPLICE_SUFFIX: &[u8] = b" */";
+
+/// Strictly allowlisted x86 SIMD intrinsic headers that the worker may pre-expand from
+/// its own Clang resource include directory (`-nostdinc -isystem <resource_dir>/include`).
+pub const ALLOWED_DEFERRED_X86_INTRIN_HEADERS: &[&str] = &[
+    "mmintrin.h",
+    "xmmintrin.h",
+    "emmintrin.h",
+    "pmmintrin.h",
+    "tmmintrin.h",
+    "smmintrin.h",
+    "nmmintrin.h",
+    "immintrin.h",
+    "x86intrin.h",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedX86IntrinSplice {
+    /// Byte range `[byte_start..byte_end)` of the exact directive line (excluding trailing `\n`).
+    pub byte_start: usize,
+    pub byte_end: usize,
+    /// Deduplicated, allowlisted header names in request order (1..=9).
+    pub headers: Vec<&'static str>,
+}
+
+/// Scans `preprocessed_bytes` line-by-line for `/* shardc:splice-x86-intrin:v1 <h1[,h2,...]> */`.
+///
+/// - Returns `Ok(None)` if no line starts with `X86_INTRIN_SPLICE_PREFIX` (fast path).
+/// - Returns `Ok(Some(splice))` iff `target_triple == "x86_64-unknown-linux-gnu"`, `language` is
+///   `"c"` or `"c++"`, exactly ONE directive line exists, and every comma-separated header name
+///   is in `ALLOWED_DEFERRED_X86_INTRIN_HEADERS` (no duplicates, non-empty).
+/// - Returns `Err(...)` on malformed directive, disallowed header, duplicate directive, or
+///   unsupported target/language.
+pub fn find_trusted_x86_intrin_splice_directive(
+    target_triple: &str,
+    language: &str,
+    preprocessed_bytes: &[u8],
+) -> Result<Option<TrustedX86IntrinSplice>, String> {
+    let mut found: Option<TrustedX86IntrinSplice> = None;
+    let mut offset = 0usize;
+    while offset < preprocessed_bytes.len() {
+        let line_start = offset;
+        let line_end = preprocessed_bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| offset + rel)
+            .unwrap_or(preprocessed_bytes.len());
+        offset = (line_end + 1).min(preprocessed_bytes.len());
+        let raw_line = &preprocessed_bytes[line_start..line_end];
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if !line.starts_with(X86_INTRIN_SPLICE_PREFIX) {
+            continue;
+        }
+        if target_triple != "x86_64-unknown-linux-gnu" || !matches!(language, "c" | "c++") {
+            return Err(format!(
+                "x86 intrinsic splice directive is only supported for x86_64-unknown-linux-gnu c/c++ (got target={target_triple:?} lang={language:?})"
+            ));
+        }
+        if found.is_some() {
+            return Err("duplicate x86 intrinsic splice directive".to_string());
+        }
+        let body = line
+            .strip_prefix(X86_INTRIN_SPLICE_PREFIX)
+            .and_then(|s| s.strip_suffix(X86_INTRIN_SPLICE_SUFFIX))
+            .ok_or_else(|| "malformed x86 intrinsic splice directive".to_string())?;
+        let body_str = std::str::from_utf8(body)
+            .map_err(|_| "non-UTF-8 x86 intrinsic splice directive".to_string())?;
+        if body_str.is_empty() {
+            return Err("empty header list in x86 intrinsic splice directive".to_string());
+        }
+        let mut headers: Vec<&'static str> = Vec::new();
+        for part in body_str.split(',') {
+            let Some(&canon) = ALLOWED_DEFERRED_X86_INTRIN_HEADERS
+                .iter()
+                .find(|&&h| h == part)
+            else {
+                return Err(format!(
+                    "disallowed header {part:?} in x86 intrinsic splice directive"
+                ));
+            };
+            if headers.contains(&canon) {
+                return Err(format!(
+                    "duplicate header {canon:?} in x86 intrinsic splice directive"
+                ));
+            }
+            headers.push(canon);
+        }
+        found = Some(TrustedX86IntrinSplice {
+            byte_start: line_start,
+            byte_end: line_end,
+            headers,
+        });
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -2885,6 +3648,7 @@ mod tests {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         }
     }
 
@@ -3082,6 +3846,124 @@ mod tests {
         let mut del_out = base_valid_execute_c_request();
         del_out.output_rel_path = "bad\x7f.o".to_string();
         assert!(validate_execute_c_request(&del_out).is_err());
+    }
+
+    #[test]
+    fn validate_execute_c_request_msvc_accepts_safe_flags_and_rejects_paths_objc_and_bad_msc_ver() {
+        let msvc_base = crate::proto::ExecuteCRequest {
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            deployment_target: String::new(),
+            language: "c++".to_string(),
+            compile_flags: vec![
+                "/O2".to_string(),
+                "-MD".to_string(),
+                "/Z7".to_string(),
+                "/EHsc".to_string(),
+                "/W4".to_string(),
+                "/wd4100".to_string(),
+                "/we4996".to_string(),
+                "/w14244".to_string(),
+                "/std:c++20".to_string(),
+                "/arch:AVX2".to_string(),
+                "/fp:precise".to_string(),
+                "/guard:cf".to_string(),
+                "/volatile:ms".to_string(),
+                "/diagnostics:caret".to_string(),
+                "/Zc:__cplusplus".to_string(),
+                "/Zc:wchar_t-".to_string(),
+                "/utf-8".to_string(),
+                "/permissive-".to_string(),
+                "/Brepro".to_string(),
+                "/bigobj".to_string(),
+                "/nologo".to_string(),
+            ],
+            output_rel_path: "sqlite3.obj".to_string(),
+            msvc_compat_version: "19.44.35207".to_string(),
+            ..base_valid_execute_c_request()
+        };
+        assert_eq!(validate_execute_c_request(&msvc_base), Ok(()));
+
+        let mut msvc_c_two_part = msvc_base.clone();
+        msvc_c_two_part.language = "c".to_string();
+        msvc_c_two_part.compile_flags = vec!["/O2".to_string(), "/std:c17".to_string()];
+        msvc_c_two_part.msvc_compat_version = "19.44".to_string();
+        assert_eq!(validate_execute_c_request(&msvc_c_two_part), Ok(()));
+
+        // Rejects objective-c / objective-c++ on MSVC targets.
+        for bad_lang in ["objective-c", "objective-c++"] {
+            let mut req = msvc_base.clone();
+            req.language = bad_lang.to_string();
+            assert!(
+                validate_execute_c_request(&req).is_err(),
+                "expected MSVC rejection for {bad_lang}"
+            );
+        }
+
+        // Rejects empty, malformed, leading-zero, or <19 msvc_compat_version on MSVC.
+        for bad_ver in ["", "19", "18.99", "19.04", "019.44", "19.44.1.2", "+19.44", "19.44."] {
+            let mut req = msvc_base.clone();
+            req.msvc_compat_version = bad_ver.to_string();
+            assert!(
+                validate_execute_c_request(&req).is_err(),
+                "expected rejection for msvc_compat_version {bad_ver:?}"
+            );
+        }
+        // Rejects non-empty msvc_compat_version on Linux/macOS targets.
+        let mut unix_with_msvc_ver = base_valid_execute_c_request();
+        unix_with_msvc_ver.msvc_compat_version = "19.44".to_string();
+        assert!(validate_execute_c_request(&unix_with_msvc_ver).is_err());
+
+        // Rejects forbidden MSVC flags, wrong-case flags, paths, and Unix flags on MSVC.
+        let forbidden_msvc_flags = [
+            "/TC",
+            "/TP",
+            "/Gt",
+            "/Qspectre",
+            "/Qpar",
+            "/MP",
+            "/await",
+            "/I/usr/include",
+            "/FIheader.h",
+            "/Foout.obj",
+            "/Fdout.pdb",
+            "/Feout.exe",
+            "/Faout.asm",
+            "/Fpout.pch",
+            "/Yc",
+            "/Yu",
+            "/Zi",
+            "/ZI",
+            "/GL",
+            "/clang:-O3",
+            "-Xclang",
+            "/imsvc/inc",
+            "/showIncludes",
+            "/FR",
+            "/Fr",
+            "/arch:avx2",
+            "/arch:SSE2",
+            "/std:C11",
+            "/std:c23",
+            "/std:c++23",
+            "//O2",
+            "/O2/bad",
+            "/wd",
+            "/wd1234567",
+            "/wdabc",
+            "@args.rsp",
+            "positional.c",
+            "-fPIC",
+            "/W4\\evil",
+            "/W4..evil",
+        ];
+        for bad in forbidden_msvc_flags {
+            let mut req = msvc_base.clone();
+            req.compile_flags = vec![bad.to_string()];
+            assert!(
+                validate_execute_c_request(&req).is_err(),
+                "expected MSVC rejection for flag {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -3745,7 +4627,8 @@ mod tests {
         let err_wire_total = validate_execute_request_args_and_env(&req_wire_total).unwrap_err();
         assert!(err_wire_total.contains("total wire bytes"), "{err_wire_total}");
 
-        // 11. ExecuteCRequest rejects zstd wire bloat on inline_preprocessed before cloning.
+        // 11. ExecuteCRequest rejects zstd wire bloat on inline_preprocessed before cloning,
+        //     accepts 512 KiB compressible zstd (wire <= 256 KiB), and rejects raw > 1 MiB.
         let c_req = crate::proto::ExecuteCRequest {
             protocol_version: crate::proto::PROTOCOL_VERSION,
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -3756,15 +4639,48 @@ mod tests {
             output_rel_path: "foo.o".to_string(),
             deployment_target: String::new(),
             inline_preprocessed: Some(InlineBlob {
-                digest: small_digest,
-                data: vec![0u8; MAX_INLINE_INPUT_FILE_BYTES + 1],
+                digest: small_digest.clone(),
+                data: vec![0u8; MAX_INLINE_C_PREPROCESSED_WIRE_BYTES + 1],
                 is_zstd: true,
                 raw_len: 16,
             }),
             ..Default::default()
         };
         let err_c = validate_execute_c_request(&c_req).unwrap_err();
-        assert!(err_c.contains("wire size"), "{err_c}");
+        assert!(
+            err_c.contains("MAX_INLINE_C_PREPROCESSED_WIRE_BYTES"),
+            "{err_c}"
+        );
+
+        let compressible_512k = vec![b'A'; 512 * 1024];
+        let compressible_512k_digest = blake3::hash(&compressible_512k).to_hex().to_string();
+        let compressible_512k_blob =
+            encode_inline_blob(compressible_512k_digest.clone(), compressible_512k.clone());
+        assert!(compressible_512k_blob.is_zstd);
+        assert!(compressible_512k_blob.data.len() <= MAX_INLINE_C_PREPROCESSED_WIRE_BYTES);
+        let c_req_512k = crate::proto::ExecuteCRequest {
+            preprocessed_digest: compressible_512k_digest,
+            preprocessed_size_bytes: compressible_512k.len() as u64,
+            inline_preprocessed: Some(compressible_512k_blob),
+            ..c_req.clone()
+        };
+        validate_execute_c_request(&c_req_512k).unwrap();
+
+        let over_raw = vec![b'B'; MAX_INLINE_C_PREPROCESSED_RAW_BYTES + 1];
+        let over_raw_digest = blake3::hash(&over_raw).to_hex().to_string();
+        let over_raw_blob = encode_inline_blob(over_raw_digest.clone(), over_raw.clone());
+        assert!(over_raw_blob.data.len() <= MAX_INLINE_C_PREPROCESSED_WIRE_BYTES);
+        let c_req_over_raw = crate::proto::ExecuteCRequest {
+            preprocessed_digest: over_raw_digest,
+            preprocessed_size_bytes: over_raw.len() as u64,
+            inline_preprocessed: Some(over_raw_blob),
+            ..c_req
+        };
+        let err_over_raw_c = validate_execute_c_request(&c_req_over_raw).unwrap_err();
+        assert!(
+            err_over_raw_c.contains("MAX_INLINE_C_PREPROCESSED_RAW_BYTES"),
+            "{err_over_raw_c}"
+        );
     }
 
     #[test]
@@ -4167,5 +5083,641 @@ mod tests {
             err.contains("-C link-args is not allowed when link_mode is LINK_MODE_SELF_CONTAINED"),
             "unexpected error for link-args: {err}"
         );
+    }
+
+    #[test]
+    fn msvc_link_arg_validator_allows_safe_flags_and_rejects_paths_rsp_and_forbidden_flags() {
+        let mut msvc_req = req_with_args(
+            &[
+                "--crate-name",
+                "win_app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "link-arg=/NOLOGO",
+                "-C",
+                "link-arg=-dll",
+                "-C",
+                "link-arg=/DEBUG:GHASH",
+                "-C",
+                "link-arg=/OPT:REF,NOICF",
+                "-C",
+                "link-arg=/INCREMENTAL:NO",
+                "-C",
+                "link-arg=/SUBSYSTEM:CONSOLE,6.01",
+                "-C",
+                "link-arg=/STACK:8388608",
+                "-C",
+                "link-arg=/HEAP:0x100000,0x1000",
+                "-C",
+                "link-arg=/ENTRY:_WinMain@16",
+                "-C",
+                "link-arg=/MACHINE:X64",
+                "-C",
+                "link-arg=/GUARD:CF",
+                "-C",
+                "link-arg=/MANIFEST:EMBED,ID=1",
+                "-C",
+                "link-arg=/NODEFAULTLIB:libcmt.lib",
+                "-C",
+                "link-arg=/DEFAULTLIB:kernel32.lib",
+                "-C",
+                "link-arg=/EXPORT:foo=@1",
+                "-C",
+                "link-arg=/PDBALTPATH:%_PDB%",
+                "-C",
+                "link-arg=/IGNORE:4099,4217",
+                "-C",
+                "link-arg=/ALIGN:0x1000",
+                "-C",
+                "link-arg=/VERSION:1.2",
+                "-C",
+                "link-args=/DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /LARGEADDRESSAWARE /CETCOMPAT /RELEASE /BREPRO /WX:NO",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::ClientVirtualSysroot,
+        );
+        msvc_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+        assert_eq!(validate_execute_request_args_and_env(&msvc_req), Ok(()));
+
+        let bad_tokens = [
+            "/STACK:+1024",
+            "/STACK:-1024",
+            "/DEBUG:",
+            "/OPT:",
+            "/OPT:REF,",
+            "@evil.rsp",
+            "foo.lib",
+            "/LIBPATH:C:/sdk",
+            "/LIBPATH:/__shardc__/sysroot",
+            "/OUT:evil.exe",
+            "/IMPLIB:evil.lib",
+            "/PDB:evil.pdb",
+            "/DEF:evil.def",
+            "/NATVIS:foo.natvis",
+            "/WHOLEARCHIVE:foo.lib",
+            "/LTCG",
+            "/MANIFESTINPUT:app.manifest",
+            "/MANIFESTFILE:app.manifest",
+            "/VFSOVERLAY:/tmp/vfs.json",
+            "/WINMD",
+            "/WINMDFILE:foo.winmd",
+            "/DELAYLOAD:foo.dll",
+            "/STUB:stub.exe",
+            "/ENTRY:foo/bar",
+            "/EXPORT:foo\\bar",
+            "/DEFAULTLIB:../evil.lib",
+            "/PDBALTPATH:C:/secret.pdb",
+            "/MACHINE:ARM64",
+            "/SUBSYSTEM:CONSOLE,6.",
+        ];
+        for bad in bad_tokens {
+            let mut validator = MsvcLinkArgValidator::default();
+            assert!(
+                validator.push_token(bad).is_err(),
+                "expected MsvcLinkArgValidator rejection for {bad:?}"
+            );
+            let mut req = req_with_args(
+                &["-C", &format!("link-arg={bad}"), "/__shardc__/src/main.rs"],
+                LinkMode::ClientVirtualSysroot,
+            );
+            req.target_triple = "x86_64-pc-windows-msvc".to_string();
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected execute request rejection for MSVC link-arg {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_ws_extra_manifest_accepts_valid_and_rejects_invalid_and_collisions() {
+        let mk_entry = |path: &str| InputFile {
+            canonical_path: path.to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        };
+
+        let mut valid_req = base_valid_request();
+        valid_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws/src/cmd".to_string(),
+        }];
+        valid_req.input_manifest = vec![mk_entry("ws_extra/README.md"), mk_entry("ws_extra/docs/a.md")];
+        assert_eq!(validate_execute_request_args_and_env(&valid_req), Ok(()));
+
+        // Rejects real_ws_manifest_root non-empty (even with ws_manifest/Cargo.toml + real CARGO_MANIFEST_DIR).
+        let mut with_real_ws = valid_req.clone();
+        with_real_ws.real_ws_manifest_root = "/home/dev/ws".to_string();
+        with_real_ws.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/home/dev/ws/src/cmd".to_string(),
+        }];
+        with_real_ws.input_manifest.push(mk_entry("ws_manifest/Cargo.toml"));
+        assert!(validate_execute_request_args_and_env(&with_real_ws).is_err());
+
+        // Rejects missing canonical workspace CARGO_MANIFEST_DIR.
+        let mut missing_ws_env = valid_req.clone();
+        missing_ws_env.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/src".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&missing_ws_env).is_err());
+
+        // Rejects root workspace CARGO_MANIFEST_DIR=/__shardc__/ws (empty ws_rel).
+        let mut empty_ws_rel = valid_req.clone();
+        empty_ws_rel.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&empty_ws_rel).is_err());
+
+        // Rejects non-regular kinds (Symlink and TreeBundle).
+        for kind in [InputKind::Symlink as i32, InputKind::TreeBundle as i32] {
+            let mut req = valid_req.clone();
+            req.input_manifest = vec![InputFile {
+                kind,
+                ..mk_entry("ws_extra/README.md")
+            }];
+            assert!(validate_execute_request_args_and_env(&req).is_err());
+        }
+
+        // Rejects is_executable = true.
+        let mut exec_req = valid_req.clone();
+        exec_req.input_manifest = vec![InputFile {
+            is_executable: true,
+            ..mk_entry("ws_extra/README.md")
+        }];
+        assert!(validate_execute_request_args_and_env(&exec_req).is_err());
+
+        // Rejects non-empty symlink_target.
+        let mut sym_target_req = valid_req.clone();
+        sym_target_req.input_manifest = vec![InputFile {
+            symlink_target: "../target".to_string(),
+            ..mk_entry("ws_extra/README.md")
+        }];
+        assert!(validate_execute_request_args_and_env(&sym_target_req).is_err());
+
+        // Rejects duplicate path.
+        let mut dup_req = valid_req.clone();
+        dup_req.input_manifest = vec![mk_entry("ws_extra/README.md"), mk_entry("ws_extra/README.md")];
+        assert!(validate_execute_request_args_and_env(&dup_req).is_err());
+
+        // Rejects > MAX_WS_EXTRA_FILES.
+        let mut too_many_req = valid_req.clone();
+        too_many_req.input_manifest = (0..=crate::action_key::MAX_WS_EXTRA_FILES)
+            .map(|i| mk_entry(&format!("ws_extra/f_{i}.txt")))
+            .collect();
+        assert!(validate_execute_request_args_and_env(&too_many_req).is_err());
+
+        // Rejects collision with ws_rel and Cargo.toml and invalid ws_extra paths.
+        for bad_path in [
+            "ws_extra",
+            "ws_extra/",
+            "ws_extra/src",
+            "ws_extra/src/cmd",
+            "ws_extra/src/cmd/x",
+            "ws_extra/Cargo.toml",
+            "ws_extra/Cargo.toml/x",
+            "ws_extra/../README.md",
+        ] {
+            let mut req = valid_req.clone();
+            req.input_manifest = vec![mk_entry(bad_path)];
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for {bad_path:?}"
+            );
+        }
+
+        // Rejects non-adjacent file/dir prefix collision ("a", "a-b", "a/c").
+        let mut collision_req = valid_req.clone();
+        collision_req.input_manifest = vec![
+            mk_entry("ws_extra/a"),
+            mk_entry("ws_extra/a-b"),
+            mk_entry("ws_extra/a/c"),
+        ];
+        assert!(validate_execute_request_args_and_env(&collision_req).is_err());
+    }
+
+    #[test]
+    fn linker_plugin_lto_link_validation_matrix() {
+        // Accepted: Linux glibc ClientVirtualSysroot bin / --test / cdylib with -C linker-plugin-lto
+        for (label, args) in [
+            (
+                "bin",
+                &[
+                    "--crate-name",
+                    "app",
+                    "--crate-type",
+                    "bin",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "linker-plugin-lto",
+                    "/__shardc__/src/main.rs",
+                ][..],
+            ),
+            (
+                "test",
+                &[
+                    "--crate-name",
+                    "app_test",
+                    "--test",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "linker-plugin-lto=yes",
+                    "/__shardc__/src/lib.rs",
+                ][..],
+            ),
+            (
+                "cdylib",
+                &[
+                    "--crate-name",
+                    "plugin",
+                    "--crate-type",
+                    "cdylib",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-Clinker-plugin-lto=true",
+                    "/__shardc__/src/lib.rs",
+                ][..],
+            ),
+        ] {
+            let req = req_with_args(args, LinkMode::ClientVirtualSysroot);
+            assert_eq!(
+                validate_execute_request_args_and_env(&req),
+                Ok(()),
+                "expected Linux glibc ClientVirtualSysroot {label} to be accepted"
+            );
+        }
+
+        // Accepted: LinkMode::None .rlib with boolean -C linker-plugin-lto
+        let rlib_req = req_with_args(
+            &[
+                "--crate-name",
+                "mylib",
+                "--crate-type",
+                "rlib",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "linker-plugin-lto",
+                "/__shardc__/src/lib.rs",
+            ],
+            LinkMode::None,
+        );
+        assert_eq!(validate_execute_request_args_and_env(&rlib_req), Ok(()));
+
+        // Rejected: WorkerNativeLibc
+        let native_req = req_with_args(
+            &[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "linker-plugin-lto",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::WorkerNativeLibc,
+        );
+        assert!(validate_execute_request_args_and_env(&native_req).is_err());
+
+        // Rejected: SelfContained (even on wasm32)
+        let mut self_contained_req = req_with_args(
+            &[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "linker-plugin-lto",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::SelfContained,
+        );
+        self_contained_req.target_triple = "wasm32-unknown-unknown".to_string();
+        assert!(validate_execute_request_args_and_env(&self_contained_req).is_err());
+
+        // Rejected: DriverKind::RustdocTest
+        let mut rustdoc_req = req_with_args(
+            &[
+                "--crate-name",
+                "doctest",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "linker-plugin-lto",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::ClientVirtualSysroot,
+        );
+        rustdoc_req.driver_kind = DriverKind::RustdocTest as i32;
+        assert!(validate_execute_request_args_and_env(&rustdoc_req).is_err());
+
+        // Rejected: proc-macro under ClientVirtualSysroot
+        let proc_macro_req = req_with_args(
+            &[
+                "--crate-name",
+                "my_macro",
+                "--crate-type",
+                "proc-macro",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "linker-plugin-lto",
+                "/__shardc__/src/lib.rs",
+            ],
+            LinkMode::ClientVirtualSysroot,
+        );
+        assert!(validate_execute_request_args_and_env(&proc_macro_req).is_err());
+
+        // Rejected: Darwin, Windows MSVC, musl, and wasm32 under ClientVirtualSysroot
+        for target in [
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "x86_64-unknown-linux-musl",
+            "wasm32-unknown-unknown",
+        ] {
+            let mut req = req_with_args(
+                &[
+                    "--crate-name",
+                    "app",
+                    "--crate-type",
+                    "bin",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "linker-plugin-lto",
+                    "/__shardc__/src/main.rs",
+                ],
+                LinkMode::ClientVirtualSysroot,
+            );
+            req.target_triple = target.to_string();
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for target {target}"
+            );
+        }
+
+        // Rejected: path-valued -C linker-plugin-lto=/tmp/p.so (both None and ClientVirtualSysroot)
+        for mode in [LinkMode::None, LinkMode::ClientVirtualSysroot] {
+            let bad_path_req = req_with_args(
+                &[
+                    "--crate-name",
+                    "mylib",
+                    "--crate-type",
+                    "lib",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "linker-plugin-lto=/tmp/p.so",
+                    "/__shardc__/src/lib.rs",
+                ],
+                mode,
+            );
+            assert!(
+                validate_execute_request_args_and_env(&bad_path_req).is_err(),
+                "expected path-valued linker-plugin-lto rejection for {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transparent_dtlto_validation_matrix() {
+        let make_dtlto_req = |args: &[&str], link_mode: LinkMode| {
+            let mut req = req_with_args(args, link_mode);
+            req.thinlto_mode = ThinLtoMode::TransparentDtlto as i32;
+            req
+        };
+
+        // Valid bin and --test requests for supported Linux targets.
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let mut bin_req = make_dtlto_req(
+                &[
+                    "--crate-name",
+                    "app",
+                    "--crate-type",
+                    "bin",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "lto=thin",
+                    "/__shardc__/src/main.rs",
+                ],
+                LinkMode::ClientVirtualSysroot,
+            );
+            bin_req.target_triple = target.to_string();
+            assert!(
+                validate_execute_request_args_and_env(&bin_req).is_ok(),
+                "expected valid bin request for {target}"
+            );
+
+            let mut test_req = make_dtlto_req(
+                &[
+                    "--crate-name",
+                    "app_test",
+                    "--test",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-Clto=thin",
+                    "/__shardc__/src/lib.rs",
+                ],
+                LinkMode::ClientVirtualSysroot,
+            );
+            test_req.target_triple = target.to_string();
+            assert!(
+                validate_execute_request_args_and_env(&test_req).is_ok(),
+                "expected valid --test request for {target}"
+            );
+        }
+
+        // Reject unsupported crate types & emits.
+        for bad_flags in [
+            vec!["--crate-type", "cdylib", "-C", "lto=thin"],
+            vec!["--crate-type", "proc-macro", "-C", "lto=thin"],
+            vec!["--crate-type", "rlib", "-C", "lto=thin"],
+            vec!["--crate-type", "lib", "-C", "lto=thin"],
+            vec!["--crate-type", "bin,rlib", "-C", "lto=thin"],
+            vec!["--crate-type", "bin", "--emit=obj", "-C", "lto=thin"],
+            vec!["--crate-type", "bin", "--emit=metadata", "-C", "lto=thin"],
+            vec!["--crate-type", "bin", "-C", "lto=fat"],
+            vec!["--crate-type", "bin", "-C", "lto=thin", "-C", "lto"],
+            vec![
+                "--crate-type",
+                "bin",
+                "-C",
+                "lto=thin",
+                "-C",
+                "instrument-coverage",
+            ],
+            vec![
+                "--crate-type",
+                "bin",
+                "-C",
+                "lto=thin",
+                "-Z",
+                "codegen-backend=cranelift",
+            ],
+        ] {
+            let mut full = vec!["--crate-name", "app", "--out-dir", "/__shardc__/emit"];
+            full.extend(bad_flags.iter().copied());
+            full.push("/__shardc__/src/main.rs");
+            let req = make_dtlto_req(&full, LinkMode::ClientVirtualSysroot);
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for args {bad_flags:?}"
+            );
+        }
+
+        // Reject WorkerNativeLibc.
+        let native_req = make_dtlto_req(
+            &[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "lto=thin",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::WorkerNativeLibc,
+        );
+        assert!(validate_execute_request_args_and_env(&native_req).is_err());
+
+        // ScopedRlibDtlto: accepts stripped -C embed-bitcode=no bin on ClientVirtualSysroot,
+        // rejects proc-macro or -C linker-plugin-lto still present.
+        let mut scoped_ok = make_dtlto_req(
+            &[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "embed-bitcode=no",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::ClientVirtualSysroot,
+        );
+        scoped_ok.thinlto_mode = ThinLtoMode::ScopedRlibDtlto as i32;
+        assert!(validate_execute_request_args_and_env(&scoped_ok).is_ok());
+
+        let mut scoped_lplto = scoped_ok.clone();
+        scoped_lplto.normalized_args.extend([
+            "-C".to_string(),
+            "linker-plugin-lto".to_string(),
+        ]);
+        assert!(validate_execute_request_args_and_env(&scoped_lplto).is_err());
+
+        let mut scoped_pm = scoped_ok.clone();
+        scoped_pm.normalized_args[3] = "proc-macro".to_string();
+        assert!(validate_execute_request_args_and_env(&scoped_pm).is_err());
+
+        // Reject unsupported target triple.
+        for bad_target in ["aarch64-apple-darwin", "x86_64-unknown-linux-musl"] {
+            let mut bad_target_req = make_dtlto_req(
+                &[
+                    "--crate-name",
+                    "app",
+                    "--crate-type",
+                    "bin",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "lto=thin",
+                    "/__shardc__/src/main.rs",
+                ],
+                LinkMode::ClientVirtualSysroot,
+            );
+            bad_target_req.target_triple = bad_target.to_string();
+            assert!(
+                validate_execute_request_args_and_env(&bad_target_req).is_err(),
+                "expected rejection for target {bad_target}"
+            );
+        }
+
+        // Reject unknown ThinLtoMode enum value.
+        let mut unknown_mode_req = base_valid_request();
+        unknown_mode_req.thinlto_mode = 99;
+        assert!(validate_execute_request_args_and_env(&unknown_mode_req).is_err());
+    }
+
+    #[test]
+    fn find_trusted_x86_intrin_splice_directive_validates_single_allowlisted_line() {
+        // (a) No directive -> Ok(None)
+        let plain = b"# 1 \"src/foo.c\"\nint main(void) { return 0; }\n";
+        assert_eq!(
+            find_trusted_x86_intrin_splice_directive("x86_64-unknown-linux-gnu", "c", plain),
+            Ok(None)
+        );
+
+        // (b) Single valid directive for x86_64 C and C++ -> Ok(Some(...)) with exact byte range
+        let prefix = b"# 1 \"src/simd.c\"\n";
+        let dir_line = b"/* shardc:splice-x86-intrin:v1 emmintrin.h,immintrin.h */";
+        let suffix = b"\nint f(void) { return 0; }\n";
+        let mut valid = Vec::new();
+        valid.extend_from_slice(prefix);
+        valid.extend_from_slice(dir_line);
+        valid.extend_from_slice(suffix);
+
+        for lang in ["c", "c++"] {
+            let parsed = find_trusted_x86_intrin_splice_directive(
+                "x86_64-unknown-linux-gnu",
+                lang,
+                &valid,
+            )
+            .expect("valid directive must parse")
+            .expect("directive must be detected");
+            assert_eq!(parsed.byte_start, prefix.len());
+            assert_eq!(parsed.byte_end, prefix.len() + dir_line.len());
+            assert_eq!(&valid[parsed.byte_start..parsed.byte_end], dir_line);
+            assert_eq!(parsed.headers, vec!["emmintrin.h", "immintrin.h"]);
+        }
+
+        // (c) Wrong target or language -> Err
+        for (target, lang) in [
+            ("aarch64-unknown-linux-gnu", "c"),
+            ("aarch64-apple-darwin", "c"),
+            ("x86_64-unknown-linux-gnu", "objective-c"),
+            ("x86_64-unknown-linux-gnu", "objective-c++"),
+        ] {
+            assert!(
+                find_trusted_x86_intrin_splice_directive(target, lang, &valid).is_err(),
+                "expected Err for target={target} lang={lang}"
+            );
+        }
+
+        // (d) Disallowed header, path traversal, empty list, duplicate header, duplicate directive, trailing tokens -> Err
+        let bad_inputs: &[&[u8]] = &[
+            b"/* shardc:splice-x86-intrin:v1 stdlib.h */\n",
+            b"/* shardc:splice-x86-intrin:v1 /etc/passwd */\n",
+            b"/* shardc:splice-x86-intrin:v1 */\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h,emmintrin.h */\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h */\nint x;\n/* shardc:splice-x86-intrin:v1 smmintrin.h */\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h */ extra\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h\n",
+        ];
+        for bad in bad_inputs {
+            assert!(
+                find_trusted_x86_intrin_splice_directive("x86_64-unknown-linux-gnu", "c", bad)
+                    .is_err(),
+                "expected Err for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 }

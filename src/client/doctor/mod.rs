@@ -30,16 +30,18 @@ use crate::proto::{
     GetUsageRequest, MAX_GRPC_MESSAGE_BYTES, TokenRole, ToolchainInfo, WhoAmIRequest,
 };
 use crate::transport::{is_https_url, load_auth_token_file};
-use crate::worker::toolchain::{detect_glibc_version, probe_native_linker_available};
+use crate::toolchain::{detect_glibc_version, probe_native_linker_available};
 
 pub use model::*;
 use remediate::{
     FIX_CARGO_SHIM_REPAIR, FIX_CHECK_COORDINATOR, FIX_CONFIG, FIX_DAEMON_RESTART,
     FIX_DAEMON_RESTART_FORCE, FIX_DAEMON_SOCKET_DIR, FIX_GLOBAL_CARGO_CONFIG,
     FIX_INSTALL_OR_REINSTALL, FIX_LOGIN_OR_CONFIGURE, FIX_REAUTH_LOGIN,
-    FIX_SELF_HOST_COORDINATOR, FIX_TOKEN_PERMISSIONS, FIX_UNSET_DISABLE,
-    FIX_UNSET_RUSTC_WRAPPER, FIX_UPGRADE_ACCOUNT, RemediationCollector, RemediationContext,
+    FIX_SELF_HOST_COORDINATOR, FIX_UNSET_DISABLE, FIX_UNSET_RUSTC_WRAPPER,
+    FIX_UPGRADE_ACCOUNT, RemediationCollector, RemediationContext,
 };
+#[cfg(unix)]
+use remediate::FIX_TOKEN_PERMISSIONS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShimEntryKind {
@@ -111,10 +113,10 @@ fn value_mentions_competing_wrapper(value: &str) -> bool {
         return false;
     };
     let p = Path::new(tok);
-    let name_matches = p
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| matches!(n, "kache" | "kache.exe" | "sccache" | "sccache.exe"));
+    let name_matches = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        let stem = crate::platform::strip_exe_suffix(n);
+        stem.eq_ignore_ascii_case("kache") || stem.eq_ignore_ascii_case("sccache")
+    });
     name_matches || path_is_kache_shim(p)
 }
 
@@ -122,7 +124,7 @@ fn is_shardc_wrapper_value(val: &str) -> bool {
     Path::new(val.trim())
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "shardc" || n == "shardc.exe")
+        .is_some_and(|n| crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc"))
 }
 
 /// Pure evaluator (zero filesystem/env I/O) for unit testing and reuse by both
@@ -386,11 +388,20 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
     }
 }
 
+fn paths_equal_for_platform(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
 fn classify_shim_entry(shim_dir: Option<&Path>, current_exe_canon: Option<&Path>) -> ShimEntryKind {
     let Some(dir) = shim_dir else {
         return ShimEntryKind::Missing;
     };
-    let shim_path = dir.join("cargo");
+    let shim_path = dir.join(crate::platform::exe_name("cargo"));
     match std::fs::symlink_metadata(&shim_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ShimEntryKind::Missing,
         Err(_) => ShimEntryKind::BrokenSymlink,
@@ -399,14 +410,50 @@ fn classify_shim_entry(shim_dir: Option<&Path>, current_exe_canon: Option<&Path>
                 if std::fs::metadata(&shim_path).is_err() || !is_executable_file(&shim_path) {
                     return ShimEntryKind::BrokenSymlink;
                 }
-                let target_canon = std::fs::canonicalize(&shim_path).ok();
-                if current_exe_canon.is_some() && target_canon.as_deref() == current_exe_canon {
-                    ShimEntryKind::HealthySymlink
-                } else {
-                    ShimEntryKind::StaleSymlink
+                let target_canon = crate::platform::canonicalize_clean(&shim_path).ok();
+                let matches_canon =
+                    current_exe_canon.is_some() && target_canon.as_deref() == current_exe_canon;
+                #[cfg(unix)]
+                {
+                    if matches_canon {
+                        ShimEntryKind::HealthySymlink
+                    } else {
+                        ShimEntryKind::StaleSymlink
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    if matches_canon
+                        || current_exe_canon.is_some_and(|exe| {
+                            crate::platform::files_match_by_identity_or_hash(&shim_path, exe)
+                        })
+                    {
+                        ShimEntryKind::HealthySymlink
+                    } else {
+                        ShimEntryKind::StaleSymlink
+                    }
                 }
             } else {
-                ShimEntryKind::RegularFile
+                #[cfg(unix)]
+                {
+                    ShimEntryKind::RegularFile
+                }
+                #[cfg(not(unix))]
+                {
+                    if meta.file_type().is_file() {
+                        if current_exe_canon.is_some_and(|exe| {
+                            crate::platform::files_match_by_identity_or_hash(&shim_path, exe)
+                        }) {
+                            ShimEntryKind::HealthySymlink
+                        } else if crate::platform::is_likely_shardc_binary(&shim_path) {
+                            ShimEntryKind::StaleSymlink
+                        } else {
+                            ShimEntryKind::RegularFile
+                        }
+                    } else {
+                        ShimEntryKind::RegularFile
+                    }
+                }
             }
         }
     }
@@ -417,7 +464,7 @@ fn path_contains_dir(cwd: &Path, path_env: Option<&std::ffi::OsStr>, target_dir:
         return false;
     };
     let target_lex = crate::client::classify::lexical_normalize(target_dir);
-    let target_canon = std::fs::canonicalize(target_dir).ok();
+    let target_canon = crate::platform::canonicalize_clean(target_dir).ok();
     for dir in std::env::split_paths(pv) {
         let abs = if dir.as_os_str().is_empty() {
             cwd.to_path_buf()
@@ -427,11 +474,13 @@ fn path_contains_dir(cwd: &Path, path_env: Option<&std::ffi::OsStr>, target_dir:
             dir
         };
         let lex = crate::client::classify::lexical_normalize(&abs);
-        if lex == target_lex {
+        if paths_equal_for_platform(&lex, &target_lex) {
             return true;
         }
-        if let (Some(tc), Some(ec)) = (target_canon.as_ref(), std::fs::canonicalize(&abs).ok())
-            && tc == &ec
+        if let (Some(tc), Some(ec)) = (
+            target_canon.as_ref(),
+            crate::platform::canonicalize_clean(&abs).ok(),
+        ) && paths_equal_for_platform(tc, &ec)
         {
             return true;
         }
@@ -454,7 +503,7 @@ pub(crate) fn inspect_agent_env(
     let current_exe = std::env::current_exe().ok();
     let current_exe_canon = current_exe
         .as_ref()
-        .and_then(|p| std::fs::canonicalize(p).ok());
+        .and_then(|p| crate::platform::canonicalize_clean(p).ok());
 
     let shim_dir = Config::resolved_shim_dir_with_env(&|k| std::env::var(k).ok()).map(|dir| {
         if dir.is_relative() {
@@ -471,11 +520,17 @@ pub(crate) fn inspect_agent_env(
     let shim_dir_path = shim_dir.as_ref().map(|p| p.display().to_string());
 
     let first_cargo = first_executable_cargo_on_path(&cwd, path_env.as_deref());
-    let first_cargo_matches_self = first_cargo
-        .as_ref()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .zip(current_exe_canon.as_ref())
-        .is_some_and(|(a, b)| &a == b);
+    let first_cargo_matches_self = first_cargo.as_deref().is_some_and(|p| {
+        let canon_match = crate::platform::canonicalize_clean(p)
+            .ok()
+            .zip(current_exe_canon.as_deref())
+            .is_some_and(|(a, b)| a == b);
+        canon_match
+            || (cfg!(not(unix))
+                && current_exe_canon.as_deref().is_some_and(|exe| {
+                    crate::platform::files_match_by_identity_or_hash(p, exe)
+                }))
+    });
     let first_cargo_path = first_cargo.as_ref().map(|p| p.display().to_string());
 
     let client_disabled = loaded_config.map(|c| c.client.disable).unwrap_or_else(|| {
@@ -512,14 +567,18 @@ pub(crate) fn inspect_agent_env(
             let name_matches = p
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "shardc" || n == "shardc.exe");
-            let canon_matches = current_exe_canon.as_ref().is_some_and(|exe| {
+                .is_some_and(|n| {
+                    crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc")
+                });
+            let canon_matches = current_exe_canon.as_deref().is_some_and(|exe| {
                 let resolved = if p.is_relative() {
                     cwd.join(p)
                 } else {
                     p.to_path_buf()
                 };
-                std::fs::canonicalize(&resolved).ok().as_ref() == Some(exe)
+                crate::platform::canonicalize_clean(&resolved).ok().as_deref() == Some(exe)
+                    || (cfg!(not(unix))
+                        && crate::platform::files_match_by_identity_or_hash(&resolved, exe))
             });
             if name_matches || canon_matches {
                 raw_rustc_wrapper_vars.push((key.to_string(), trimmed.to_string()));
@@ -565,6 +624,11 @@ pub(crate) fn inspect_global_cargo_config_with_env(
             env("HOME")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    env("USERPROFILE")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
                 .map(|h| PathBuf::from(h).join(".cargo"))
         });
 
@@ -712,6 +776,11 @@ fn first_executable_on_path(
     bin_name: &str,
 ) -> Option<PathBuf> {
     let pv = path_env.filter(|s| !s.is_empty())?;
+    let file_name = if crate::platform::strip_exe_suffix(bin_name).len() == bin_name.len() {
+        crate::platform::exe_name(bin_name)
+    } else {
+        bin_name.to_string()
+    };
     for dir in std::env::split_paths(pv) {
         let base = if dir.as_os_str().is_empty() {
             cwd.to_path_buf()
@@ -720,7 +789,7 @@ fn first_executable_on_path(
         } else {
             dir
         };
-        let cand = crate::client::classify::lexical_normalize(&base.join(bin_name));
+        let cand = crate::client::classify::lexical_normalize(&base.join(&file_name));
         if is_executable_file(&cand) {
             return Some(cand);
         }
@@ -2527,7 +2596,7 @@ async fn collect_doctor_report_with_env(
             fix_id: None,
         },
         Ok(exe) => {
-            let exe_canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+            let exe_canon = crate::platform::canonicalize_clean(&exe).unwrap_or(exe);
             let exe_display = exe_canon.display().to_string();
             match first_executable_on_path(&cwd, path_env.as_deref(), "shardc") {
                 None => DoctorCheckV2 {
@@ -2540,8 +2609,14 @@ async fn collect_doctor_report_with_env(
                     fix_id: None,
                 },
                 Some(first) => {
-                    let first_canon = std::fs::canonicalize(&first).unwrap_or_else(|_| first.clone());
-                    if first_canon == exe_canon {
+                    let first_canon = crate::platform::canonicalize_clean(&first)
+                        .unwrap_or_else(|_| first.clone());
+                    let matches_self = first_canon == exe_canon
+                        || (cfg!(not(unix))
+                            && crate::platform::files_match_by_identity_or_hash(
+                                &first, &exe_canon,
+                            ));
+                    if matches_self {
                         DoctorCheckV2 {
                             id: "setup.binary".to_string(),
                             label: "Binary".to_string(),
@@ -2938,7 +3013,7 @@ pub async fn run_doctor(
             shim_dir: Config::default_shim_dir(),
             self_exe: std::env::current_exe()
                 .ok()
-                .map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
+                .map(|p| crate::platform::canonicalize_clean(&p).unwrap_or(p)),
         };
         let fixes = fix::apply_safe_fixes(&report, &ctx).await;
         report = collect_doctor_report(cli_config_path, &opts).await;
@@ -3473,8 +3548,11 @@ HOST_CC = "musl-gcc"
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: darwin_lld,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let mk_worker = |id: &str,
@@ -3500,6 +3578,7 @@ HOST_CC = "musl-gcc"
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: if clang_targets.is_empty() {
                 None
             } else {
@@ -3508,11 +3587,14 @@ HOST_CC = "musl-gcc"
                     version_banner: "clang 21.1.8".to_string(),
                     supported_targets: clang_targets.into_iter().map(String::from).collect(),
                     supported_languages: vec!["c".to_string(), "c++".to_string()],
+                    target_capabilities: Vec::new(),
                 })
             },
             supports_darwin_dsymutil: dsymutil,
             supports_darwin_llvm_ar: true,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let full_status = ClusterStatus {
@@ -3603,8 +3685,11 @@ HOST_CC = "musl-gcc"
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported,
             rustdoc_supported,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let mk_worker =
@@ -3627,10 +3712,13 @@ HOST_CC = "musl-gcc"
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
+                dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             };
 
         let status_ready = ClusterStatus {

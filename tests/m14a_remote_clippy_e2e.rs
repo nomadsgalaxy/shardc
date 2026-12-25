@@ -684,8 +684,11 @@ fn sample_clippy_test_toolchain(commit_hash: &str, clippy_supported: bool) -> To
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -727,10 +730,14 @@ async fn connect_mock_worker(
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
+            dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
+            supports_dtlto_split_debuginfo: false,
         })),
     })
     .await
@@ -1593,6 +1600,9 @@ async fn m14a_e2e_coordinator_security_validation_and_clippy_worker_matching() {
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

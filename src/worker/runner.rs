@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -13,10 +13,10 @@ use uuid::Uuid;
 
 use crate::action_key::{request_link_mode, request_requires_host_abi};
 use crate::cas::{
-    CasBlobKey, CasError, CasStore, CasWriter, PinGuard, adaptive_zstd_level, decode_inline_blob,
-    decode_inline_blobs_bounded, decompress_chunk, encode_blob_chunks, encode_inline_blob,
-    resolve_download_zstd_level, spawn_stream_encode_file_chunks,
-    spawn_stream_encode_file_chunks_with_level,
+    CasBlobKey, CasError, CasStore, CasWriter, PinGuard, adaptive_zstd_level,
+    compress_chunk_level, decode_inline_blob, decode_inline_blobs_bounded, decompress_chunk,
+    encode_blob_chunks, encode_inline_blob, resolve_download_zstd_level,
+    spawn_stream_encode_file_chunks, spawn_stream_encode_file_chunks_with_level,
 };
 use crate::config::{
     Config, SANDBOX_MODE_LINUX_NS, is_microvm_mode, is_sandboxed_mode,
@@ -29,19 +29,27 @@ use crate::direct_fetch::{
 use crate::guest_proto::{GuestCapabilities, GuestRustDriver};
 use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
+use crate::proto::dtlto_service_client::DtltoServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BitcodeCguDone, BitcodeCguEmit,
     BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CANONICAL_PREFIX,
-    CJobCompleted, CObjectResult, ConfirmPresignedUploadsRequest, DeliverShardObjects,
-    DownloadBlobRequest, ExecuteCRequest, ExecuteRequest, GetPresignedDownloadUrlsRequest,
-    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile,
-    InputKind, JobCompleted, JobExecutionError, JobLinkFallback, JobPipelinedMetadata,
-    JobSlotsReleased, JobSlotsRequest, LinkMode, MAX_CONCURRENT_CAS_TRANSFERS,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
-    MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PresignedUploadItem,
-    RequestPresignedUploadUrlsRequest, ShardCompileError, ShardCompleted, ShardRole, ShardSpec,
+    CHUNK_SIZE_BYTES, CJobCompleted, CObjectResult, ConfirmDtltoOutputUploadRequest,
+    ConfirmPresignedUploadsRequest, ConfirmRlibSplitUploadRequest, DeliverShardObjects,
+    DownloadBlobRequest, DtltoLeaderParkRequest, DtltoLeaderResumeRequest, DtltoS3DownloadPlan,
+    DtltoS3UploadPlan, DtltoTransientChunk, ExecuteCRequest, ExecuteRequest,
+    GetPresignedDownloadUrlsRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
+    JobLinkFallback, JobPipelinedMetadata, JobSlotsReleased, JobSlotsRequest, LinkMode,
+    LookupRlibSplitCacheRequest, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_C_PREPROCESSED_RAW_BYTES, MAX_INLINE_C_PREPROCESSED_WIRE_BYTES,
+    MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
+    MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    OutputFile, PresignedUploadItem, RequestDtltoOutputUploadUrlRequest,
+    RequestPresignedUploadUrlsRequest, RequestRlibSplitUploadPlanRequest,
+    RlibSplitSliceDisposition, RlibSplitSliceDownload, ShardCompileError, ShardCompleted,
+    ShardRole, ShardSpec, ThinLtoBackendDone, ThinLtoBackendTask, ThinLtoBatchCancel,
+    ThinLtoBatchInputsReady, ThinLtoBatchSubmit, ThinLtoJobResult, ThinLtoRequestBlobs,
     ToolchainInfo, UpdateToolchains, UploadBlobLiveAck, UploadBlobLiveStage, WorkerDraining,
     WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, batch_download_blob_event,
     coordinator_to_worker, worker_to_coordinator,
@@ -49,8 +57,8 @@ use crate::proto::{
 use crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS;
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
-use crate::worker::bwrap::{WorkerSandboxMode, probe_bwrap_sandbox_with_seccomp};
-use crate::worker::clang::{DiscoveredClang, run_direct_clang_compile};
+use crate::worker::bwrap::{BwrapDtltoError, WorkerSandboxMode, probe_bwrap_sandbox_with_seccomp};
+use crate::worker::clang::{DiscoveredClang, DiscoveredDtltoClang, run_direct_clang_compile};
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
     cached_plugin_path, ensure_plugin_built, ensure_plugin_built_async, failed_marker_path,
@@ -58,10 +66,12 @@ use crate::worker::codegen_plugin::{
     sysroot_has_rustc_dev,
 };
 use crate::worker::executor::{
-    BitcodeShardExecutionConfig, ExecutionContext, ExecutionOutcome, Executor,
-    LocalProcessExecutor, OutputUploadEntry, OutputUploadPayload, OutputUploader,
+    BitcodeShardExecutionConfig, ConfinedHostFile, DtltoBatchExecutionOutcome, DtltoHostBridge,
+    DtltoLinkLeaderConfig, ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor,
+    MAX_CONCURRENT_BITCODE_CGU_READS, OutputUploadEntry, OutputUploadPayload, OutputUploader,
     PipelinedMetadataEmit, ShardExecutionConfig, ShardExecutionRole, SlotControlMsg,
 };
+use crate::worker::guest_client::{HostGuestDtltoBridge, HostResolvedDtltoResult};
 use crate::worker::imds::{DEFAULT_IMDS_BASE_URL, DEFAULT_IMDS_POLL_INTERVAL};
 use crate::worker::erofs_store::{
     ErofsGcAction, ErofsPackOutcome, ErofsReconcileReport, ErofsToolchainStore,
@@ -76,7 +86,9 @@ use crate::worker::toolchain::{
 };
 use crate::worker::tree_cache::{TreePinGuard, WorkerTreeCache};
 use crate::worker::vm_driver::{MicroVmDriverConfig, SingleVmFirecrackerDriver};
-use crate::worker::vm_exec::{KvmBitcodeJobParams, KvmClangJobParams, KvmRustcJobParams};
+use crate::worker::vm_exec::{
+    KvmBitcodeJobParams, KvmClangJobParams, KvmDtltoBackendJobParams, KvmRustcJobParams,
+};
 use crate::worker::vm_pool::{FirecrackerVmBackend, MicroVmPool, MicroVmPoolConfig, VmBackend};
 
 struct ActiveJobGuard {
@@ -201,16 +213,68 @@ impl Drop for ActiveToolchainUseGuard {
     }
 }
 
-const WORKER_CAS_POOL_SIZE: usize = 4;
-const MAX_WORKER_CONCURRENT_CAS_DOWNLOADS: usize = 16;
+const WORKER_CAS_POOL_SIZE: usize = 8;
+const MAX_WORKER_CONCURRENT_CAS_DOWNLOADS: usize = 64;
 const BATCH_DOWNLOAD_MAX_DIGESTS: usize = 64;
 const MAX_CONCURRENT_BG_UPLOADS: usize = 4;
-const MAX_BG_UPLOAD_STAGED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_BG_UPLOAD_STAGED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_CONCURRENT_POST_LINK_BG_TASKS: usize = 4;
+const DEFERRED_BG_UPLOAD_MAX_PAUSE: Duration = Duration::from_secs(60);
+const DELTA_DEFER_FULL_UPLOAD_MIN_BYTES: u64 = 64 * 1024 * 1024;
 const UPLOAD_STAGING_DIR_NAME: &str = ".upload-staging";
+
+const COMPLETED_DTLTO_PACK_CACHE_CAP: usize = 1024;
+const DTLTO_S3_UPLOAD_CONCURRENCY: usize = 32;
+const DTLTO_S3_DOWNLOAD_CONCURRENCY: usize = 16;
+const DTLTO_S3_STANDALONE_STREAM_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+const DTLTO_S3_ZSTD_WINDOW_LOG_MAX: u32 = 27;
+const DTLTO_S3_PUT_MAX_ATTEMPTS: usize = 3;
 
 type DownloadWatchRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 type InFlightDownloadMap = Arc<Mutex<HashMap<CasBlobKey, DownloadWatchRx>>>;
 type InFlightTreeDownloadMap = Arc<Mutex<HashMap<String, DownloadWatchRx>>>;
+type InFlightDtltoPackMap = Arc<Mutex<HashMap<(String, String), DownloadWatchRx>>>;
+type CompletedDtltoPackKey = (String, String, String);
+
+struct CompletedDtltoPackCache {
+    entries: HashMap<CompletedDtltoPackKey, HashSet<String>>,
+    order: VecDeque<CompletedDtltoPackKey>,
+}
+
+impl CompletedDtltoPackCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &CompletedDtltoPackKey) -> Option<&HashSet<String>> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: CompletedDtltoPackKey, members: HashSet<String>) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key, members);
+            return;
+        }
+        while self.entries.len() >= COMPLETED_DTLTO_PACK_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, members);
+    }
+
+    fn remove(&mut self, key: &CompletedDtltoPackKey) {
+        if self.entries.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+}
 
 pub(crate) struct WorkerCasPool {
     clients: Vec<CasServiceClient<CoordinatorChannel>>,
@@ -218,10 +282,14 @@ pub(crate) struct WorkerCasPool {
     download_sem: Arc<Semaphore>,
     in_flight_downloads: InFlightDownloadMap,
     in_flight_tree_downloads: InFlightTreeDownloadMap,
+    in_flight_dtlto_packs: InFlightDtltoPackMap,
+    completed_dtlto_packs: Arc<Mutex<CompletedDtltoPackCache>>,
     batch_download_supported: AtomicBool,
     live_upload_supported: AtomicBool,
     presigned_download_supported: AtomicBool,
     presigned_upload_supported: AtomicBool,
+    dtlto_output_presign_supported: AtomicBool,
+    binary_delta_presign_supported: AtomicBool,
     http_client: reqwest::Client,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -251,10 +319,14 @@ impl WorkerCasPool {
             download_sem: Arc::new(Semaphore::new(MAX_WORKER_CONCURRENT_CAS_DOWNLOADS)),
             in_flight_downloads: Arc::new(Mutex::new(HashMap::new())),
             in_flight_tree_downloads: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_dtlto_packs: Arc::new(Mutex::new(HashMap::new())),
+            completed_dtlto_packs: Arc::new(Mutex::new(CompletedDtltoPackCache::new())),
             batch_download_supported: AtomicBool::new(true),
             live_upload_supported: AtomicBool::new(true),
             presigned_download_supported: AtomicBool::new(true),
             presigned_upload_supported: AtomicBool::new(true),
+            dtlto_output_presign_supported: AtomicBool::new(true),
+            binary_delta_presign_supported: AtomicBool::new(true),
             http_client,
             shutdown_tx,
         }
@@ -301,26 +373,79 @@ impl Drop for BgUploadReservation {
     }
 }
 
+struct ForegroundLinkGuard {
+    fg_link_tx: watch::Sender<usize>,
+}
+
+impl Drop for ForegroundLinkGuard {
+    fn drop(&mut self) {
+        self.fg_link_tx.send_modify(|c| *c = c.saturating_sub(1));
+    }
+}
+
+struct DeferredPauseGate {
+    fg_link_rx: watch::Receiver<usize>,
+    remaining_budget: Duration,
+}
+
+impl DeferredPauseGate {
+    async fn wait_if_paused(&mut self) {
+        if self.remaining_budget.is_zero() {
+            return;
+        }
+        if *self.fg_link_rx.borrow_and_update() == 0 {
+            return;
+        }
+        let started = tokio::time::Instant::now();
+        match tokio::time::timeout(
+            self.remaining_budget,
+            self.fg_link_rx.wait_for(|&active| active == 0),
+        )
+        .await
+        {
+            Ok(_) => {
+                self.remaining_budget = self.remaining_budget.saturating_sub(started.elapsed());
+            }
+            Err(_) => {
+                self.remaining_budget = Duration::ZERO;
+            }
+        }
+    }
+}
+
+struct BgUploadTaskList {
+    closed: bool,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
 struct BackgroundUploadSupervisor {
     staging_dir: PathBuf,
     max_staged_bytes: u64,
     slot_sem: Arc<Semaphore>,
     staged_bytes: Arc<AtomicU64>,
-    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    tasks: Arc<Mutex<BgUploadTaskList>>,
     staged_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    fg_link_tx: watch::Sender<usize>,
+    max_deferred_pause: Mutex<Duration>,
     #[cfg(test)]
     force_rename: AtomicBool,
 }
 
 impl BackgroundUploadSupervisor {
     fn new(staging_dir: PathBuf) -> Self {
+        let (fg_link_tx, _) = watch::channel(0);
         Self {
             staging_dir,
             max_staged_bytes: MAX_BG_UPLOAD_STAGED_BYTES,
             slot_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BG_UPLOADS)),
             staged_bytes: Arc::new(AtomicU64::new(0)),
-            tasks: Arc::new(Mutex::new(Vec::new())),
+            tasks: Arc::new(Mutex::new(BgUploadTaskList {
+                closed: false,
+                handles: Vec::new(),
+            })),
             staged_paths: Arc::new(Mutex::new(HashSet::new())),
+            fg_link_tx,
+            max_deferred_pause: Mutex::new(DEFERRED_BG_UPLOAD_MAX_PAUSE),
             #[cfg(test)]
             force_rename: AtomicBool::new(false),
         }
@@ -328,15 +453,47 @@ impl BackgroundUploadSupervisor {
 
     #[cfg(test)]
     fn with_limits(staging_dir: PathBuf, max_concurrent: usize, max_staged_bytes: u64) -> Self {
+        let (fg_link_tx, _) = watch::channel(0);
         Self {
             staging_dir,
             max_staged_bytes,
             slot_sem: Arc::new(Semaphore::new(max_concurrent)),
             staged_bytes: Arc::new(AtomicU64::new(0)),
-            tasks: Arc::new(Mutex::new(Vec::new())),
+            tasks: Arc::new(Mutex::new(BgUploadTaskList {
+                closed: false,
+                handles: Vec::new(),
+            })),
             staged_paths: Arc::new(Mutex::new(HashSet::new())),
+            fg_link_tx,
+            max_deferred_pause: Mutex::new(DEFERRED_BG_UPLOAD_MAX_PAUSE),
             force_rename: AtomicBool::new(false),
         }
+    }
+
+    fn acquire_foreground_link_guard(&self) -> ForegroundLinkGuard {
+        self.fg_link_tx.send_modify(|c| *c = c.saturating_add(1));
+        ForegroundLinkGuard {
+            fg_link_tx: self.fg_link_tx.clone(),
+        }
+    }
+
+    fn deferred_pause_gate(&self) -> DeferredPauseGate {
+        let budget = *self
+            .max_deferred_pause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        DeferredPauseGate {
+            fg_link_rx: self.fg_link_tx.subscribe(),
+            remaining_budget: budget,
+        }
+    }
+
+    #[cfg(test)]
+    fn set_max_deferred_pause(&self, d: Duration) {
+        *self
+            .max_deferred_pause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = d;
     }
 
     #[cfg(test)]
@@ -419,10 +576,26 @@ impl BackgroundUploadSupervisor {
         }))
     }
 
-    fn spawn_task(&self, fut: impl Future<Output = ()> + Send + 'static) {
+    fn spawn_task_on(
+        &self,
+        handle: &tokio::runtime::Handle,
+        fut: impl Future<Output = ()> + Send + 'static,
+    ) -> bool {
         let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retain(|h| !h.is_finished());
-        guard.push(tokio::spawn(fut));
+        if guard.closed {
+            // Release tasks lock BEFORE dropping fut so dropping an owned RlibUnpackPinGuard
+            // never establishes a lock order from bg_uploads.tasks -> RlibUnpackCache.inner.
+            drop(guard);
+            drop(fut);
+            return false;
+        }
+        guard.handles.retain(|h| !h.is_finished());
+        guard.handles.push(handle.spawn(fut));
+        true
+    }
+
+    fn spawn_task(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        let _ = self.spawn_task_on(&tokio::runtime::Handle::current(), fut);
     }
 
     /// Awaits all currently spawned background upload tasks until `deadline`.
@@ -430,7 +603,7 @@ impl BackgroundUploadSupervisor {
     /// (leaving any unfinished tasks for `shutdown()` to abort).
     async fn wait_drained_until(&self, deadline: tokio::time::Instant) -> bool {
         struct RestoreTasksOnDrop<'a> {
-            tasks: &'a Mutex<Vec<tokio::task::JoinHandle<()>>>,
+            tasks: &'a Mutex<BgUploadTaskList>,
             taken: Vec<tokio::task::JoinHandle<()>>,
         }
 
@@ -440,9 +613,15 @@ impl BackgroundUploadSupervisor {
                     return;
                 }
                 let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.closed {
+                    for h in self.taken.drain(..) {
+                        h.abort();
+                    }
+                    return;
+                }
                 for h in self.taken.drain(..) {
                     if !h.is_finished() {
-                        guard.push(h);
+                        guard.handles.push(h);
                     }
                 }
             }
@@ -451,7 +630,7 @@ impl BackgroundUploadSupervisor {
         loop {
             let taken = {
                 let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
-                std::mem::take(&mut *guard)
+                std::mem::take(&mut guard.handles)
                     .into_iter()
                     .filter(|h| !h.is_finished())
                     .collect::<Vec<_>>()
@@ -485,7 +664,8 @@ impl BackgroundUploadSupervisor {
     async fn shutdown(&self) {
         let handles: Vec<tokio::task::JoinHandle<()>> = {
             let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut *guard)
+            guard.closed = true;
+            std::mem::take(&mut guard.handles)
         };
         for h in &handles {
             h.abort();
@@ -505,8 +685,9 @@ impl BackgroundUploadSupervisor {
 
 impl Drop for BackgroundUploadSupervisor {
     fn drop(&mut self) {
-        if let Ok(mut tasks) = self.tasks.lock() {
-            for h in tasks.drain(..) {
+        if let Ok(mut guard) = self.tasks.lock() {
+            guard.closed = true;
+            for h in guard.handles.drain(..) {
                 h.abort();
             }
         }
@@ -522,13 +703,15 @@ fn spawn_file_chunk_stream(
     digest: String,
     path: PathBuf,
     size_bytes: u64,
+    mut pause_gate: Option<DeferredPauseGate>,
 ) -> (
     mpsc::Receiver<BlobChunk>,
     Arc<Mutex<Option<String>>>,
     AbortOnDrop,
     AbortOnDrop,
 ) {
-    let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
+    let res_cap = if pause_gate.is_some() { 2 } else { 8 };
+    let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(res_cap);
     let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
     let enc_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
@@ -541,12 +724,26 @@ fn spawn_file_chunk_stream(
     ));
     let enc_err_c = Arc::clone(&enc_err);
     let bridge_guard = AbortOnDrop(tokio::spawn(async move {
-        while let Some(res) = res_rx.recv().await {
+        let mut sent_first = false;
+        loop {
+            if sent_first
+                && let Some(gate) = pause_gate.as_mut()
+            {
+                tokio::select! {
+                    biased;
+                    () = chunk_tx.closed() => break,
+                    () = gate.wait_if_paused() => {}
+                }
+            }
+            let Some(res) = res_rx.recv().await else {
+                break;
+            };
             match res {
                 Ok(chunk) => {
                     if chunk_tx.send(chunk).await.is_err() {
                         break;
                     }
+                    sent_first = true;
                 }
                 Err(e) => {
                     *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
@@ -567,6 +764,8 @@ fn staged_to_upload_entries(
         .map(|(digest, is_executable, size_bytes, sf)| OutputUploadEntry {
             digest: digest.clone(),
             is_executable: *is_executable,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::File {
                 path: sf.path.clone(),
                 size_bytes: *size_bytes,
@@ -866,6 +1065,96 @@ impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
     }
 }
 
+struct BinaryDeltaJobContext {
+    job_id: String,
+    tenant_id: String,
+    delta_base_digest: Option<String>,
+    delta_base_cache: Arc<crate::worker::delta_base_cache::DeltaBaseCache>,
+    worker_client: Option<WorkerServiceClient<CoordinatorChannel>>,
+    cpu_budget: usize,
+}
+
+/// Static early-abort budget during overlapped delta encoding: `min(target_size / 4, MAX_DELTA_PAYLOAD_BYTES)`.
+fn static_binary_delta_budget(target_size: u64) -> u64 {
+    (target_size / 4).min(crate::proto::MAX_DELTA_PAYLOAD_BYTES)
+}
+
+/// Final delivery gate once full upload finishes (if `full_zstd_bytes` is known):
+/// requires `delta_size <= full_zstd_bytes / 2` when `Some(z)` and `delta_size <= static_budget`.
+fn passes_binary_delta_delivery_gate(
+    delta_size: u64,
+    target_size: u64,
+    full_zstd_bytes: Option<u64>,
+) -> bool {
+    if delta_size == 0 || delta_size > static_binary_delta_budget(target_size) {
+        return false;
+    }
+    match full_zstd_bytes {
+        Some(full_zstd) => delta_size <= full_zstd / 2,
+        None => true,
+    }
+}
+
+/// Guarantees `base_pin` is ALWAYS dropped before `target_pin` on every exit path
+/// (normal return, upload error `?`, or `tokio::select!` cancellation), preventing
+/// eviction of the newly built target when `2 * target_size > delta_base_cache_max_bytes`.
+struct DeltaPinGuard {
+    base_pin: Option<crate::worker::delta_base_cache::DeltaBasePin>,
+    target_pin: Option<crate::worker::delta_base_cache::DeltaBasePin>,
+}
+
+impl Drop for DeltaPinGuard {
+    fn drop(&mut self) {
+        drop(self.base_pin.take());
+        drop(self.target_pin.take());
+    }
+}
+
+fn compress_file_to_zstd_temp(
+    src_path: &Path,
+    expected_size: u64,
+    tmp_dir: &Path,
+) -> anyhow::Result<(tempfile::TempPath, u64)> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(tmp_dir)?;
+    let tmp = tempfile::NamedTempFile::new_in(tmp_dir)?;
+    let counting = CountingWriter {
+        inner: std::io::BufWriter::with_capacity(crate::cas::LARGE_IO_BUF_BYTES, tmp),
+        bytes_written: 0,
+    };
+    let level = adaptive_zstd_level(expected_size);
+    let mut encoder = zstd::stream::write::Encoder::new(counting, level)?;
+    crate::cas::configure_zstd_encoder_for_size(&mut encoder, expected_size)?;
+    let mut src = std::io::BufReader::with_capacity(
+        crate::cas::LARGE_IO_BUF_BYTES,
+        std::fs::File::open(src_path)?,
+    );
+    let bytes_copied = std::io::copy(&mut src, &mut encoder)?;
+    anyhow::ensure!(
+        bytes_copied == expected_size,
+        "output file {} size mismatch: copied {bytes_copied} != expected {expected_size}",
+        src_path.display()
+    );
+    let mut counting = encoder.finish()?;
+    counting.flush()?;
+    let zst_size = counting.bytes_written;
+    let tmp = counting
+        .inner
+        .into_inner()
+        .map_err(|e| anyhow::anyhow!("failed to flush zstd temp file: {}", e.error()))?;
+    Ok((tmp.into_temp_path(), zst_size))
+}
+
+#[derive(Clone)]
+struct ProactiveRlibUploadContext {
+    extract_embedded_llvmbc: bool,
+    llvm_major: u32,
+    local_clang_bin: Option<PathBuf>,
+    min_bytes: u64,
+    prewarmer: Arc<crate::worker::rlib_unpack::ProactiveRlibPrewarmer>,
+    split_publisher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>>,
+}
+
 struct GrpcOutputUploader {
     cas_pool: Arc<WorkerCasPool>,
     cas: Arc<CasStore>,
@@ -873,20 +1162,48 @@ struct GrpcOutputUploader {
     allow_overlapped_upload: bool,
     conditional_overlapped_upload_cap: Option<u64>,
     local_cas_for_direct_fetch: Option<Arc<CasStore>>,
+    binary_delta_ctx: Option<BinaryDeltaJobContext>,
+    produced_binary_delta: std::sync::Mutex<Option<crate::proto::BinaryDeltaDelivery>>,
+    proactive_rlib_ctx: Option<ProactiveRlibUploadContext>,
+    produced_rlibs_for_prewarm: std::sync::Mutex<Vec<(PinGuard, PathBuf, String)>>,
 }
 
 impl GrpcOutputUploader {
+    fn take_binary_delta(&self) -> Option<crate::proto::BinaryDeltaDelivery> {
+        self.produced_binary_delta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn take_produced_rlibs_for_prewarm(
+        &self,
+    ) -> Option<(ProactiveRlibUploadContext, Vec<(PinGuard, PathBuf, String)>)> {
+        let rlibs = std::mem::take(
+            &mut *self
+                .produced_rlibs_for_prewarm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let ctx = self.proactive_rlib_ctx.as_ref()?;
+        if rlibs.is_empty() {
+            None
+        } else {
+            Some((ctx.clone(), rlibs))
+        }
+    }
+
     async fn try_upload_entries_presigned(
         &self,
         entries: Vec<OutputUploadEntry>,
-    ) -> anyhow::Result<Vec<OutputUploadEntry>> {
+    ) -> anyhow::Result<(Vec<OutputUploadEntry>, HashMap<String, u64>)> {
         if !self
             .cas_pool
             .presigned_upload_supported
             .load(Ordering::Relaxed)
             || entries.is_empty()
         {
-            return Ok(entries);
+            return Ok((entries, HashMap::new()));
         }
 
         let mut deduped: Vec<OutputUploadEntry> = Vec::with_capacity(entries.len());
@@ -942,7 +1259,7 @@ impl GrpcOutputUploader {
                     self.cas_pool
                         .presigned_upload_supported
                         .store(false, Ordering::Relaxed);
-                    return Ok(deduped);
+                    return Ok((deduped, HashMap::new()));
                 }
                 Err(status) => {
                     tracing::debug!(
@@ -968,13 +1285,20 @@ impl GrpcOutputUploader {
         }
 
         let mut uploaded_entries: Vec<OutputUploadEntry> = Vec::with_capacity(to_upload.len());
+        let mut uploaded_zstd_sizes: HashMap<String, u64> = HashMap::new();
         if !to_upload.is_empty() {
-            let mut join_set: JoinSet<anyhow::Result<(OutputUploadEntry, bool)>> = JoinSet::new();
+            let mut join_set: JoinSet<anyhow::Result<(OutputUploadEntry, bool, Option<u64>)>> =
+                JoinSet::new();
             for (entry, url) in to_upload {
                 while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
                     match join_set.join_next().await.expect("join_set non-empty") {
-                        Ok(Ok((entry, true))) => uploaded_entries.push(entry),
-                        Ok(Ok((entry, false))) => remaining_for_grpc.push(entry),
+                        Ok(Ok((entry, true, maybe_zst))) => {
+                            if let Some(sz) = maybe_zst {
+                                uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
+                            }
+                            uploaded_entries.push(entry);
+                        }
+                        Ok(Ok((entry, false, _))) => remaining_for_grpc.push(entry),
                         Ok(Err(err)) => return Err(err),
                         Err(err) => {
                             return Err(anyhow::Error::from(err)
@@ -984,9 +1308,12 @@ impl GrpcOutputUploader {
                 }
 
                 let http_client = self.cas_pool.http_client.clone();
+                let cas_tmp_dir = self.cas.temp_dir();
                 join_set.spawn(async move {
                     let digest = entry.digest;
                     let is_executable = entry.is_executable;
+                    let is_linked_binary = entry.is_linked_binary;
+                    let rel_path = entry.rel_path;
                     match entry.payload {
                         OutputUploadPayload::Bytes(data) => {
                             let (data, zst_res) = tokio::task::spawn_blocking(move || {
@@ -1012,12 +1339,16 @@ impl GrpcOutputUploader {
                                         OutputUploadEntry {
                                             digest,
                                             is_executable,
+                                            is_linked_binary,
+                                            rel_path,
                                             payload: OutputUploadPayload::Bytes(data),
                                         },
                                         false,
+                                        None,
                                     ));
                                 }
                             };
+                            let zst_len = zst.len() as u64;
                             let put_ok = match http_client
                                 .put(url)
                                 .header(reqwest::header::CONTENT_LENGTH, zst.len())
@@ -1040,7 +1371,7 @@ impl GrpcOutputUploader {
                                 Err(err) => {
                                     tracing::debug!(
                                         %digest,
-                                        error = %err,
+                                        error = %err.without_url(),
                                         "S3 pre-signed PUT failed; falling back to gRPC"
                                     );
                                     false
@@ -1050,44 +1381,19 @@ impl GrpcOutputUploader {
                                 OutputUploadEntry {
                                     digest,
                                     is_executable,
+                                    is_linked_binary,
+                                    rel_path,
                                     payload: OutputUploadPayload::Bytes(data),
                                 },
                                 put_ok,
+                                put_ok.then_some(zst_len),
                             ))
                         }
                         OutputUploadPayload::File { path, size_bytes } => {
                             let src_path = path.clone();
-                            let compress_res = tokio::task::spawn_blocking(
-                                move || -> anyhow::Result<(tempfile::TempPath, u64)> {
-                                    use std::io::Write as _;
-                                    let tmp = tempfile::NamedTempFile::new()?;
-                                    let counting = CountingWriter {
-                                        inner: std::io::BufWriter::new(tmp),
-                                        bytes_written: 0,
-                                    };
-                                    let level = adaptive_zstd_level(size_bytes);
-                                    let mut encoder =
-                                        zstd::stream::write::Encoder::new(counting, level)?;
-                                    let mut src =
-                                        std::io::BufReader::new(std::fs::File::open(&src_path)?);
-                                    let bytes_copied = std::io::copy(&mut src, &mut encoder)?;
-                                    anyhow::ensure!(
-                                        bytes_copied == size_bytes,
-                                        "output file {} size mismatch: copied {bytes_copied} != expected {size_bytes}",
-                                        src_path.display()
-                                    );
-                                    let mut counting = encoder.finish()?;
-                                    counting.flush()?;
-                                    let zst_size = counting.bytes_written;
-                                    let tmp = counting.inner.into_inner().map_err(|e| {
-                                        anyhow::anyhow!(
-                                            "failed to flush zstd temp file: {}",
-                                            e.error()
-                                        )
-                                    })?;
-                                    Ok((tmp.into_temp_path(), zst_size))
-                                },
-                            )
+                            let compress_res = tokio::task::spawn_blocking(move || {
+                                compress_file_to_zstd_temp(&src_path, size_bytes, &cas_tmp_dir)
+                            })
                             .await;
                             let (temp_path, zst_size) = match compress_res {
                                 Ok(Ok(pair)) => pair,
@@ -1101,9 +1407,12 @@ impl GrpcOutputUploader {
                                         OutputUploadEntry {
                                             digest,
                                             is_executable,
+                                            is_linked_binary,
+                                            rel_path,
                                             payload: OutputUploadPayload::File { path, size_bytes },
                                         },
                                         false,
+                                        None,
                                     ));
                                 }
                                 Err(err) => {
@@ -1135,7 +1444,7 @@ impl GrpcOutputUploader {
                                     Err(err) => {
                                         tracing::debug!(
                                             %digest,
-                                            error = %err,
+                                            error = %err.without_url(),
                                             "S3 pre-signed PUT failed; falling back to gRPC"
                                         );
                                         false
@@ -1155,9 +1464,12 @@ impl GrpcOutputUploader {
                                 OutputUploadEntry {
                                     digest,
                                     is_executable,
+                                    is_linked_binary,
+                                    rel_path,
                                     payload: OutputUploadPayload::File { path, size_bytes },
                                 },
                                 put_ok,
+                                put_ok.then_some(zst_size),
                             ))
                         }
                     }
@@ -1166,8 +1478,13 @@ impl GrpcOutputUploader {
 
             while let Some(joined) = join_set.join_next().await {
                 match joined {
-                    Ok(Ok((entry, true))) => uploaded_entries.push(entry),
-                    Ok(Ok((entry, false))) => remaining_for_grpc.push(entry),
+                    Ok(Ok((entry, true, maybe_zst))) => {
+                        if let Some(sz) = maybe_zst {
+                            uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
+                        }
+                        uploaded_entries.push(entry);
+                    }
+                    Ok(Ok((entry, false, _))) => remaining_for_grpc.push(entry),
                     Ok(Err(err)) => return Err(err),
                     Err(err) => {
                         return Err(anyhow::Error::from(err)
@@ -1220,6 +1537,7 @@ impl GrpcOutputUploader {
                 if confirmed.contains(&entry.digest) {
                     local_cas_entries.push(entry);
                 } else {
+                    uploaded_zstd_sizes.remove(&entry.digest);
                     remaining_for_grpc.push(entry);
                 }
             }
@@ -1274,7 +1592,7 @@ impl GrpcOutputUploader {
             }
         }
 
-        Ok(remaining_for_grpc)
+        Ok((remaining_for_grpc, uploaded_zstd_sizes))
     }
 
     async fn upload_blob_entries_grpc(
@@ -1364,7 +1682,7 @@ impl GrpcOutputUploader {
                             }
                         }
                         let (chunk_rx, enc_err, mut enc_guard, mut bridge_guard) =
-                            spawn_file_chunk_stream(digest.clone(), path, size_bytes);
+                            spawn_file_chunk_stream(digest.clone(), path, size_bytes, None);
 
                         let rpc_res = task_client
                             .upload_blob(ReceiverStream::new(chunk_rx))
@@ -1393,99 +1711,47 @@ impl GrpcOutputUploader {
         }
         Ok(())
     }
-}
 
-#[async_trait::async_trait]
-impl OutputUploader for GrpcOutputUploader {
-    async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()> {
-        let mut client = self.cas_pool.next_client();
-        let d = digest.to_string();
-        let chunks = tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
-            .await
-            .map_err(|e| anyhow::anyhow!("encode_blob_chunks task failed for {digest}: {e}"))??;
-        client.upload_blob(tokio_stream::iter(chunks)).await?;
-        Ok(())
-    }
-
-    async fn download_blob_bytes(
+    async fn upload_blob_entries_sync_inner(
         &self,
-        digest: &str,
-        expected_size: u64,
-    ) -> anyhow::Result<Vec<u8>> {
-        CasStore::validate_digest(digest)?;
-        let key = CasBlobKey::new(digest.to_string(), false);
-        let _pin = ensure_blob_in_cas_singleflight(&self.cas_pool, &self.cas, &key).await?;
-        let cas = Arc::clone(&self.cas);
-        let bytes = tokio::task::spawn_blocking(move || cas.read_bytes(&key))
-            .await
-            .map_err(|e| anyhow::anyhow!("CAS read_bytes task failed for {digest}: {e}"))??;
-        anyhow::ensure!(
-            bytes.len() as u64 == expected_size,
-            "downloaded CAS blob {digest} length {} != expected {expected_size}",
-            bytes.len()
-        );
-        Ok(bytes)
-    }
-
-    async fn upload_blobs(&self, blobs: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
-        let entries = blobs
-            .into_iter()
-            .map(|(digest, data)| OutputUploadEntry {
-                digest,
-                is_executable: false,
-                payload: OutputUploadPayload::Bytes(data),
-            })
-            .collect();
-        self.upload_blob_entries(entries).await
-    }
-
-    async fn upload_blob_entries(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+        entries: Vec<OutputUploadEntry>,
+    ) -> anyhow::Result<HashMap<String, u64>> {
         if entries.is_empty() {
-            return Ok(());
+            return Ok(HashMap::new());
         }
-        let remaining = self.try_upload_entries_presigned(entries).await?;
+        let (remaining, zstd_sizes) = self.try_upload_entries_presigned(entries).await?;
         if remaining.is_empty() {
-            return Ok(());
+            return Ok(zstd_sizes);
         }
-        self.upload_blob_entries_grpc(remaining).await
+        self.upload_blob_entries_grpc(remaining).await?;
+        Ok(zstd_sizes)
     }
 
-    fn supports_overlapped_upload(&self) -> bool {
-        self.allow_overlapped_upload
-            && self.bg_uploads.is_some()
-            && self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
-    }
-
-    fn should_use_overlapped_upload(&self, total_output_bytes: u64) -> bool {
-        if self.bg_uploads.is_none()
+    async fn upload_blob_entries_live_inner(
+        &self,
+        entries: Vec<OutputUploadEntry>,
+        force_live_for_delta: bool,
+    ) -> anyhow::Result<HashMap<String, u64>> {
+        if !(force_live_for_delta
+            || self.allow_overlapped_upload
+            || self.conditional_overlapped_upload_cap.is_some())
             || !self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
         {
-            return false;
-        }
-        if self.allow_overlapped_upload {
-            return true;
-        }
-        if let Some(cap) = self.conditional_overlapped_upload_cap {
-            return cap == 0 || total_output_bytes > cap;
-        }
-        false
-    }
-
-    async fn upload_blob_entries_live(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
-        if !(self.allow_overlapped_upload || self.conditional_overlapped_upload_cap.is_some())
-            || !self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
-        {
-            return self.upload_blob_entries(entries).await;
+            return self.upload_blob_entries_sync_inner(entries).await;
         }
         let Some(supervisor) = self.bg_uploads.as_ref() else {
-            return self.upload_blob_entries(entries).await;
+            return self.upload_blob_entries_sync_inner(entries).await;
         };
         if entries.is_empty() {
-            return Ok(());
+            return Ok(HashMap::new());
         }
-        let entries = self.try_upload_entries_presigned(entries).await?;
+        let (entries, zstd_sizes) = if force_live_for_delta {
+            (entries, HashMap::new())
+        } else {
+            self.try_upload_entries_presigned(entries).await?
+        };
         if entries.is_empty() {
-            return Ok(());
+            return Ok(zstd_sizes);
         }
 
         let mut seen_digests = HashSet::with_capacity(entries.len());
@@ -1505,6 +1771,8 @@ impl OutputUploader for GrpcOutputUploader {
                     sync_entries.push(OutputUploadEntry {
                         digest: entry.digest,
                         is_executable: entry.is_executable,
+                        is_linked_binary: false,
+                        rel_path: String::new(),
                         payload,
                     });
                 }
@@ -1512,7 +1780,8 @@ impl OutputUploader for GrpcOutputUploader {
         }
 
         if live_files.is_empty() {
-            return self.upload_blob_entries_grpc(sync_entries).await;
+            self.upload_blob_entries_grpc(sync_entries).await?;
+            return Ok(zstd_sizes);
         }
 
         if !sync_entries.is_empty() {
@@ -1529,10 +1798,13 @@ impl OutputUploader for GrpcOutputUploader {
                 .map(|(digest, is_executable, path, size_bytes)| OutputUploadEntry {
                     digest,
                     is_executable,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File { path, size_bytes },
                 })
                 .collect();
-            return self.upload_blob_entries_grpc(fallback).await;
+            self.upload_blob_entries_grpc(fallback).await?;
+            return Ok(zstd_sizes);
         };
 
         if let Some(local_cas) = self.local_cas_for_direct_fetch.as_ref() {
@@ -1583,6 +1855,8 @@ impl OutputUploader for GrpcOutputUploader {
                     fallback_entries.push(OutputUploadEntry {
                         digest,
                         is_executable,
+                        is_linked_binary: false,
+                        rel_path: String::new(),
                         payload: OutputUploadPayload::File {
                             path: src_path,
                             size_bytes,
@@ -1592,6 +1866,8 @@ impl OutputUploader for GrpcOutputUploader {
                         fallback_entries.push(OutputUploadEntry {
                             digest: d,
                             is_executable: is_exec,
+                            is_linked_binary: false,
+                            rel_path: String::new(),
                             payload: OutputUploadPayload::File {
                                 path: src,
                                 size_bytes: sz,
@@ -1606,7 +1882,8 @@ impl OutputUploader for GrpcOutputUploader {
             drop(reservation);
             let res = self.upload_blob_entries_grpc(fallback_entries).await;
             drop(staged);
-            return res;
+            res?;
+            return Ok(zstd_sizes);
         }
 
         let mut join_set: JoinSet<LiveRegisterOutcome> = JoinSet::new();
@@ -1627,7 +1904,8 @@ impl OutputUploader for GrpcOutputUploader {
                         let fallback = staged_to_upload_entries(&staged);
                         let res = self.upload_blob_entries_grpc(fallback).await;
                         drop(staged);
-                        return res;
+                        res?;
+                        return Ok(zstd_sizes);
                     }
                     Ok(LiveRegisterOutcome::Failed(err)) => {
                         join_set.abort_all();
@@ -1652,12 +1930,14 @@ impl OutputUploader for GrpcOutputUploader {
             let digest_c = digest.clone();
             let size_bytes_c = *size_bytes;
             let staged_file_c = Arc::clone(staged_file);
+            let pause_gate = force_live_for_delta.then(|| supervisor.deferred_pause_gate());
 
             join_set.spawn(async move {
                 let (chunk_rx, enc_err, enc_guard, bridge_guard) = spawn_file_chunk_stream(
                     digest_c.clone(),
                     staged_file_c.path.clone(),
                     size_bytes_c,
+                    pause_gate,
                 );
 
                 let resp = match task_client
@@ -1745,7 +2025,8 @@ impl OutputUploader for GrpcOutputUploader {
                     let fallback = staged_to_upload_entries(&staged);
                     let res = self.upload_blob_entries_grpc(fallback).await;
                     drop(staged);
-                    return res;
+                    res?;
+                    return Ok(zstd_sizes);
                 }
                 Ok(LiveRegisterOutcome::Failed(err)) => {
                     join_set.abort_all();
@@ -1822,7 +2103,630 @@ impl OutputUploader for GrpcOutputUploader {
             });
         }
 
+        Ok(zstd_sizes)
+    }
+
+    async fn upload_entries_with_binary_delta(
+        &self,
+        entries: Vec<OutputUploadEntry>,
+        live: bool,
+    ) -> anyhow::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(ref pctx) = self.proactive_rlib_ctx {
+            let cas_max_bytes = self.cas.max_bytes();
+            let candidates: Vec<(String, bool, PathBuf)> = entries
+                .iter()
+                .filter_map(|entry| {
+                    if !entry.is_linked_binary
+                        && entry.rel_path.ends_with(".rlib")
+                        && let OutputUploadPayload::File { path, size_bytes } = &entry.payload
+                        && *size_bytes >= pctx.min_bytes
+                        && *size_bytes <= cas_max_bytes
+                    {
+                        Some((entry.digest.clone(), entry.is_executable, path.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !candidates.is_empty() {
+                let cas = Arc::clone(&self.cas);
+                match tokio::task::spawn_blocking(move || {
+                    let mut pinned = Vec::with_capacity(candidates.len());
+                    for (digest, is_exec, path) in candidates {
+                        match cas.put_verified_file_and_pin(
+                            &digest,
+                            is_exec,
+                            &path,
+                            Duration::from_secs(600),
+                        ) {
+                            Ok((pin, cas_path, _)) => pinned.push((pin, cas_path, digest)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    digest = %digest,
+                                    path = %path.display(),
+                                    error = %err,
+                                    "failed pinning compiled rlib into local CAS for proactive prewarm"
+                                );
+                            }
+                        }
+                    }
+                    pinned
+                })
+                .await
+                {
+                    Ok(pinned) => {
+                        if !pinned.is_empty() {
+                            self.produced_rlibs_for_prewarm
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(pinned);
+                        }
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(
+                            error = %join_err,
+                            "proactive rlib CAS pin blocking task panicked; skipping prewarm"
+                        );
+                    }
+                }
+            }
+        }
+
+        let Some(ctx) = self.binary_delta_ctx.as_ref() else {
+            if live {
+                self.upload_blob_entries_live_inner(entries, false).await?;
+            } else {
+                self.upload_blob_entries_sync_inner(entries).await?;
+            }
+            return Ok(());
+        };
+
+        struct EligibleDeltaTarget {
+            digest: String,
+            rel_path: String,
+            path: PathBuf,
+            size_bytes: u64,
+        }
+
+        let max_cache_bytes = ctx.delta_base_cache.max_bytes();
+        let mut eligible: Vec<EligibleDeltaTarget> = Vec::new();
+        for entry in &entries {
+            if entry.is_linked_binary
+                && let OutputUploadPayload::File { path, size_bytes } = &entry.payload
+                && *size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES
+                && *size_bytes <= max_cache_bytes
+            {
+                eligible.push(EligibleDeltaTarget {
+                    digest: entry.digest.clone(),
+                    rel_path: entry.rel_path.clone(),
+                    path: path.clone(),
+                    size_bytes: *size_bytes,
+                });
+            }
+        }
+
+        if eligible.is_empty() {
+            if live {
+                self.upload_blob_entries_live_inner(entries, false).await?;
+            } else {
+                self.upload_blob_entries_sync_inner(entries).await?;
+            }
+            return Ok(());
+        }
+
+        eligible.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+                .then_with(|| a.digest.cmp(&b.digest))
+        });
+
+        let tenant_id = ctx.tenant_id.clone();
+        let base_digest_opt = ctx.delta_base_digest.clone();
+        let cache = Arc::clone(&ctx.delta_base_cache);
+
+        let pin_guard = match tokio::task::spawn_blocking(move || {
+            let base_pin = if let Some(ref base_digest) = base_digest_opt {
+                match cache.pin(&tenant_id, base_digest) {
+                    Ok(pin) => pin,
+                    Err(err) => {
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            base_digest = %base_digest,
+                            error = %err,
+                            "failed pinning delta base in DeltaBaseCache"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let primary = &eligible[0];
+            let target_pin = match cache.ingest_and_pin(
+                &tenant_id,
+                &primary.digest,
+                &primary.path,
+                primary.size_bytes,
+            ) {
+                Ok(pin) => pin,
+                Err(err) => {
+                    tracing::warn!(
+                        tenant_id = %tenant_id,
+                        target_digest = %primary.digest,
+                        path = %primary.path.display(),
+                        error = %err,
+                        "failed ingesting primary linked binary into DeltaBaseCache"
+                    );
+                    None
+                }
+            };
+
+            let mut seen_digests = HashSet::with_capacity(eligible.len());
+            seen_digests.insert(primary.digest.clone());
+            for sec in &eligible[1..] {
+                if !seen_digests.insert(sec.digest.clone()) {
+                    continue;
+                }
+                if sec.size_bytes <= cache.max_bytes() {
+                    match cache.ingest_and_pin(&tenant_id, &sec.digest, &sec.path, sec.size_bytes) {
+                        Ok(pin) => drop(pin),
+                        Err(err) => {
+                            tracing::warn!(
+                                tenant_id = %tenant_id,
+                                target_digest = %sec.digest,
+                                path = %sec.path.display(),
+                                error = %err,
+                                "failed ingesting secondary linked binary into DeltaBaseCache"
+                            );
+                        }
+                    }
+                }
+            }
+
+            DeltaPinGuard {
+                base_pin,
+                target_pin,
+            }
+        })
+        .await
+        {
+            Ok(guard) => guard,
+            Err(join_err) => {
+                tracing::warn!(
+                    error = %join_err,
+                    "delta pin/ingest blocking task panicked; omitting binary_delta"
+                );
+                DeltaPinGuard {
+                    base_pin: None,
+                    target_pin: None,
+                }
+            }
+        };
+
+        let encode_params = match (&pin_guard.base_pin, &pin_guard.target_pin) {
+            (Some(base_pin_ref), Some(target_pin_ref))
+                if base_pin_ref.digest() != target_pin_ref.digest() =>
+            {
+                Some((
+                    base_pin_ref.digest().to_string(),
+                    target_pin_ref.digest().to_string(),
+                    target_pin_ref.size_bytes(),
+                ))
+            }
+            _ => None,
+        };
+
+        if let Some((base_digest, target_digest, target_size)) = encode_params {
+            let cpu_budget = ctx.cpu_budget;
+            let tmp_dir = ctx.delta_base_cache.root().join("tmp");
+            let can_defer_full_upload = target_size >= DELTA_DEFER_FULL_UPLOAD_MIN_BYTES
+                && self.bg_uploads.is_some()
+                && self.cas_pool.live_upload_supported.load(Ordering::Relaxed);
+            let encode_task = tokio::task::spawn_blocking(
+                move || -> anyhow::Result<(tempfile::NamedTempFile, crate::binary_delta::DeltaEncodeOutcome)> {
+                    let _pin_guard = pin_guard;
+                    let base_pin = _pin_guard.base_pin.as_ref().expect("base_pin checked Some");
+                    let target_pin = _pin_guard.target_pin.as_ref().expect("target_pin checked Some");
+                    std::fs::create_dir_all(&tmp_dir)?;
+                    let tmp_delta = tempfile::NamedTempFile::new_in(&tmp_dir)?;
+                    let opts = crate::binary_delta::DeltaEncodeOptions {
+                        max_threads: cpu_budget,
+                        max_delta_bytes: static_binary_delta_budget(target_size),
+                        ..Default::default()
+                    };
+                    let outcome = crate::binary_delta::encode_delta_to_file_with_subtrees(
+                        base_pin.path(),
+                        base_pin.digest(),
+                        target_pin.path(),
+                        target_pin.digest(),
+                        base_pin.subtree_cvs(),
+                        target_pin.subtree_cvs(),
+                        &opts,
+                        tmp_delta.path(),
+                    )?;
+                    Ok((tmp_delta, outcome))
+                },
+            );
+
+            let (encode_res, uploaded_zstd_sizes, full_upload_ms, deferred_entries) =
+                if can_defer_full_upload {
+                    let encode_res = encode_task.await;
+                    (encode_res, HashMap::new(), 0u64, Some(entries))
+                } else {
+                    let full_upload_started = Instant::now();
+                    let full_upload_fut = async {
+                        let res = if live {
+                            self.upload_blob_entries_live_inner(entries, false).await
+                        } else {
+                            self.upload_blob_entries_sync_inner(entries).await
+                        };
+                        (res, full_upload_started.elapsed().as_millis() as u64)
+                    };
+                    let ((upload_res, full_upload_ms), encode_res) =
+                        tokio::join!(full_upload_fut, encode_task);
+                    let uploaded_zstd_sizes = upload_res?;
+                    (encode_res, uploaded_zstd_sizes, full_upload_ms, None)
+                };
+            let (delta_size_opt, encode_ms_opt) = match &encode_res {
+                Ok(Ok((_, crate::binary_delta::DeltaEncodeOutcome::Encoded(enc)))) => {
+                    (Some(enc.delta_size), Some(enc.encode_ms))
+                }
+                _ => (None, None),
+            };
+            tracing::debug!(
+                job_id = %ctx.job_id,
+                target_size,
+                live,
+                can_defer_full_upload,
+                cpu_budget,
+                full_upload_ms,
+                delta_size = ?delta_size_opt,
+                encode_ms = ?encode_ms_opt,
+                encode_ok = matches!(&encode_res, Ok(Ok(_))),
+                "worker binary delta overlap timing"
+            );
+
+            match encode_res {
+                Ok(Ok((tmp_delta, crate::binary_delta::DeltaEncodeOutcome::Encoded(enc)))) => {
+                    let full_zstd_bytes = uploaded_zstd_sizes.get(&target_digest).copied();
+                    if passes_binary_delta_delivery_gate(
+                        enc.delta_size,
+                        target_size,
+                        full_zstd_bytes,
+                    ) {
+                        if enc.delta_size <= crate::proto::MAX_INLINE_DELTA_BYTES as u64 {
+                            match tokio::fs::read(tmp_delta.path()).await {
+                                Ok(bytes) if bytes.len() as u64 == enc.delta_size => {
+                                    let delivery = crate::proto::BinaryDeltaDelivery {
+                                        target_digest,
+                                        base_digest,
+                                        delta_digest: enc.delta_digest,
+                                        delta_size: enc.delta_size,
+                                        encode_ms: enc.encode_ms,
+                                        payload: Some(
+                                            crate::proto::binary_delta_delivery::Payload::InlineBytes(
+                                                bytes,
+                                            ),
+                                        ),
+                                    };
+                                    *self
+                                        .produced_binary_delta
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = Some(delivery);
+                                }
+                                Ok(bytes) => {
+                                    tracing::warn!(
+                                        delta_digest = %enc.delta_digest,
+                                        actual = bytes.len(),
+                                        expected = enc.delta_size,
+                                        "encoded inline delta file length mismatch; omitting binary_delta"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        delta_digest = %enc.delta_digest,
+                                        error = %err,
+                                        "failed reading encoded inline delta temp file; omitting binary_delta"
+                                    );
+                                }
+                            }
+                        } else if enc.delta_size <= crate::proto::MAX_DELTA_PAYLOAD_BYTES {
+                            let mut try_cas_fallback = !self
+                                .cas_pool
+                                .binary_delta_presign_supported
+                                .load(Ordering::Relaxed);
+                            if !try_cas_fallback
+                                && let Some(mut wc) = ctx.worker_client.clone()
+                            {
+                                match wc
+                                    .request_binary_delta_upload_url(
+                                        crate::proto::RequestBinaryDeltaUploadUrlRequest {
+                                            job_id: ctx.job_id.clone(),
+                                            delta_digest: enc.delta_digest.clone(),
+                                            delta_size: enc.delta_size,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    Ok(resp) => {
+                                        let inner = resp.into_inner();
+                                        match validate_presigned_url(&inner.presigned_put_url) {
+                                            Ok(url) => {
+                                                let label =
+                                                    format!("binary delta {}", enc.delta_digest);
+                                                match put_presigned_with_retry(
+                                                    &self.cas_pool.http_client,
+                                                    &url,
+                                                    PresignedPutSource::TempFile {
+                                                        path: tmp_delta.path(),
+                                                        size_bytes: enc.delta_size,
+                                                    },
+                                                    &label,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(()) => {
+                                                        let delivery = crate::proto::BinaryDeltaDelivery {
+                                                            target_digest: target_digest.clone(),
+                                                            base_digest: base_digest.clone(),
+                                                            delta_digest: enc.delta_digest.clone(),
+                                                            delta_size: enc.delta_size,
+                                                            encode_ms: enc.encode_ms,
+                                                            payload: Some(
+                                                                crate::proto::binary_delta_delivery::Payload::TransientUploaded(
+                                                                    true,
+                                                                ),
+                                                            ),
+                                                        };
+                                                        *self
+                                                            .produced_binary_delta
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner()) =
+                                                            Some(delivery);
+                                                    }
+                                                    Err(err) => {
+                                                        tracing::warn!(
+                                                            delta_digest = %enc.delta_digest,
+                                                            error = %err,
+                                                            "transient S3 PUT for binary delta failed; omitting binary_delta"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    delta_digest = %enc.delta_digest,
+                                                    error = %err,
+                                                    "invalid binary delta pre-signed PUT URL; omitting binary_delta"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(status) if status.code() == tonic::Code::Unimplemented => {
+                                        self.cas_pool
+                                            .binary_delta_presign_supported
+                                            .store(false, Ordering::Relaxed);
+                                        try_cas_fallback = true;
+                                    }
+                                    Err(status) => {
+                                        tracing::warn!(
+                                            delta_digest = %enc.delta_digest,
+                                            %status,
+                                            "RequestBinaryDeltaUploadUrl failed; omitting binary_delta"
+                                        );
+                                    }
+                                }
+                            }
+                            if try_cas_fallback {
+                                let cas_entry = OutputUploadEntry {
+                                    digest: enc.delta_digest.clone(),
+                                    is_executable: false,
+                                    is_linked_binary: false,
+                                    rel_path: "binary_delta".to_string(),
+                                    payload: OutputUploadPayload::File {
+                                        path: tmp_delta.path().to_path_buf(),
+                                        size_bytes: enc.delta_size,
+                                    },
+                                };
+                                // Upload non-S3 fallback delta directly to coordinator local CAS
+                                // via gRPC (never S3 presign, so coordinator `self.cas` holds it).
+                                match self.upload_blob_entries_grpc(vec![cas_entry]).await {
+                                    Ok(()) => {
+                                        let delivery = crate::proto::BinaryDeltaDelivery {
+                                            target_digest,
+                                            base_digest,
+                                            delta_digest: enc.delta_digest.clone(),
+                                            delta_size: enc.delta_size,
+                                            encode_ms: enc.encode_ms,
+                                            payload: Some(
+                                                crate::proto::binary_delta_delivery::Payload::CasBlobDigest(
+                                                    enc.delta_digest,
+                                                ),
+                                            ),
+                                        };
+                                        *self
+                                            .produced_binary_delta
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = Some(delivery);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            delta_digest = %enc.delta_digest,
+                                            error = %err,
+                                            "CAS upload for non-S3 binary delta failed; omitting binary_delta"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        tracing::debug!(
+                            target_digest = %target_digest,
+                            delta_size = enc.delta_size,
+                            target_size,
+                            ?full_zstd_bytes,
+                            "binary delta failed delivery ratio gate; omitting binary_delta"
+                        );
+                    }
+                }
+                Ok(Ok((
+                    _tmp_delta,
+                    crate::binary_delta::DeltaEncodeOutcome::AbortedBudgetExceeded,
+                ))) => {
+                    tracing::debug!(
+                        target_digest = %target_digest,
+                        base_digest = %base_digest,
+                        target_size,
+                        "binary delta encode aborted on static size budget"
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        target_digest = %target_digest,
+                        base_digest = %base_digest,
+                        error = %err,
+                        "binary delta encode failed; omitting binary_delta"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::warn!(
+                        target_digest = %target_digest,
+                        base_digest = %base_digest,
+                        error = %join_err,
+                        "binary delta encode task panicked; omitting binary_delta"
+                    );
+                }
+            }
+
+            if let Some(entries) = deferred_entries {
+                let has_delta = self
+                    .produced_binary_delta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                let deferred_started = Instant::now();
+                if has_delta {
+                    self.upload_blob_entries_live_inner(entries, true).await?;
+                } else if live {
+                    self.upload_blob_entries_live_inner(entries, false).await?;
+                } else {
+                    self.upload_blob_entries_sync_inner(entries).await?;
+                }
+                tracing::debug!(
+                    job_id = %ctx.job_id,
+                    has_delta,
+                    deferred_upload_ms = deferred_started.elapsed().as_millis() as u64,
+                    "worker deferred full upload after delta timing"
+                );
+            }
+        } else {
+            let target_size = pin_guard.target_pin.as_ref().map(|p| p.size_bytes()).unwrap_or(0);
+            drop(pin_guard);
+            let full_upload_started = Instant::now();
+            if live {
+                self.upload_blob_entries_live_inner(entries, false).await?;
+            } else {
+                self.upload_blob_entries_sync_inner(entries).await?;
+            }
+            tracing::debug!(
+                job_id = %ctx.job_id,
+                target_size,
+                live,
+                full_upload_ms = full_upload_started.elapsed().as_millis() as u64,
+                "worker full upload without delta timing"
+            );
+        }
+
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl OutputUploader for GrpcOutputUploader {
+    async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()> {
+        let mut client = self.cas_pool.next_client();
+        let d = digest.to_string();
+        let chunks = tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
+            .await
+            .map_err(|e| anyhow::anyhow!("encode_blob_chunks task failed for {digest}: {e}"))??;
+        client.upload_blob(tokio_stream::iter(chunks)).await?;
+        Ok(())
+    }
+
+    async fn download_blob_bytes(
+        &self,
+        digest: &str,
+        expected_size: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        CasStore::validate_digest(digest)?;
+        let key = CasBlobKey::new(digest.to_string(), false);
+        let _pin = ensure_blob_in_cas_singleflight(&self.cas_pool, &self.cas, &key).await?;
+        let cas = Arc::clone(&self.cas);
+        let bytes = tokio::task::spawn_blocking(move || cas.read_bytes(&key))
+            .await
+            .map_err(|e| anyhow::anyhow!("CAS read_bytes task failed for {digest}: {e}"))??;
+        anyhow::ensure!(
+            bytes.len() as u64 == expected_size,
+            "downloaded CAS blob {digest} length {} != expected {expected_size}",
+            bytes.len()
+        );
+        Ok(bytes)
+    }
+
+    async fn upload_blobs(&self, blobs: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
+        let entries = blobs
+            .into_iter()
+            .map(|(digest, data)| OutputUploadEntry {
+                digest,
+                is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
+                payload: OutputUploadPayload::Bytes(data),
+            })
+            .collect();
+        self.upload_blob_entries(entries).await
+    }
+
+    async fn upload_blob_entries(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+        self.upload_entries_with_binary_delta(entries, false).await
+    }
+
+    fn supports_overlapped_upload(&self) -> bool {
+        self.allow_overlapped_upload
+            && self.bg_uploads.is_some()
+            && self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
+    }
+
+    fn should_use_overlapped_upload(&self, total_output_bytes: u64) -> bool {
+        if self.bg_uploads.is_none()
+            || !self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        if self.allow_overlapped_upload {
+            return true;
+        }
+        if let Some(cap) = self.conditional_overlapped_upload_cap {
+            return cap == 0 || total_output_bytes > cap;
+        }
+        false
+    }
+
+    async fn upload_blob_entries_live(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+        self.upload_entries_with_binary_delta(entries, true).await
+    }
+
+    fn record_large_output_subtree_cvs(&self, digest: &str, cvs: Arc<[[u8; 32]]>) {
+        if let Some(ref ctx) = self.binary_delta_ctx {
+            ctx.delta_base_cache
+                .record_subtree_cvs(&ctx.tenant_id, digest, cvs);
+        }
     }
 }
 
@@ -1901,6 +2805,3174 @@ async fn send_job_slots_released(
         .is_ok()
 }
 
+enum DtltoBatchEvent {
+    RequestBlobs(ThinLtoRequestBlobs),
+    JobResult(ThinLtoJobResult),
+}
+
+type DtltoBatchMailboxMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<DtltoBatchEvent>>>>;
+type DtltoParkMailboxMap = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
+type DtltoResumeMailboxMap = Arc<Mutex<HashMap<String, oneshot::Sender<u32>>>>;
+type PendingS3UploadPlansMap = Arc<Mutex<HashMap<String, Vec<DtltoS3UploadPlan>>>>;
+
+struct DtltoBatchMailboxGuard {
+    mailboxes: DtltoBatchMailboxMap,
+    pending_s3_upload_plans: PendingS3UploadPlansMap,
+    batch_id: String,
+    disarmed: bool,
+}
+
+impl DtltoBatchMailboxGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for DtltoBatchMailboxGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            if let Ok(mut map) = self.mailboxes.lock() {
+                map.remove(&self.batch_id);
+            }
+            if let Ok(mut plans) = self.pending_s3_upload_plans.lock() {
+                plans.remove(&self.batch_id);
+            }
+        }
+    }
+}
+
+struct DtltoParkMailboxGuard {
+    mailboxes: DtltoParkMailboxMap,
+    job_id: String,
+}
+
+impl Drop for DtltoParkMailboxGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.mailboxes.lock() {
+            map.remove(&self.job_id);
+        }
+    }
+}
+
+struct DtltoResumeMailboxGuard {
+    mailboxes: DtltoResumeMailboxMap,
+    job_id: String,
+}
+
+impl Drop for DtltoResumeMailboxGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.mailboxes.lock() {
+            map.remove(&self.job_id);
+        }
+    }
+}
+
+async fn send_dtlto_leader_resume_request(
+    out_tx: &mpsc::Sender<WorkerToCoordinator>,
+    job_id: &str,
+    desired_extra_slots: u32,
+) -> bool {
+    out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::DtltoLeaderResume(
+                DtltoLeaderResumeRequest {
+                    job_id: job_id.to_string(),
+                    desired_extra_slots,
+                },
+            )),
+        })
+        .await
+        .is_ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_slot_control_task(
+    job_id: String,
+    resident_permit: tokio::sync::OwnedSemaphorePermit,
+    mut extra_permits: Option<tokio::sync::OwnedSemaphorePermit>,
+    semaphore: Arc<Semaphore>,
+    out_tx: mpsc::Sender<WorkerToCoordinator>,
+    slot_grant_mailboxes: SlotGrantMailboxMap,
+    dtlto_park_mailboxes: DtltoParkMailboxMap,
+    dtlto_resume_mailboxes: DtltoResumeMailboxMap,
+) -> (
+    mpsc::UnboundedSender<SlotControlMsg>,
+    tokio::task::JoinHandle<(
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    )>,
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<SlotControlMsg>();
+    let handle = tokio::spawn(async move {
+        let mut resident_permit = Some(resident_permit);
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                SlotControlMsg::Release(n) => {
+                    let to_drop = extra_permits
+                        .as_ref()
+                        .map_or(0, |p| (n as usize).min(p.num_permits()));
+                    if to_drop > 0 {
+                        if let Some(ref mut p) = extra_permits {
+                            drop(p.split(to_drop));
+                        }
+                        if !send_job_slots_released(&out_tx, &job_id, to_drop as u32).await {
+                            break;
+                        }
+                    }
+                }
+                SlotControlMsg::RequestBoost {
+                    desired_extra,
+                    mut reply_tx,
+                } => {
+                    if resident_permit.is_none() || desired_extra == 0 {
+                        let _ = reply_tx.send(0);
+                        continue;
+                    }
+                    let (grant_tx, mut grant_rx) = oneshot::channel::<u32>();
+                    slot_grant_mailboxes
+                        .lock()
+                        .expect("slot_grant_mailboxes mutex poisoned")
+                        .insert(job_id.clone(), grant_tx);
+                    let mailbox_guard = SlotGrantMailboxGuard {
+                        mailboxes: Arc::clone(&slot_grant_mailboxes),
+                        job_id: job_id.clone(),
+                    };
+                    if out_tx
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::JobSlotsRequest(
+                                JobSlotsRequest {
+                                    job_id: job_id.clone(),
+                                    desired_extra_slots: desired_extra,
+                                },
+                            )),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        drop(mailbox_guard);
+                        let _ = reply_tx.send(0);
+                        break;
+                    }
+
+                    let wait_res = tokio::select! {
+                        biased;
+                        _ = reply_tx.closed() => None,
+                        res = tokio::time::timeout(Duration::from_millis(500), &mut grant_rx) => Some(res),
+                    };
+                    drop(mailbox_guard);
+
+                    let granted = match wait_res {
+                        None => {
+                            grant_rx.close();
+                            if let Ok(late_g) = grant_rx.try_recv()
+                                && late_g > 0
+                            {
+                                let _ = send_job_slots_released(&out_tx, &job_id, late_g).await;
+                            }
+                            continue;
+                        }
+                        Some(Err(_elapsed)) => {
+                            grant_rx.close();
+                            if let Ok(late_g) = grant_rx.try_recv()
+                                && late_g > 0
+                            {
+                                let _ = send_job_slots_released(&out_tx, &job_id, late_g).await;
+                            }
+                            let _ = reply_tx.send(0);
+                            continue;
+                        }
+                        Some(Ok(Err(_closed))) => {
+                            let _ = reply_tx.send(0);
+                            continue;
+                        }
+                        Some(Ok(Ok(g))) => g,
+                    };
+
+                    if granted == 0 {
+                        let _ = reply_tx.send(0);
+                        continue;
+                    }
+
+                    let acquired = match Arc::clone(&semaphore).try_acquire_many_owned(granted) {
+                        Ok(p) => Some(p),
+                        Err(_) => tokio::time::timeout(
+                            Duration::from_millis(50),
+                            Arc::clone(&semaphore).acquire_many_owned(granted),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                    };
+
+                    if let Some(p) = acquired {
+                        if reply_tx.send(granted).is_ok() {
+                            if let Some(ref mut existing) = extra_permits {
+                                existing.merge(p);
+                            } else {
+                                extra_permits = Some(p);
+                            }
+                        } else {
+                            drop(p);
+                            let _ = send_job_slots_released(&out_tx, &job_id, granted).await;
+                        }
+                    } else {
+                        let _ = send_job_slots_released(&out_tx, &job_id, granted).await;
+                        let _ = reply_tx.send(0);
+                    }
+                }
+                SlotControlMsg::ParkDtlto { mut reply_tx } => {
+                    if resident_permit.is_none() {
+                        let _ = reply_tx.send(false);
+                        continue;
+                    }
+                    let (park_tx, mut park_rx) = oneshot::channel::<bool>();
+                    dtlto_park_mailboxes
+                        .lock()
+                        .expect("dtlto_park_mailboxes mutex poisoned")
+                        .insert(job_id.clone(), park_tx);
+                    let mailbox_guard = DtltoParkMailboxGuard {
+                        mailboxes: Arc::clone(&dtlto_park_mailboxes),
+                        job_id: job_id.clone(),
+                    };
+                    if out_tx
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::DtltoLeaderPark(
+                                DtltoLeaderParkRequest {
+                                    job_id: job_id.clone(),
+                                },
+                            )),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        drop(mailbox_guard);
+                        let _ = reply_tx.send(false);
+                        break;
+                    }
+
+                    let wait_res = tokio::select! {
+                        biased;
+                        _ = reply_tx.closed() => None,
+                        res = tokio::time::timeout(Duration::from_secs(5), &mut park_rx) => Some(res),
+                    };
+                    drop(mailbox_guard);
+
+                    match wait_res {
+                        None => {
+                            park_rx.close();
+                            if matches!(park_rx.try_recv(), Ok(true)) {
+                                drop(extra_permits.take());
+                                let _ =
+                                    send_dtlto_leader_resume_request(&out_tx, &job_id, 0).await;
+                            }
+                            continue;
+                        }
+                        Some(Err(_elapsed)) => {
+                            park_rx.close();
+                            if matches!(park_rx.try_recv(), Ok(true)) {
+                                drop(extra_permits.take());
+                                drop(resident_permit.take());
+                                let _ = reply_tx.send(true);
+                            } else {
+                                let _ = reply_tx.send(false);
+                            }
+                            continue;
+                        }
+                        Some(Ok(Err(_))) | Some(Ok(Ok(false))) => {
+                            let _ = reply_tx.send(false);
+                            continue;
+                        }
+                        Some(Ok(Ok(true))) => {
+                            drop(extra_permits.take());
+                            drop(resident_permit.take());
+                            let _ = reply_tx.send(true);
+                        }
+                    }
+                }
+                SlotControlMsg::ResumeDtlto {
+                    desired_extra,
+                    mut reply_tx,
+                } => {
+                    if let Some(ref res) = resident_permit {
+                        let held = (res.num_permits()
+                            + extra_permits.as_ref().map_or(0, |p| p.num_permits()))
+                            as u32;
+                        let _ = reply_tx.send(held);
+                        continue;
+                    }
+                    let (grant_tx, mut grant_rx) = oneshot::channel::<u32>();
+                    dtlto_resume_mailboxes
+                        .lock()
+                        .expect("dtlto_resume_mailboxes mutex poisoned")
+                        .insert(job_id.clone(), grant_tx);
+                    let mailbox_guard = DtltoResumeMailboxGuard {
+                        mailboxes: Arc::clone(&dtlto_resume_mailboxes),
+                        job_id: job_id.clone(),
+                    };
+                    if !send_dtlto_leader_resume_request(&out_tx, &job_id, desired_extra).await {
+                        drop(mailbox_guard);
+                        let _ = reply_tx.send(0);
+                        break;
+                    }
+
+                    let wait_res = tokio::select! {
+                        biased;
+                        _ = reply_tx.closed() => None,
+                        res = &mut grant_rx => Some(res),
+                    };
+                    drop(mailbox_guard);
+
+                    let granted_slots = match wait_res {
+                        None => continue,
+                        Some(Err(_closed)) => {
+                            let _ = reply_tx.send(0);
+                            continue;
+                        }
+                        Some(Ok(g)) => g,
+                    };
+                    if granted_slots == 0 {
+                        let _ = reply_tx.send(0);
+                        continue;
+                    }
+
+                    let acq_res = tokio::select! {
+                        biased;
+                        _ = reply_tx.closed() => {
+                            break;
+                        }
+                        res = Arc::clone(&semaphore).acquire_many_owned(granted_slots) => res,
+                    };
+                    let Ok(mut acquired) = acq_res else {
+                        let _ = reply_tx.send(0);
+                        break;
+                    };
+                    let extra = if granted_slots > 1 {
+                        acquired.split((granted_slots - 1) as usize)
+                    } else {
+                        None
+                    };
+                    resident_permit = Some(acquired);
+                    extra_permits = extra;
+                    let _ = reply_tx.send(granted_slots);
+                }
+            }
+        }
+        (resident_permit, extra_permits)
+    });
+    (tx, handle)
+}
+
+struct CancellableReader<R> {
+    inner: R,
+    cancel: crate::worker::executor::DtltoCancelToken,
+}
+
+impl<R: std::io::Read> std::io::Read for CancellableReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "DTLTO materialization cancelled",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
+struct GrpcDtltoHostBridge {
+    out_tx: mpsc::Sender<WorkerToCoordinator>,
+    dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: Arc<WorkerCasPool>,
+    sandbox_mgr: Arc<SandboxManager>,
+    batch_mailboxes: DtltoBatchMailboxMap,
+    active_rxs: Mutex<HashMap<String, mpsc::UnboundedReceiver<DtltoBatchEvent>>>,
+    pending_s3_upload_plans: PendingS3UploadPlansMap,
+}
+
+impl GrpcDtltoHostBridge {
+    async fn cancel_batch_inner(&self, batch_id: &str, parent_job_id: &str, reason: &str) {
+        self.batch_mailboxes
+            .lock()
+            .expect("dtlto_batch_mailboxes mutex poisoned")
+            .remove(batch_id);
+        self.active_rxs
+            .lock()
+            .expect("dtlto active_rxs mutex poisoned")
+            .remove(batch_id);
+        self.pending_s3_upload_plans
+            .lock()
+            .expect("pending_s3_upload_plans mutex poisoned")
+            .remove(batch_id);
+        let _ = self
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(
+                    ThinLtoBatchCancel {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        reason: reason.to_string(),
+                    },
+                )),
+            })
+            .await;
+    }
+}
+
+/// Adapts an async `mpsc::Receiver<Option<Vec<u8>>>` into a blocking `std::io::Read` for
+/// streaming S3 GET bodies directly into Zstd decoders inside `spawn_blocking`.
+struct ChannelReader {
+    rx: mpsc::Receiver<Option<Vec<u8>>>,
+    cur: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl ChannelReader {
+    fn new(rx: mpsc::Receiver<Option<Vec<u8>>>) -> Self {
+        Self {
+            rx,
+            cur: Vec::new(),
+            pos: 0,
+            eof: false,
+        }
+    }
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.eof {
+            return Ok(0);
+        }
+        while self.pos >= self.cur.len() {
+            match self.rx.blocking_recv() {
+                Some(Some(chunk)) => {
+                    if !chunk.is_empty() {
+                        self.cur = chunk;
+                        self.pos = 0;
+                    }
+                }
+                Some(None) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "S3 HTTP stream aborted before EOF",
+                    ));
+                }
+            }
+        }
+        let avail = &self.cur[self.pos..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        if self.pos >= self.cur.len() {
+            self.cur.clear();
+            self.pos = 0;
+        }
+        Ok(n)
+    }
+}
+
+fn new_dtlto_zstd_decoder(
+    reader: ChannelReader,
+) -> anyhow::Result<zstd::stream::read::Decoder<'static, std::io::BufReader<ChannelReader>>> {
+    use anyhow::Context as _;
+    let mut decoder = zstd::stream::read::Decoder::new(reader)
+        .context("failed initializing zstd decoder for DTLTO S3 object")?;
+    decoder
+        .window_log_max(DTLTO_S3_ZSTD_WINDOW_LOG_MAX)
+        .context("failed setting zstd window_log_max for DTLTO S3 object")?;
+    Ok(decoder)
+}
+
+fn stream_zstd_exact<W: std::io::Write>(
+    reader: ChannelReader,
+    expected_raw_size: u64,
+    label: &str,
+    sink: &mut W,
+) -> anyhow::Result<()> {
+    use std::io::Read as _;
+    let decoder = new_dtlto_zstd_decoder(reader)?;
+    let mut limited = decoder.take(expected_raw_size.saturating_add(1));
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = match limited.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(anyhow::Error::from(e).context(format!("{label} zstd decode failed"))),
+        };
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| anyhow::anyhow!("{label} decoded size overflow"))?;
+        anyhow::ensure!(
+            total <= expected_raw_size,
+            "{label} exceeded expected raw_size {expected_raw_size}"
+        );
+        sink.write_all(&buf[..n])?;
+    }
+    anyhow::ensure!(
+        total == expected_raw_size,
+        "{label} size mismatch: expected {expected_raw_size}, got {total}"
+    );
+    Ok(())
+}
+
+async fn wait_dtlto_cancel(cancel: Option<&crate::worker::executor::DtltoCancelToken>) {
+    if let Some(c) = cancel {
+        c.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn stream_presigned_get_to_blocking<F, T>(
+    http: &reqwest::Client,
+    url: &str,
+    mut shutdown_rx: watch::Receiver<bool>,
+    cancel: Option<&crate::worker::executor::DtltoCancelToken>,
+    worker_fn: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce(ChannelReader) -> anyhow::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let parsed_url = validate_presigned_url(url)?;
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        anyhow::bail!("DTLTO materialization cancelled");
+    }
+    if *shutdown_rx.borrow() {
+        anyhow::bail!("worker CAS pool shutting down");
+    }
+
+    let mut resp = tokio::select! {
+        biased;
+        _ = wait_dtlto_cancel(cancel) => anyhow::bail!("DTLTO materialization cancelled"),
+        _ = shutdown_rx.wait_for(|v| *v) => anyhow::bail!("worker CAS pool shutting down"),
+        res = http.get(parsed_url).send() => {
+            res.map_err(|e| anyhow::anyhow!("S3 pre-signed GET request failed: {}", e.without_url()))?
+        }
+    };
+    anyhow::ensure!(
+        resp.status() == reqwest::StatusCode::OK,
+        "S3 pre-signed GET returned unexpected status {}",
+        resp.status()
+    );
+
+    let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>(8);
+    let blocking_handle = tokio::task::spawn_blocking(move || worker_fn(ChannelReader::new(rx)));
+
+    enum StreamEv {
+        Cancelled,
+        Shutdown,
+        ConsumerClosed,
+        Chunk(reqwest::Result<Option<Vec<u8>>>),
+    }
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = wait_dtlto_cancel(cancel) => StreamEv::Cancelled,
+            _ = shutdown_rx.wait_for(|v| *v) => StreamEv::Shutdown,
+            _ = tx.closed() => StreamEv::ConsumerClosed,
+            res = resp.chunk() => StreamEv::Chunk(res.map(|opt| opt.map(|b| b.to_vec()))),
+        };
+        match ev {
+            StreamEv::Cancelled => {
+                drop(tx);
+                let _ = blocking_handle.await;
+                anyhow::bail!("DTLTO materialization cancelled");
+            }
+            StreamEv::Shutdown => {
+                drop(tx);
+                let _ = blocking_handle.await;
+                anyhow::bail!("worker CAS pool shutting down");
+            }
+            StreamEv::ConsumerClosed => {
+                break;
+            }
+            StreamEv::Chunk(Ok(Some(chunk))) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                if tx.send(Some(chunk)).await.is_err() {
+                    break;
+                }
+            }
+            StreamEv::Chunk(Ok(None)) => {
+                let _ = tx.send(None).await;
+                break;
+            }
+            StreamEv::Chunk(Err(err)) => {
+                drop(tx);
+                let _ = blocking_handle.await;
+                return Err(anyhow::anyhow!(
+                    "S3 pre-signed GET stream error: {}",
+                    err.without_url()
+                ));
+            }
+        }
+    }
+
+    drop(tx);
+    blocking_handle
+        .await
+        .map_err(|e| anyhow::anyhow!("S3 pre-signed GET blocking task failed: {e}"))?
+}
+
+enum PresignedPutSource<'a> {
+    Bytes(tonic::codegen::Bytes),
+    TempFile { path: &'a Path, size_bytes: u64 },
+}
+
+fn is_transient_http_put_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+async fn put_presigned_with_retry(
+    http: &reqwest::Client,
+    url: &reqwest::Url,
+    source: PresignedPutSource<'_>,
+    label: &str,
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..DTLTO_S3_PUT_MAX_ATTEMPTS {
+        let (content_len, body) = match &source {
+            PresignedPutSource::Bytes(bytes) => {
+                (bytes.len() as u64, reqwest::Body::from(bytes.clone()))
+            }
+            PresignedPutSource::TempFile { path, size_bytes } => {
+                let file = tokio::fs::File::open(*path).await.map_err(|e| {
+                    format!("{label} failed opening staged S3 PUT temp file: {e}")
+                })?;
+                (*size_bytes, reqwest::Body::from(file))
+            }
+        };
+        match http
+            .put(url.clone())
+            .header(reqwest::header::CONTENT_LENGTH, content_len)
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return Ok(());
+                }
+                last_err = format!("{label} S3 PUT returned HTTP {status}");
+                if !is_transient_http_put_status(status) {
+                    return Err(last_err);
+                }
+            }
+            Err(err) => {
+                last_err = format!("{label} S3 PUT request failed: {}", err.without_url());
+            }
+        }
+        if attempt + 1 < DTLTO_S3_PUT_MAX_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+        }
+    }
+    Err(last_err)
+}
+
+const MAX_CONCURRENT_RLIB_SPLIT_UPLOADS: usize = 8;
+const RLIB_SPLIT_GRANT_RETRY_BACKOFFS_MS: &[u64] = &[50, 200];
+const MAX_CONCURRENT_RLIB_SPLIT_DOWNLOADS: usize = 16;
+const RLIB_SPLIT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+const RLIB_SPLIT_CANCEL_POLL_MS: u64 = 25;
+
+struct SessionRlibSplitPublisher {
+    job_id: String,
+    dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: Arc<WorkerCasPool>,
+    cas_tmp_dir: PathBuf,
+    bg_uploads: Arc<BackgroundUploadSupervisor>,
+    rt_handle: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for SessionRlibSplitPublisher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionRlibSplitPublisher")
+            .field("job_id", &self.job_id)
+            .field("cas_tmp_dir", &self.cas_tmp_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl crate::worker::rlib_unpack::RlibSplitPublisher for SessionRlibSplitPublisher {
+    fn publish_split(
+        &self,
+        key: crate::worker::rlib_unpack::RlibUnpackCacheKey,
+        entry_dir: PathBuf,
+        manifest: crate::worker::rlib_unpack::CachedRlibManifest,
+        pin: crate::worker::rlib_unpack::RlibUnpackPinGuard,
+    ) {
+        let job_id = self.job_id.clone();
+        let dtlto_client = self.dtlto_client.clone();
+        let cas_pool = Arc::clone(&self.cas_pool);
+        let cas_tmp_dir = self.cas_tmp_dir.clone();
+        let bg_uploads = Arc::clone(&self.bg_uploads);
+        let _ = self.bg_uploads.spawn_task_on(
+            &self.rt_handle,
+            publish_rlib_split_async(
+                job_id,
+                dtlto_client,
+                cas_pool,
+                cas_tmp_dir,
+                bg_uploads,
+                key,
+                entry_dir,
+                manifest,
+                pin,
+            ),
+        );
+    }
+}
+
+async fn wait_pause_or_shutdown(
+    pause_gate: &mut DeferredPauseGate,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if *shutdown_rx.borrow() {
+        return false;
+    }
+    let resumed = tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|&v| v) => false,
+        () = pause_gate.wait_if_paused() => true,
+    };
+    resumed && !*shutdown_rx.borrow()
+}
+
+async fn wait_upload_join_or_shutdown(
+    join_set: &mut JoinSet<anyhow::Result<()>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<Result<anyhow::Result<()>, tokio::task::JoinError>>, ()> {
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|&v| v) => Err(()),
+        res = join_set.join_next() => Ok(res),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_rlib_split_async(
+    job_id: String,
+    dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: Arc<WorkerCasPool>,
+    cas_tmp_dir: PathBuf,
+    bg_uploads: Arc<BackgroundUploadSupervisor>,
+    key: crate::worker::rlib_unpack::RlibUnpackCacheKey,
+    entry_dir: PathBuf,
+    manifest: crate::worker::rlib_unpack::CachedRlibManifest,
+    pin: crate::worker::rlib_unpack::RlibUnpackPinGuard,
+) {
+    let _pin = pin;
+    let Some(manifest_proto) = manifest.to_split_manifest_proto() else {
+        return;
+    };
+    let Ok(validated) = crate::dtlto_validate::validate_rlib_split_manifest(&manifest_proto)
+    else {
+        tracing::debug!(
+            job_id = %job_id,
+            rlib_digest = %key.rlib_digest,
+            "skipping rlib split publish: invalid split manifest"
+        );
+        return;
+    };
+
+    let mut slice_files: HashMap<String, (PathBuf, u64)> =
+        HashMap::with_capacity(validated.unique_slices.len());
+    for member in &manifest.split_members {
+        for slice in &member.slices {
+            slice_files
+                .entry(slice.digest.clone())
+                .or_insert_with(|| (entry_dir.join(&slice.file_name), slice.raw_size));
+        }
+    }
+
+    let mut shutdown_rx = cas_pool.subscribe_shutdown();
+    let mut pause_gate = bg_uploads.deferred_pause_gate();
+    if !wait_pause_or_shutdown(&mut pause_gate, &mut shutdown_rx).await {
+        return;
+    }
+
+    let mut plan_resp_opt = None;
+    for attempt in 0..=RLIB_SPLIT_GRANT_RETRY_BACKOFFS_MS.len() {
+        let req = RequestRlibSplitUploadPlanRequest {
+            job_id: job_id.clone(),
+            rlib_digest: key.rlib_digest.clone(),
+            extract_embedded_llvmbc: key.extract_embedded_llvmbc,
+            split_llvm_major: key.split_llvm_major,
+            split_uniquified: key.split_uniquified,
+            split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            manifest: Some(manifest_proto.clone()),
+        };
+        let mut client = dtlto_client.clone();
+        let rpc_res = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|&v| v) => return,
+            res = client.request_rlib_split_upload_plan(req) => res,
+        };
+        match rpc_res {
+            Ok(resp) => {
+                let inner = resp.into_inner();
+                if !inner.accepted
+                    && inner.rejected_reason.contains("no valid publish grant")
+                    && attempt < RLIB_SPLIT_GRANT_RETRY_BACKOFFS_MS.len()
+                {
+                    let backoff =
+                        Duration::from_millis(RLIB_SPLIT_GRANT_RETRY_BACKOFFS_MS[attempt]);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.wait_for(|&v| v) => return,
+                        () = tokio::time::sleep(backoff) => {}
+                    }
+                    continue;
+                }
+                plan_resp_opt = Some(inner);
+                break;
+            }
+            Err(status) => {
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    %status,
+                    "RequestRlibSplitUploadPlan failed; skipping split publish"
+                );
+                return;
+            }
+        }
+    }
+
+    let Some(plan_resp) = plan_resp_opt else {
+        return;
+    };
+    if !plan_resp.accepted
+        || plan_resp.ticket_id.is_empty()
+        || plan_resp.planned_slices.len() != validated.unique_slices.len()
+    {
+        tracing::debug!(
+            job_id = %job_id,
+            rlib_digest = %key.rlib_digest,
+            accepted = plan_resp.accepted,
+            rejected_reason = %plan_resp.rejected_reason,
+            planned = plan_resp.planned_slices.len(),
+            expected = validated.unique_slices.len(),
+            "RequestRlibSplitUploadPlan rejected or mismatched; skipping split publish"
+        );
+        return;
+    }
+
+    if !wait_pause_or_shutdown(&mut pause_gate, &mut shutdown_rx).await {
+        return;
+    }
+
+    let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
+    for planned in plan_resp.planned_slices {
+        while join_set.len() >= MAX_CONCURRENT_RLIB_SPLIT_UPLOADS {
+            let joined = match wait_upload_join_or_shutdown(&mut join_set, &mut shutdown_rx).await {
+                Ok(res) => res,
+                Err(()) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    tracing::debug!(
+                        job_id = %job_id,
+                        rlib_digest = %key.rlib_digest,
+                        "aborting rlib split slice upload on shutdown"
+                    );
+                    return;
+                }
+            };
+            match joined {
+                Some(Ok(Ok(()))) => {}
+                Some(Ok(Err(err))) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    tracing::debug!(
+                        job_id = %job_id,
+                        rlib_digest = %key.rlib_digest,
+                        error = %err,
+                        "rlib split slice upload failed; skipping confirm"
+                    );
+                    return;
+                }
+                Some(Err(err)) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    tracing::debug!(
+                        job_id = %job_id,
+                        rlib_digest = %key.rlib_digest,
+                        error = %err,
+                        "rlib split slice upload task panicked; skipping confirm"
+                    );
+                    return;
+                }
+                None => break,
+            }
+        }
+
+        if *shutdown_rx.borrow() {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            return;
+        }
+
+        let disposition = match RlibSplitSliceDisposition::try_from(planned.disposition) {
+            Ok(d) => d,
+            Err(_) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    digest = %planned.digest,
+                    disposition = planned.disposition,
+                    "unknown rlib split slice disposition; skipping confirm"
+                );
+                return;
+            }
+        };
+        match disposition {
+            RlibSplitSliceDisposition::AlreadyPresent => continue,
+            RlibSplitSliceDisposition::Unspecified => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    digest = %planned.digest,
+                    "unspecified rlib split slice disposition; skipping confirm"
+                );
+                return;
+            }
+            RlibSplitSliceDisposition::PresignedPut | RlibSplitSliceDisposition::GrpcUpload => {}
+        }
+
+        let Some((slice_path, raw_size)) = slice_files.get(&planned.digest).cloned() else {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            tracing::debug!(
+                job_id = %job_id,
+                rlib_digest = %key.rlib_digest,
+                digest = %planned.digest,
+                "planned rlib split slice missing from manifest slice map; skipping confirm"
+            );
+            return;
+        };
+
+        let cas_pool_c = Arc::clone(&cas_pool);
+        let cas_tmp_c = cas_tmp_dir.clone();
+        let bg_uploads_c = Arc::clone(&bg_uploads);
+        let mut task_shutdown_rx = cas_pool.subscribe_shutdown();
+        join_set.spawn(async move {
+            match disposition {
+                RlibSplitSliceDisposition::PresignedPut => {
+                    let parsed_url = validate_presigned_url(&planned.presigned_put_url)?;
+                    if !wait_pause_or_shutdown(
+                        &mut bg_uploads_c.deferred_pause_gate(),
+                        &mut task_shutdown_rx,
+                    )
+                    .await
+                    {
+                        anyhow::bail!("worker CAS pool shutting down");
+                    }
+                    let src_path = slice_path.clone();
+                    let compress_fut = tokio::task::spawn_blocking(move || {
+                        compress_file_to_zstd_temp(&src_path, raw_size, &cas_tmp_c)
+                    });
+                    let (tmp_path, zst_size) = tokio::select! {
+                        biased;
+                        _ = task_shutdown_rx.wait_for(|&v| v) => {
+                            anyhow::bail!("worker CAS pool shutting down");
+                        }
+                        res = compress_fut => {
+                            res.map_err(|e| {
+                                anyhow::anyhow!(
+                                    "zstd compress task panicked for rlib split slice {}: {e}",
+                                    planned.digest
+                                )
+                            })??
+                        }
+                    };
+                    let put_res = tokio::select! {
+                        biased;
+                        _ = task_shutdown_rx.wait_for(|&v| v) => {
+                            Err(anyhow::anyhow!("worker CAS pool shutting down"))
+                        }
+                        res = put_presigned_with_retry(
+                            &cas_pool_c.http_client,
+                            &parsed_url,
+                            PresignedPutSource::TempFile {
+                                path: &tmp_path,
+                                size_bytes: zst_size,
+                            },
+                            "rlib-split-slice",
+                        ) => res.map_err(anyhow::Error::msg),
+                    };
+                    drop(tmp_path);
+                    put_res?;
+                    Ok(())
+                }
+                RlibSplitSliceDisposition::GrpcUpload => {
+                    if !wait_pause_or_shutdown(
+                        &mut bg_uploads_c.deferred_pause_gate(),
+                        &mut task_shutdown_rx,
+                    )
+                    .await
+                    {
+                        anyhow::bail!("worker CAS pool shutting down");
+                    }
+                    let (chunk_rx, enc_err, mut enc_guard, mut bridge_guard) =
+                        spawn_file_chunk_stream(
+                            planned.digest.clone(),
+                            slice_path,
+                            raw_size,
+                            Some(bg_uploads_c.deferred_pause_gate()),
+                        );
+                    let mut client = cas_pool_c.next_client();
+                    let rpc_res = tokio::select! {
+                        biased;
+                        _ = task_shutdown_rx.wait_for(|&v| v) => {
+                            anyhow::bail!("worker CAS pool shutting down");
+                        }
+                        res = client.upload_blob(ReceiverStream::new(chunk_rx)) => res,
+                    };
+                    if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                        anyhow::bail!("stream encode failed for {}: {err}", planned.digest);
+                    }
+                    rpc_res.map_err(|status| {
+                        anyhow::anyhow!("UploadBlob failed for {}: {status}", planned.digest)
+                    })?;
+                    let _ = (&mut bridge_guard.0).await;
+                    let _ = (&mut enc_guard.0).await;
+                    if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                        anyhow::bail!("stream encode failed for {}: {err}", planned.digest);
+                    }
+                    Ok(())
+                }
+                RlibSplitSliceDisposition::AlreadyPresent
+                | RlibSplitSliceDisposition::Unspecified => {
+                    anyhow::bail!("unexpected rlib split slice disposition")
+                }
+            }
+        });
+    }
+
+    while !join_set.is_empty() {
+        let joined = match wait_upload_join_or_shutdown(&mut join_set, &mut shutdown_rx).await {
+            Ok(res) => res,
+            Err(()) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    "aborting rlib split slice upload on shutdown"
+                );
+                return;
+            }
+        };
+        match joined {
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(err))) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    error = %err,
+                    "rlib split slice upload failed; skipping confirm"
+                );
+                return;
+            }
+            Some(Err(err)) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    error = %err,
+                    "rlib split slice upload task panicked; skipping confirm"
+                );
+                return;
+            }
+            None => break,
+        }
+    }
+
+    let mut client = dtlto_client;
+    let confirm_res = tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|&v| v) => return,
+        res = client.confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+            ticket_id: plan_resp.ticket_id,
+        }) => res,
+    };
+    match confirm_res {
+        Ok(resp) => {
+            let inner = resp.into_inner();
+            tracing::debug!(
+                job_id = %job_id,
+                rlib_digest = %key.rlib_digest,
+                confirmed = inner.confirmed,
+                error = %inner.error,
+                "completed rlib split publish confirmation"
+            );
+        }
+        Err(status) => {
+            tracing::debug!(
+                job_id = %job_id,
+                rlib_digest = %key.rlib_digest,
+                %status,
+                "ConfirmRlibSplitUpload failed"
+            );
+        }
+    }
+}
+
+struct SessionRlibSplitFetcher {
+    link_job_id: String,
+    dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: Arc<WorkerCasPool>,
+    rt_handle: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for SessionRlibSplitFetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionRlibSplitFetcher")
+            .field("link_job_id", &self.link_job_id)
+            .finish_non_exhaustive()
+    }
+}
+
+async fn wait_atomic_cancel(cancel: &AtomicBool) {
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    loop {
+        tokio::time::sleep(Duration::from_millis(RLIB_SPLIT_CANCEL_POLL_MS)).await;
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+    }
+}
+
+async fn drain_split_downloads(
+    join_set: &mut JoinSet<Result<(String, PathBuf), bool>>,
+    cancel_token: &crate::worker::executor::DtltoCancelToken,
+    cancel: &AtomicBool,
+    task_cancelled: bool,
+) -> Result<HashMap<String, PathBuf>, bool> {
+    let is_cancelled = cancel.load(Ordering::Acquire) || task_cancelled;
+    cancel_token.cancel();
+    while join_set.join_next().await.is_some() {}
+    Err(is_cancelled)
+}
+
+async fn download_one_split_slice(
+    dl: RlibSplitSliceDownload,
+    dest_dir: PathBuf,
+    cas_pool: Arc<WorkerCasPool>,
+    cancel_tok: crate::worker::executor::DtltoCancelToken,
+    mut task_shutdown_rx: watch::Receiver<bool>,
+) -> Result<(String, PathBuf), bool> {
+    if cancel_tok.is_cancelled() {
+        return Err(true);
+    }
+    if *task_shutdown_rx.borrow()
+        || !crate::dtlto_validate::is_valid_blake3_hex(&dl.digest)
+        || dl.raw_size == 0
+    {
+        return Err(false);
+    }
+
+    let target_path = dest_dir.join(format!("dl_{}.bc", dl.digest));
+
+    if !dl.presigned_get_url.is_empty() {
+        let cancel_tok_c = cancel_tok.clone();
+        let dest_dir_c = dest_dir.clone();
+        let target_path_c = target_path.clone();
+        let expected_digest = dl.digest.clone();
+        let expected_raw_size = dl.raw_size;
+        let url_res = stream_presigned_get_to_blocking(
+            &cas_pool.http_client,
+            &dl.presigned_get_url,
+            task_shutdown_rx.clone(),
+            Some(&cancel_tok),
+            move |channel_reader| -> anyhow::Result<()> {
+                use std::io::{Read as _, Seek as _, Write as _};
+                let decoder = new_dtlto_zstd_decoder(channel_reader)?;
+                let cancel_reader = CancellableReader {
+                    inner: decoder,
+                    cancel: cancel_tok_c.clone(),
+                };
+                let mut limited = cancel_reader.take(expected_raw_size.saturating_add(1));
+                let mut tmp = tempfile::NamedTempFile::new_in(&dest_dir_c)?;
+                let mut hasher = blake3::Hasher::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut total: u64 = 0;
+                loop {
+                    if cancel_tok_c.is_cancelled() {
+                        anyhow::bail!("DTLTO materialization cancelled");
+                    }
+                    let n = match limited.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            return Err(anyhow::Error::from(e).context(format!(
+                                "rlib split slice {expected_digest} zstd decode failed"
+                            )));
+                        }
+                    };
+                    total = total.checked_add(n as u64).ok_or_else(|| {
+                        anyhow::anyhow!("rlib split slice {expected_digest} size overflow")
+                    })?;
+                    anyhow::ensure!(
+                        total <= expected_raw_size,
+                        "rlib split slice {expected_digest} exceeded expected raw_size {expected_raw_size}"
+                    );
+                    hasher.update(&buf[..n]);
+                    tmp.write_all(&buf[..n])?;
+                }
+                anyhow::ensure!(
+                    total == expected_raw_size,
+                    "rlib split slice {expected_digest} size mismatch: expected {expected_raw_size}, got {total}"
+                );
+                let actual_digest = hasher.finalize();
+                anyhow::ensure!(
+                    actual_digest.to_hex().as_str() == expected_digest,
+                    "rlib split slice digest mismatch: expected {expected_digest}, got {}",
+                    actual_digest.to_hex()
+                );
+                tmp.as_file_mut().flush()?;
+                tmp.as_file_mut().seek(std::io::SeekFrom::Start(0))?;
+                let is_bc = crate::worker::bitcode::is_llvm_bitcode_reader(
+                    tmp.as_file_mut(),
+                    0,
+                    expected_raw_size,
+                )?;
+                anyhow::ensure!(
+                    is_bc,
+                    "rlib split slice {expected_digest} is not valid LLVM bitcode"
+                );
+                tmp.persist(&target_path_c).map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed persisting rlib split slice {} to {}: {}",
+                        expected_digest,
+                        target_path_c.display(),
+                        e.error
+                    )
+                })?;
+                Ok(())
+            },
+        )
+        .await;
+        match url_res {
+            Ok(()) => return Ok((dl.digest, target_path)),
+            Err(err) => {
+                if cancel_tok.is_cancelled() {
+                    return Err(true);
+                }
+                if *task_shutdown_rx.borrow() {
+                    return Err(false);
+                }
+                tracing::debug!(
+                    digest = %dl.digest,
+                    error = %err,
+                    "rlib split presigned GET failed; falling back to gRPC DownloadBlob"
+                );
+            }
+        }
+    }
+
+    // Attempt 2: gRPC DownloadBlob fallback (or direct when presigned_get_url is empty).
+    let mut client = cas_pool.next_client();
+    let req = DownloadBlobRequest {
+        digest: dl.digest.clone(),
+        preferred_zstd_level: 0,
+    };
+    let mut stream = tokio::select! {
+        biased;
+        _ = cancel_tok.cancelled() => return Err(true),
+        _ = task_shutdown_rx.wait_for(|&v| v) => return Err(false),
+        res = client.download_blob(req) => match res {
+            Ok(resp) => resp.into_inner(),
+            Err(status) => {
+                tracing::debug!(
+                    digest = %dl.digest,
+                    %status,
+                    "DownloadBlob RPC failed for rlib split slice"
+                );
+                return Err(cancel_tok.is_cancelled());
+            }
+        }
+    };
+
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(4);
+    let cancel_tok_c = cancel_tok.clone();
+    let dest_dir_c = dest_dir;
+    let target_path_c = target_path.clone();
+    let expected_digest = dl.digest.clone();
+    let expected_raw_size = dl.raw_size;
+    let blocking_handle = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        use std::io::{Seek as _, Write as _};
+        let mut tmp = tempfile::NamedTempFile::new_in(&dest_dir_c)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut chunk_idx = 0usize;
+        let mut expected_total = 0u64;
+        let mut expected_offset = 0u64;
+
+        loop {
+            if cancel_tok_c.is_cancelled() {
+                anyhow::bail!("DTLTO materialization cancelled");
+            }
+            let chunk = match chunk_rx.blocking_recv() {
+                Some(Some(c)) => c,
+                Some(None) => break,
+                None => anyhow::bail!("DownloadBlob stream aborted for {expected_digest}"),
+            };
+            if cancel_tok_c.is_cancelled() {
+                anyhow::bail!("DTLTO materialization cancelled");
+            }
+
+            if chunk_idx == 0 {
+                if chunk.digest != expected_digest {
+                    anyhow::bail!(
+                        "DownloadBlob chunk 0 digest mismatch: expected {expected_digest}, got {}",
+                        chunk.digest
+                    );
+                }
+                if chunk.offset != 0 {
+                    anyhow::bail!("DownloadBlob chunk 0 offset must be 0, got {}", chunk.offset);
+                }
+                expected_total = chunk.total_size;
+                if expected_total != expected_raw_size {
+                    anyhow::bail!(
+                        "DownloadBlob chunk 0 total_size mismatch for {expected_digest}: expected {expected_raw_size}, got {expected_total}"
+                    );
+                }
+                if chunk.raw_len == 0 {
+                    anyhow::bail!(
+                        "DownloadBlob zero-progress chunk 0 for non-empty slice {expected_digest}"
+                    );
+                }
+            } else {
+                if !chunk.digest.is_empty() && chunk.digest != expected_digest {
+                    anyhow::bail!(
+                        "DownloadBlob chunk {chunk_idx} digest mismatch: expected {expected_digest}, got {}",
+                        chunk.digest
+                    );
+                }
+                if chunk.total_size != 0 && chunk.total_size != expected_total {
+                    anyhow::bail!(
+                        "DownloadBlob chunk {chunk_idx} total_size mismatch: expected {expected_total}, got {}",
+                        chunk.total_size
+                    );
+                }
+                if chunk.raw_len == 0 {
+                    anyhow::bail!(
+                        "DownloadBlob unexpected empty chunk {chunk_idx} for {expected_digest}"
+                    );
+                }
+            }
+
+            if chunk.offset != expected_offset {
+                anyhow::bail!(
+                    "DownloadBlob non-contiguous offset at chunk {chunk_idx}: expected {expected_offset}, got {}",
+                    chunk.offset
+                );
+            }
+
+            let raw_len = usize::try_from(chunk.raw_len)
+                .map_err(|_| anyhow::anyhow!("DownloadBlob chunk raw_len overflow"))?;
+            let raw = decompress_chunk(&chunk.zstd_data, raw_len)?;
+
+            let next_offset = expected_offset
+                .checked_add(raw.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("DownloadBlob size overflow for {expected_digest}"))?;
+            if next_offset > expected_total {
+                anyhow::bail!(
+                    "DownloadBlob chunk exceeds declared total_size {expected_total}: {next_offset} > {expected_total}"
+                );
+            }
+
+            hasher.update(&raw);
+            tmp.write_all(&raw)?;
+            expected_offset = next_offset;
+            chunk_idx += 1;
+        }
+
+        if chunk_idx == 0 {
+            anyhow::bail!("empty DownloadBlob stream for {expected_digest}");
+        }
+        if expected_offset != expected_total {
+            anyhow::bail!(
+                "DownloadBlob truncated for {expected_digest}: expected {expected_total} bytes, got {expected_offset}"
+            );
+        }
+        let actual_digest = hasher.finalize();
+        anyhow::ensure!(
+            actual_digest.to_hex().as_str() == expected_digest,
+            "rlib split slice digest mismatch: expected {expected_digest}, got {}",
+            actual_digest.to_hex()
+        );
+        tmp.as_file_mut().flush()?;
+        tmp.as_file_mut().seek(std::io::SeekFrom::Start(0))?;
+        let is_bc = crate::worker::bitcode::is_llvm_bitcode_reader(
+            tmp.as_file_mut(),
+            0,
+            expected_raw_size,
+        )?;
+        anyhow::ensure!(
+            is_bc,
+            "rlib split slice {expected_digest} is not valid LLVM bitcode"
+        );
+        tmp.persist(&target_path_c).map_err(|e| {
+            anyhow::anyhow!(
+                "failed persisting rlib split slice {} to {}: {}",
+                expected_digest,
+                target_path_c.display(),
+                e.error
+            )
+        })?;
+        Ok(())
+    });
+
+    enum PumpEv {
+        Cancelled,
+        Shutdown,
+        Msg(Result<Option<BlobChunk>, tonic::Status>),
+    }
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = cancel_tok.cancelled() => PumpEv::Cancelled,
+            _ = task_shutdown_rx.wait_for(|&v| v) => PumpEv::Shutdown,
+            res = stream.message() => PumpEv::Msg(res),
+        };
+        match ev {
+            PumpEv::Cancelled => {
+                drop(chunk_tx);
+                let _ = blocking_handle.await;
+                return Err(true);
+            }
+            PumpEv::Shutdown => {
+                drop(chunk_tx);
+                let _ = blocking_handle.await;
+                return Err(false);
+            }
+            PumpEv::Msg(Ok(Some(chunk))) => {
+                enum SendEv {
+                    Cancelled,
+                    Shutdown,
+                    Sent(Result<(), mpsc::error::SendError<Option<BlobChunk>>>),
+                }
+                let sev = tokio::select! {
+                    biased;
+                    _ = cancel_tok.cancelled() => SendEv::Cancelled,
+                    _ = task_shutdown_rx.wait_for(|&v| v) => SendEv::Shutdown,
+                    res = chunk_tx.send(Some(chunk)) => SendEv::Sent(res),
+                };
+                match sev {
+                    SendEv::Cancelled => {
+                        drop(chunk_tx);
+                        let _ = blocking_handle.await;
+                        return Err(true);
+                    }
+                    SendEv::Shutdown => {
+                        drop(chunk_tx);
+                        let _ = blocking_handle.await;
+                        return Err(false);
+                    }
+                    SendEv::Sent(Ok(())) => {}
+                    SendEv::Sent(Err(_)) => break,
+                }
+            }
+            PumpEv::Msg(Ok(None)) => {
+                enum EofSendEv {
+                    Cancelled,
+                    Shutdown,
+                    Sent,
+                }
+                let eof_ev = tokio::select! {
+                    biased;
+                    _ = cancel_tok.cancelled() => EofSendEv::Cancelled,
+                    _ = task_shutdown_rx.wait_for(|&v| v) => EofSendEv::Shutdown,
+                    _ = chunk_tx.send(None) => EofSendEv::Sent,
+                };
+                match eof_ev {
+                    EofSendEv::Cancelled => {
+                        drop(chunk_tx);
+                        let _ = blocking_handle.await;
+                        return Err(true);
+                    }
+                    EofSendEv::Shutdown => {
+                        drop(chunk_tx);
+                        let _ = blocking_handle.await;
+                        return Err(false);
+                    }
+                    EofSendEv::Sent => break,
+                }
+            }
+            PumpEv::Msg(Err(status)) => {
+                drop(chunk_tx);
+                let _ = blocking_handle.await;
+                tracing::debug!(
+                    digest = %dl.digest,
+                    %status,
+                    "DownloadBlob stream failed for rlib split slice"
+                );
+                return Err(cancel_tok.is_cancelled());
+            }
+        }
+    }
+
+    drop(chunk_tx);
+    let blocking_res = blocking_handle.await;
+    match blocking_res {
+        Ok(Ok(())) => Ok((dl.digest, target_path)),
+        Ok(Err(err)) => {
+            tracing::debug!(
+                digest = %dl.digest,
+                error = %err,
+                "DownloadBlob verification/write failed for rlib split slice"
+            );
+            Err(cancel_tok.is_cancelled())
+        }
+        Err(err) => {
+            tracing::debug!(
+                digest = %dl.digest,
+                error = %err,
+                "DownloadBlob blocking task panicked for rlib split slice"
+            );
+            Err(cancel_tok.is_cancelled())
+        }
+    }
+}
+
+impl crate::worker::rlib_unpack::RlibSplitRemoteFetcher for SessionRlibSplitFetcher {
+    fn lookup_split_manifest(
+        &self,
+        key: &crate::worker::rlib_unpack::RlibUnpackCacheKey,
+        cancel: &AtomicBool,
+    ) -> crate::worker::rlib_unpack::RemoteRlibSplitLookup {
+        use crate::worker::rlib_unpack::RemoteRlibSplitLookup;
+        if cancel.load(Ordering::Acquire) {
+            return RemoteRlibSplitLookup::Cancelled;
+        }
+        if key.split_llvm_major == 0 {
+            return RemoteRlibSplitLookup::Miss {
+                grant_recorded: false,
+            };
+        }
+        let link_job_id = self.link_job_id.clone();
+        let mut client = self.dtlto_client.clone();
+        let mut shutdown_rx = self.cas_pool.subscribe_shutdown();
+        let req = LookupRlibSplitCacheRequest {
+            link_job_id,
+            rlib_digest: key.rlib_digest.clone(),
+            extract_embedded_llvmbc: key.extract_embedded_llvmbc,
+            split_llvm_major: key.split_llvm_major,
+            split_uniquified: key.split_uniquified,
+            split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        };
+        self.rt_handle.block_on(async move {
+            if *shutdown_rx.borrow() {
+                return RemoteRlibSplitLookup::Miss {
+                    grant_recorded: false,
+                };
+            }
+            tokio::select! {
+                biased;
+                _ = wait_atomic_cancel(cancel) => RemoteRlibSplitLookup::Cancelled,
+                _ = shutdown_rx.wait_for(|&v| v) => RemoteRlibSplitLookup::Miss {
+                    grant_recorded: false,
+                },
+                res = tokio::time::timeout(
+                    RLIB_SPLIT_LOOKUP_TIMEOUT,
+                    client.lookup_rlib_split_cache(req),
+                ) => match res {
+                    Ok(Ok(resp)) => {
+                        let inner = resp.into_inner();
+                        if inner.hit
+                            && let Some(manifest) = inner.manifest
+                        {
+                            RemoteRlibSplitLookup::Hit(
+                                crate::worker::rlib_unpack::RemoteRlibSplitHit {
+                                    manifest,
+                                    downloads: inner.downloads,
+                                },
+                            )
+                        } else {
+                            RemoteRlibSplitLookup::Miss {
+                                grant_recorded: !inner.hit,
+                            }
+                        }
+                    }
+                    Ok(Err(status)) => {
+                        tracing::debug!(
+                            link_job_id = %self.link_job_id,
+                            rlib_digest = %key.rlib_digest,
+                            %status,
+                            "LookupRlibSplitCache RPC failed; failing open"
+                        );
+                        RemoteRlibSplitLookup::Miss {
+                            grant_recorded: false,
+                        }
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(
+                            link_job_id = %self.link_job_id,
+                            rlib_digest = %key.rlib_digest,
+                            "LookupRlibSplitCache RPC timed out; failing open"
+                        );
+                        RemoteRlibSplitLookup::Miss {
+                            grant_recorded: false,
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn download_split_slices(
+        &self,
+        downloads: &[RlibSplitSliceDownload],
+        dest_dir: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<HashMap<String, PathBuf>, bool> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(true);
+        }
+        if downloads.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.rt_handle.block_on(async {
+            let cancel_token = crate::worker::executor::DtltoCancelToken::new();
+            let mut join_set: JoinSet<Result<(String, PathBuf), bool>> = JoinSet::new();
+            let mut shutdown_rx = self.cas_pool.subscribe_shutdown();
+            let mut out: HashMap<String, PathBuf> = HashMap::with_capacity(downloads.len());
+
+            enum StepEv {
+                Cancel,
+                Shutdown,
+                Joined(Option<Result<Result<(String, PathBuf), bool>, tokio::task::JoinError>>),
+            }
+
+            for dl in downloads {
+                while join_set.len() >= MAX_CONCURRENT_RLIB_SPLIT_DOWNLOADS {
+                    let ev = tokio::select! {
+                        biased;
+                        _ = wait_atomic_cancel(cancel) => StepEv::Cancel,
+                        _ = shutdown_rx.wait_for(|&v| v) => StepEv::Shutdown,
+                        res = join_set.join_next() => StepEv::Joined(res),
+                    };
+                    match ev {
+                        StepEv::Cancel | StepEv::Shutdown => {
+                            return drain_split_downloads(&mut join_set, &cancel_token, cancel, false)
+                                .await;
+                        }
+                        StepEv::Joined(Some(Ok(Ok((digest, path))))) => {
+                            out.insert(digest, path);
+                        }
+                        StepEv::Joined(Some(Ok(Err(task_cancelled)))) => {
+                            return drain_split_downloads(
+                                &mut join_set,
+                                &cancel_token,
+                                cancel,
+                                task_cancelled,
+                            )
+                            .await;
+                        }
+                        StepEv::Joined(Some(Err(_panic))) => {
+                            return drain_split_downloads(&mut join_set, &cancel_token, cancel, false)
+                                .await;
+                        }
+                        StepEv::Joined(None) => break,
+                    }
+                }
+
+                if cancel.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+                    return drain_split_downloads(&mut join_set, &cancel_token, cancel, false).await;
+                }
+
+                let cancel_tok = cancel_token.clone();
+                let task_shutdown_rx = self.cas_pool.subscribe_shutdown();
+                let dest_dir_c = dest_dir.to_path_buf();
+                let dl_c = dl.clone();
+                let cas_pool_c = Arc::clone(&self.cas_pool);
+                join_set.spawn(download_one_split_slice(
+                    dl_c,
+                    dest_dir_c,
+                    cas_pool_c,
+                    cancel_tok,
+                    task_shutdown_rx,
+                ));
+            }
+
+            while !join_set.is_empty() {
+                let ev = tokio::select! {
+                    biased;
+                    _ = wait_atomic_cancel(cancel) => StepEv::Cancel,
+                    _ = shutdown_rx.wait_for(|&v| v) => StepEv::Shutdown,
+                    res = join_set.join_next() => StepEv::Joined(res),
+                };
+                match ev {
+                    StepEv::Cancel | StepEv::Shutdown => {
+                        return drain_split_downloads(&mut join_set, &cancel_token, cancel, false)
+                            .await;
+                    }
+                    StepEv::Joined(Some(Ok(Ok((digest, path))))) => {
+                        out.insert(digest, path);
+                    }
+                    StepEv::Joined(Some(Ok(Err(task_cancelled)))) => {
+                        return drain_split_downloads(
+                            &mut join_set,
+                            &cancel_token,
+                            cancel,
+                            task_cancelled,
+                        )
+                        .await;
+                    }
+                    StepEv::Joined(Some(Err(_panic))) => {
+                        return drain_split_downloads(&mut join_set, &cancel_token, cancel, false)
+                            .await;
+                    }
+                    StepEv::Joined(None) => break,
+                }
+            }
+
+            if cancel.load(Ordering::Acquire) {
+                return Err(true);
+            }
+            Ok(out)
+        })
+    }
+}
+
+fn validate_dtlto_s3_upload_plan(plan: &DtltoS3UploadPlan) -> Result<reqwest::Url, String> {
+    let parsed_url = validate_presigned_url(&plan.presigned_put_url)
+        .map_err(|e| format!("invalid DTLTO S3 upload plan {} URL: {e}", plan.item_id))?;
+    if plan.is_pack {
+        if plan.member_digests.is_empty() {
+            return Err(format!(
+                "DTLTO S3 pack upload plan {} has empty member_digests",
+                plan.item_id
+            ));
+        }
+    } else if plan.member_digests.len() != 1 {
+        return Err(format!(
+            "DTLTO S3 standalone upload plan {} must have 1 member_digest, got {}",
+            plan.item_id,
+            plan.member_digests.len()
+        ));
+    }
+    Ok(parsed_url)
+}
+
+fn encode_standalone_dtlto_s3_zstd(
+    digest: &str,
+    host_file: &ConfinedHostFile,
+    work_dir: &Path,
+) -> anyhow::Result<Result<Vec<u8>, (tempfile::TempPath, u64)>> {
+    use anyhow::Context as _;
+    use std::io::{Read as _, Write as _};
+
+    let mut file =
+        crate::worker::safe_fs::open_confined_regular_file(&host_file.root_dir, &host_file.rel_path)
+            .with_context(|| format!("failed opening confined DTLTO blob {digest}"))?;
+    let meta_len = file
+        .metadata()
+        .with_context(|| format!("failed stat on confined DTLTO blob {digest}"))?
+        .len();
+    anyhow::ensure!(
+        meta_len == host_file.size_bytes,
+        "DTLTO blob {digest} size changed: expected {}, got {meta_len}",
+        host_file.size_bytes
+    );
+
+    if host_file.size_bytes <= DTLTO_S3_STANDALONE_STREAM_THRESHOLD_BYTES {
+        let raw = crate::worker::safe_fs::read_opened_file_bounded(
+            &mut file,
+            DTLTO_S3_STANDALONE_STREAM_THRESHOLD_BYTES as usize,
+        )
+        .with_context(|| format!("failed reading confined DTLTO blob {digest}"))?;
+        anyhow::ensure!(
+            raw.len() as u64 == host_file.size_bytes,
+            "DTLTO blob {digest} size mismatch: expected {}, got {}",
+            host_file.size_bytes,
+            raw.len()
+        );
+        let actual_digest = blake3::hash(&raw).to_hex().to_string();
+        anyhow::ensure!(
+            actual_digest == digest,
+            "DTLTO blob {digest} BLAKE3 mismatch: got {actual_digest}"
+        );
+        let compressed = zstd::bulk::compress(&raw, crate::worker::bitcode::BITCODE_ZSTD_LEVEL)
+            .with_context(|| format!("failed compressing DTLTO blob {digest}"))?;
+        return Ok(Ok(compressed));
+    }
+
+    let tmp = tempfile::NamedTempFile::new_in(work_dir).with_context(|| {
+        format!(
+            "failed creating DTLTO S3 staging temp file in {}",
+            work_dir.display()
+        )
+    })?;
+    let counting = CountingWriter {
+        inner: std::io::BufWriter::new(tmp),
+        bytes_written: 0,
+    };
+    let mut encoder = zstd::stream::write::Encoder::new(
+        counting,
+        crate::worker::bitcode::BITCODE_ZSTD_LEVEL,
+    )
+    .with_context(|| format!("failed initializing zstd encoder for DTLTO blob {digest}"))?;
+    crate::cas::configure_zstd_encoder_for_size(&mut encoder, host_file.size_bytes).with_context(
+        || format!("failed configuring zstd multithread encoder for DTLTO blob {digest}"),
+    )?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut remaining = host_file.size_bytes;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = match file.read(&mut buf[..want]) {
+            Ok(0) => {
+                anyhow::bail!(
+                    "DTLTO blob {digest} truncated before expected {} bytes",
+                    host_file.size_bytes
+                );
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(anyhow::Error::from(e)
+                    .context(format!("failed reading confined DTLTO blob {digest}")));
+            }
+        };
+        hasher.update(&buf[..n]);
+        encoder.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => {
+                anyhow::bail!("DTLTO blob {digest} grew past {}", host_file.size_bytes);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(anyhow::Error::from(e)
+                    .context(format!("failed verifying DTLTO blob {digest} EOF")));
+            }
+        }
+    }
+    let actual_digest = hasher.finalize().to_hex().to_string();
+    anyhow::ensure!(
+        actual_digest == digest,
+        "DTLTO blob {digest} BLAKE3 mismatch: got {actual_digest}"
+    );
+    let mut counting = encoder.finish()?;
+    counting.flush()?;
+    let zst_size = counting.bytes_written;
+    let tmp = counting
+        .inner
+        .into_inner()
+        .map_err(|e| anyhow::anyhow!("failed flushing DTLTO S3 zstd temp file: {}", e.error()))?;
+    Ok(Err((tmp.into_temp_path(), zst_size)))
+}
+
+async fn upload_dtlto_s3_plans(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    plans: &[DtltoS3UploadPlan],
+    files: &HashMap<String, ConfinedHostFile>,
+) -> Result<(), String> {
+    if plans.is_empty() {
+        return Ok(());
+    }
+
+    let sem = Arc::new(Semaphore::new(DTLTO_S3_UPLOAD_CONCURRENCY));
+    let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
+
+    for plan in plans {
+        let parsed_url = match validate_dtlto_s3_upload_plan(plan) {
+            Ok(u) => u,
+            Err(e) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(e);
+            }
+        };
+
+        let mut member_files = Vec::with_capacity(plan.member_digests.len());
+        for digest in &plan.member_digests {
+            let Some(host_file) = files.get(digest).cloned() else {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(format!(
+                    "missing ConfinedHostFile for DTLTO S3 upload plan {} member {digest}",
+                    plan.item_id
+                ));
+            };
+            member_files.push((digest.clone(), host_file));
+        }
+
+        let item_id = plan.item_id.clone();
+        let is_pack = plan.is_pack;
+        let http = cas_pool.http_client.clone();
+        let work_dir = sandbox_mgr.work_dir.clone();
+        let sem_c = Arc::clone(&sem);
+
+        join_set.spawn(async move {
+            let _permit = sem_c
+                .acquire_owned()
+                .await
+                .map_err(|_| "DTLTO S3 upload semaphore closed".to_string())?;
+            if is_pack {
+                let pack_item_id = item_id.clone();
+                let zstd_pack = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+                    let member_digests: Vec<String> =
+                        member_files.iter().map(|(d, _)| d.clone()).collect();
+                    let file_map: HashMap<String, ConfinedHostFile> =
+                        member_files.into_iter().collect();
+                    crate::dtlto_pack::encode_dtlto_pack_zstd_from_readers(
+                        &member_digests,
+                        |digest| {
+                            let hf = file_map.get(digest).ok_or_else(|| {
+                                anyhow::anyhow!("missing file for pack member {digest}")
+                            })?;
+                            let file = crate::worker::safe_fs::open_confined_regular_file(
+                                &hf.root_dir,
+                                &hf.rel_path,
+                            )?;
+                            let meta_len = file.metadata()?.len();
+                            anyhow::ensure!(
+                                meta_len == hf.size_bytes,
+                                "DTLTO pack member {digest} size changed: expected {}, got {meta_len}",
+                                hf.size_bytes
+                            );
+                            Ok((
+                                Box::new(std::io::BufReader::new(file)) as Box<dyn std::io::Read>,
+                                hf.size_bytes,
+                            ))
+                        },
+                    )
+                })
+                .await
+                .map_err(|e| format!("DTLTO pack {item_id} encode task panicked: {e}"))?
+                .map_err(|e| format!("DTLTO pack {item_id} encode failed: {e:#}"))?;
+
+                put_presigned_with_retry(
+                    &http,
+                    &parsed_url,
+                    PresignedPutSource::Bytes(zstd_pack.into()),
+                    &format!("DTLTO pack {pack_item_id}"),
+                )
+                .await
+            } else {
+                let (digest, host_file) = member_files
+                    .into_iter()
+                    .next()
+                    .expect("validated single standalone member");
+                let digest_c = digest.clone();
+                let encoded = tokio::task::spawn_blocking(move || {
+                    encode_standalone_dtlto_s3_zstd(&digest_c, &host_file, &work_dir)
+                })
+                .await
+                .map_err(|e| format!("DTLTO blob {digest} encode task panicked: {e}"))?
+                .map_err(|e| format!("DTLTO blob {digest} encode failed: {e:#}"))?;
+
+                match encoded {
+                    Ok(zstd_bytes) => {
+                        put_presigned_with_retry(
+                            &http,
+                            &parsed_url,
+                            PresignedPutSource::Bytes(zstd_bytes.into()),
+                            &format!("DTLTO blob {digest}"),
+                        )
+                        .await
+                    }
+                    Err((temp_path, zst_size)) => {
+                        let res = put_presigned_with_retry(
+                            &http,
+                            &parsed_url,
+                            PresignedPutSource::TempFile {
+                                path: temp_path.as_ref(),
+                                size_bytes: zst_size,
+                            },
+                            &format!("DTLTO blob {digest}"),
+                        )
+                        .await;
+                        drop(temp_path);
+                        res
+                    }
+                }
+            }
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(err);
+            }
+            Err(err) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(format!("DTLTO S3 upload task panicked: {err}"));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn upload_dtlto_transient_files(
+    dtlto_client: &DtltoServiceClient<CoordinatorChannel>,
+    batch_id: &str,
+    upload_items: Vec<(String, ConfinedHostFile)>,
+) -> Result<(), String> {
+    if upload_items.is_empty() {
+        return Ok(());
+    }
+    let expected_blobs = upload_items.len();
+    let (chunk_tx, chunk_rx) = mpsc::channel::<DtltoTransientChunk>(8);
+    let batch_id_c = batch_id.to_string();
+    let prod_handle = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Read as _;
+
+        for (digest, host_file) in upload_items {
+            let mut file = crate::worker::safe_fs::open_confined_regular_file(
+                &host_file.root_dir,
+                &host_file.rel_path,
+            )
+            .map_err(|e| format!("failed opening confined DTLTO blob {digest}: {e}"))?;
+            let meta_len = file
+                .metadata()
+                .map_err(|e| format!("failed stat on confined DTLTO blob {digest}: {e}"))?
+                .len();
+            if meta_len != host_file.size_bytes {
+                return Err(format!(
+                    "DTLTO blob {digest} size changed: expected {}, got {meta_len}",
+                    host_file.size_bytes
+                ));
+            }
+            let level = adaptive_zstd_level(host_file.size_bytes);
+            if host_file.size_bytes == 0 {
+                let mut extra = [0u8; 1];
+                let n = file.read(&mut extra).map_err(|e| {
+                    format!("failed verifying empty DTLTO blob {digest} EOF: {e}")
+                })?;
+                if n != 0 {
+                    return Err(format!("DTLTO blob {digest} grew past 0 bytes"));
+                }
+                let chunk = DtltoTransientChunk {
+                    batch_id: batch_id_c.clone(),
+                    digest,
+                    total_size: 0,
+                    offset: 0,
+                    zstd_data: Vec::new(),
+                    raw_len: 0,
+                };
+                if chunk_tx.blocking_send(chunk).is_err() {
+                    return Err("DTLTO transient upload stream closed early".to_string());
+                }
+                continue;
+            }
+
+            let mut offset: u64 = 0;
+            let mut chunk_idx: usize = 0;
+            let mut buf = vec![0u8; CHUNK_SIZE_BYTES];
+            while offset < host_file.size_bytes {
+                let want = (host_file.size_bytes - offset).min(CHUNK_SIZE_BYTES as u64) as usize;
+                let mut filled = 0usize;
+                while filled < want {
+                    match file.read(&mut buf[filled..want]) {
+                        Ok(0) => {
+                            return Err(format!(
+                                "DTLTO blob {digest} truncated before expected {} bytes (got {})",
+                                host_file.size_bytes,
+                                offset + filled as u64
+                            ));
+                        }
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            return Err(format!(
+                                "failed reading confined DTLTO blob {digest}: {e}"
+                            ));
+                        }
+                    }
+                }
+                let zstd_data = compress_chunk_level(&buf[..filled], level)
+                    .map_err(|e| format!("failed compressing DTLTO blob {digest} chunk: {e}"))?;
+                let chunk = DtltoTransientChunk {
+                    batch_id: if chunk_idx == 0 {
+                        batch_id_c.clone()
+                    } else {
+                        String::new()
+                    },
+                    digest: if chunk_idx == 0 {
+                        digest.clone()
+                    } else {
+                        String::new()
+                    },
+                    total_size: if chunk_idx == 0 {
+                        host_file.size_bytes
+                    } else {
+                        0
+                    },
+                    offset,
+                    zstd_data,
+                    raw_len: filled as u64,
+                };
+                if chunk_tx.blocking_send(chunk).is_err() {
+                    return Err("DTLTO transient upload stream closed early".to_string());
+                }
+                offset += filled as u64;
+                chunk_idx += 1;
+            }
+            let mut extra = [0u8; 1];
+            loop {
+                match file.read(&mut extra) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        return Err(format!(
+                            "DTLTO blob {digest} grew past {}",
+                            host_file.size_bytes
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(format!("failed verifying DTLTO blob {digest} EOF: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
+    let mut client = dtlto_client.clone();
+    let (rpc_res, prod_res) = tokio::join!(
+        client.upload_transient_blobs(ReceiverStream::new(chunk_rx)),
+        prod_handle
+    );
+    match (prod_res, rpc_res) {
+        (Ok(Ok(())), Ok(resp)) => {
+            let uploaded = resp.into_inner().blobs_uploaded as usize;
+            if uploaded == expected_blobs {
+                Ok(())
+            } else {
+                Err(format!(
+                    "DTLTO transient upload count mismatch: uploaded {uploaded}, expected {expected_blobs}"
+                ))
+            }
+        }
+        (Ok(Err(prod_err)), _) => Err(prod_err),
+        (Err(join_err), _) => Err(format!(
+            "DTLTO transient upload producer panicked: {join_err}"
+        )),
+        (Ok(Ok(())), Err(status)) => {
+            Err(format!("DTLTO UploadTransientBlobs RPC failed: {status}"))
+        }
+    }
+}
+
+async fn fetch_dtlto_output_object_from_cas(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    digest: &str,
+    expected_raw_size: u64,
+) -> Result<Vec<u8>, String> {
+    if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+        return Err(format!("invalid DTLTO output digest {digest:?}"));
+    }
+    if expected_raw_size == 0
+        || expected_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+    {
+        return Err(format!(
+            "invalid DTLTO output expected_raw_size {expected_raw_size}"
+        ));
+    }
+    let pins = pull_digests_into_cas_singleflight(cas_pool, sandbox_mgr, [digest.to_string()])
+        .await
+        .map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?;
+    let sandbox_mgr_c = Arc::clone(sandbox_mgr);
+    let digest_owned = digest.to_string();
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let _keep_pins = pins;
+        let key = CasBlobKey::new(&digest_owned, false);
+        let path = sandbox_mgr_c.cas.blob_path(&key).map_err(|e| {
+            format!("missing CAS blob path for DTLTO output {digest_owned}: {e}")
+        })?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("invalid CAS blob path for {digest_owned}"))?;
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| format!("invalid CAS blob filename for {digest_owned}"))?;
+        let mut file =
+            crate::worker::safe_fs::open_confined_regular_file(parent, Path::new(file_name))
+                .map_err(|e| {
+                    format!("failed opening confined CAS blob for {digest_owned}: {e}")
+                })?;
+        let bytes = crate::worker::safe_fs::read_opened_file_bounded(
+            &mut file,
+            crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES,
+        )
+        .map_err(|e| format!("failed reading CAS blob for {digest_owned}: {e}"))?;
+        if bytes.len() as u64 != expected_raw_size {
+            return Err(format!(
+                "DTLTO output {digest_owned} size mismatch: expected {expected_raw_size}, got {}",
+                bytes.len()
+            ));
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| format!("DTLTO output read task panicked: {e}"))?
+}
+
+async fn fetch_dtlto_transient_s3_object_bytes(
+    cas_pool: &Arc<WorkerCasPool>,
+    presigned_url: &str,
+    digest: &str,
+    expected_raw_size: u64,
+) -> Result<Vec<u8>, String> {
+    if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+        return Err(format!("invalid DTLTO output digest {digest:?}"));
+    }
+    if expected_raw_size == 0
+        || expected_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+    {
+        return Err(format!(
+            "invalid DTLTO output expected_raw_size {expected_raw_size}"
+        ));
+    }
+    let shutdown_rx = cas_pool.subscribe_shutdown();
+    let digest_owned = digest.to_string();
+    stream_presigned_get_to_blocking(
+        &cas_pool.http_client,
+        presigned_url,
+        shutdown_rx,
+        None,
+        move |reader| {
+            let cap = usize::try_from(expected_raw_size)
+                .unwrap_or(0)
+                .min(4 * 1024 * 1024);
+            let mut out = Vec::with_capacity(cap);
+            stream_zstd_exact(
+                reader,
+                expected_raw_size,
+                &format!("transient DTLTO .o {digest_owned}"),
+                &mut out,
+            )?;
+            let actual_digest = blake3::hash(&out).to_hex().to_string();
+            anyhow::ensure!(
+                actual_digest == digest_owned,
+                "transient DTLTO .o digest mismatch: expected {digest_owned}, got {actual_digest}"
+            );
+            Ok(out)
+        },
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+async fn resolve_dtlto_job_result(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    res: ThinLtoJobResult,
+) -> Result<HostResolvedDtltoResult, String> {
+    if res.compile_locally {
+        return Ok(HostResolvedDtltoResult {
+            batch_id: res.batch_id,
+            job_index: res.job_index,
+            compile_locally: true,
+            obj_digest: String::new(),
+            obj_bytes: Vec::new(),
+            error: res.error,
+            from_cache: res.from_cache,
+        });
+    }
+    if res.obj_raw_size == 0
+        || res.obj_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+    {
+        return Err(format!(
+            "DTLTO job {} invalid obj_raw_size {}",
+            res.job_index, res.obj_raw_size
+        ));
+    }
+    if !crate::dtlto_validate::is_valid_blake3_hex(&res.obj_digest) {
+        return Err(format!(
+            "DTLTO job {} invalid obj_digest {:?}",
+            res.job_index, res.obj_digest
+        ));
+    }
+
+    let obj_bytes = if !res.obj_zstd_inline.is_empty() {
+        let zstd = res.obj_zstd_inline;
+        let raw_len = res.obj_raw_size as usize;
+        tokio::task::spawn_blocking(move || {
+            crate::worker::bitcode::decompress_bitcode_inline(&zstd, raw_len)
+                .map_err(|e| format!("DTLTO inline .o decompress failed: {e:#}"))
+        })
+        .await
+        .map_err(|e| format!("DTLTO inline .o decompress task panicked: {e}"))??
+    } else if !res.transient_obj_presigned_get_url.is_empty() {
+        fetch_dtlto_transient_s3_object_bytes(
+            cas_pool,
+            &res.transient_obj_presigned_get_url,
+            &res.obj_digest,
+            res.obj_raw_size,
+        )
+        .await?
+    } else {
+        fetch_dtlto_output_object_from_cas(cas_pool, sandbox_mgr, &res.obj_digest, res.obj_raw_size)
+            .await?
+    };
+
+    let expected_digest = res.obj_digest.clone();
+    let expected_size = res.obj_raw_size;
+    let job_index = res.job_index;
+    let obj_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        if obj_bytes.len() as u64 != expected_size {
+            return Err(format!(
+                "DTLTO job {job_index} output size mismatch: expected {expected_size}, got {}",
+                obj_bytes.len()
+            ));
+        }
+        let actual_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        if actual_digest != expected_digest {
+            return Err(format!(
+                "DTLTO job {job_index} output digest mismatch: expected {expected_digest}, got {actual_digest}"
+            ));
+        }
+        Ok(obj_bytes)
+    })
+    .await
+    .map_err(|e| format!("DTLTO output verify task panicked: {e}"))??;
+
+    Ok(HostResolvedDtltoResult {
+        batch_id: res.batch_id,
+        job_index: res.job_index,
+        compile_locally: false,
+        obj_digest: res.obj_digest,
+        obj_bytes,
+        error: res.error,
+        from_cache: res.from_cache,
+    })
+}
+
+#[async_trait::async_trait]
+impl HostGuestDtltoBridge for GrpcDtltoHostBridge {
+    async fn submit_batch(
+        &self,
+        submit: ThinLtoBatchSubmit,
+    ) -> Result<ThinLtoRequestBlobs, String> {
+        let batch_id = submit.batch_id.clone();
+        let parent_job_id = submit.parent_job_id.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel::<DtltoBatchEvent>();
+        self.batch_mailboxes
+            .lock()
+            .expect("dtlto_batch_mailboxes mutex poisoned")
+            .insert(batch_id.clone(), tx);
+        let mut mb_guard = DtltoBatchMailboxGuard {
+            mailboxes: Arc::clone(&self.batch_mailboxes),
+            pending_s3_upload_plans: Arc::clone(&self.pending_s3_upload_plans),
+            batch_id: batch_id.clone(),
+            disarmed: false,
+        };
+
+        if self
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(submit)),
+            })
+            .await
+            .is_err()
+        {
+            return Err("coordinator session closed sending ThinLtoBatchSubmit".to_string());
+        }
+
+        let mut req_blobs = loop {
+            match rx.recv().await {
+                Some(DtltoBatchEvent::RequestBlobs(req)) => break req,
+                Some(DtltoBatchEvent::JobResult(_)) => {
+                    return Err(
+                        "unexpected ThinLtoJobResult before ThinLtoRequestBlobs".to_string(),
+                    );
+                }
+                None => {
+                    return Err(
+                        "coordinator session closed waiting for ThinLtoRequestBlobs".to_string(),
+                    );
+                }
+            }
+        };
+
+        if req_blobs.batch_id != batch_id || req_blobs.parent_job_id != parent_job_id {
+            return Err(format!(
+                "ThinLtoRequestBlobs mismatch: got ({}, {}), expected ({batch_id}, {parent_job_id})",
+                req_blobs.batch_id, req_blobs.parent_job_id
+            ));
+        }
+
+        if req_blobs.rejected_reason.is_empty() {
+            if !req_blobs.s3_upload_plans.is_empty() {
+                let mut union_digests = BTreeSet::new();
+                for plan in &req_blobs.s3_upload_plans {
+                    if let Err(err) = validate_dtlto_s3_upload_plan(plan) {
+                        drop(mb_guard);
+                        self.cancel_batch_inner(&batch_id, &parent_job_id, &err)
+                            .await;
+                        return Err(err);
+                    }
+                    for digest in &plan.member_digests {
+                        union_digests.insert(digest.clone());
+                    }
+                }
+                let plans = std::mem::take(&mut req_blobs.s3_upload_plans);
+                self.pending_s3_upload_plans
+                    .lock()
+                    .expect("pending_s3_upload_plans mutex poisoned")
+                    .insert(batch_id.clone(), plans);
+                req_blobs.missing_digests = union_digests.into_iter().collect();
+            }
+            self.active_rxs
+                .lock()
+                .expect("dtlto active_rxs mutex poisoned")
+                .insert(batch_id, rx);
+            mb_guard.disarm();
+        } else {
+            req_blobs.s3_upload_plans.clear();
+        }
+        Ok(req_blobs)
+    }
+
+    async fn upload_missing_blobs(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        missing_files: HashMap<String, ConfinedHostFile>,
+    ) -> Result<(), String> {
+        let pending_plans = self
+            .pending_s3_upload_plans
+            .lock()
+            .expect("pending_s3_upload_plans mutex poisoned")
+            .remove(batch_id);
+        if let Some(plans) = pending_plans {
+            if let Err(err) =
+                upload_dtlto_s3_plans(&self.cas_pool, &self.sandbox_mgr, &plans, &missing_files)
+                    .await
+            {
+                self.cancel_batch_inner(batch_id, parent_job_id, "S3 transient upload failed")
+                    .await;
+                return Err(err);
+            }
+            return Ok(());
+        }
+        if missing_files.is_empty() {
+            return Ok(());
+        }
+        let upload_items: Vec<(String, ConfinedHostFile)> = missing_files.into_iter().collect();
+        if let Err(err) =
+            upload_dtlto_transient_files(&self.dtlto_client, batch_id, upload_items).await
+        {
+            self.cancel_batch_inner(batch_id, parent_job_id, "transient upload failed")
+                .await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn run_batch_and_stream_results(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_count: usize,
+        result_tx: mpsc::Sender<HostResolvedDtltoResult>,
+    ) -> Result<(), String> {
+        let _mb_guard = DtltoBatchMailboxGuard {
+            mailboxes: Arc::clone(&self.batch_mailboxes),
+            pending_s3_upload_plans: Arc::clone(&self.pending_s3_upload_plans),
+            batch_id: batch_id.to_string(),
+            disarmed: false,
+        };
+        let rx_opt = self
+            .active_rxs
+            .lock()
+            .expect("dtlto active_rxs mutex poisoned")
+            .remove(batch_id);
+        let Some(mut rx) = rx_opt else {
+            self.cancel_batch_inner(batch_id, parent_job_id, "missing DTLTO batch receiver")
+                .await;
+            return Err("missing DTLTO batch receiver".to_string());
+        };
+
+        if self
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                    },
+                )),
+            })
+            .await
+            .is_err()
+        {
+            self.cancel_batch_inner(
+                batch_id,
+                parent_job_id,
+                "coordinator session closed sending ThinLtoBatchInputsReady",
+            )
+            .await;
+            return Err("coordinator session closed sending ThinLtoBatchInputsReady".to_string());
+        }
+
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BITCODE_CGU_READS));
+        let mut tasks: JoinSet<Result<HostResolvedDtltoResult, String>> = JoinSet::new();
+        let mut received_count = 0usize;
+
+        while received_count < job_count || !tasks.is_empty() {
+            tokio::select! {
+                biased;
+                maybe_msg = rx.recv(), if received_count < job_count && tasks.len() < MAX_CONCURRENT_BITCODE_CGU_READS => match maybe_msg {
+                    Some(DtltoBatchEvent::JobResult(res)) => {
+                        if res.batch_id != batch_id || res.parent_job_id != parent_job_id {
+                            tasks.abort_all();
+                            self.cancel_batch_inner(batch_id, parent_job_id, "ThinLtoJobResult mismatch")
+                                .await;
+                            return Err(format!(
+                                "ThinLtoJobResult mismatch: got ({}, {}), expected ({batch_id}, {parent_job_id})",
+                                res.batch_id, res.parent_job_id
+                            ));
+                        }
+                        received_count += 1;
+                        let cas_pool = Arc::clone(&self.cas_pool);
+                        let sandbox_mgr = Arc::clone(&self.sandbox_mgr);
+                        let sem_c = Arc::clone(&sem);
+                        tasks.spawn(async move {
+                            let _permit = sem_c
+                                .acquire_owned()
+                                .await
+                                .map_err(|_| "DTLTO result resolve semaphore closed".to_string())?;
+                            resolve_dtlto_job_result(&cas_pool, &sandbox_mgr, res).await
+                        });
+                    }
+                    Some(DtltoBatchEvent::RequestBlobs(late)) => {
+                        tasks.abort_all();
+                        let reason = if late.rejected_reason.is_empty() {
+                            "DTLTO batch rejected at inputs-ready".to_string()
+                        } else {
+                            late.rejected_reason
+                        };
+                        self.cancel_batch_inner(batch_id, parent_job_id, &reason).await;
+                        return Err(reason);
+                    }
+                    None => {
+                        tasks.abort_all();
+                        self.cancel_batch_inner(
+                            batch_id,
+                            parent_job_id,
+                            "coordinator session closed during DTLTO batch",
+                        )
+                        .await;
+                        return Err("coordinator session closed during DTLTO batch".to_string());
+                    }
+                },
+                maybe_done = tasks.join_next(), if !tasks.is_empty() => match maybe_done {
+                    Some(Ok(Ok(resolved))) => {
+                        if result_tx.send(resolved).await.is_err() {
+                            tasks.abort_all();
+                            self.cancel_batch_inner(
+                                batch_id,
+                                parent_job_id,
+                                "guest DTLTO result receiver closed",
+                            )
+                            .await;
+                            return Err("guest DTLTO result receiver closed".to_string());
+                        }
+                    }
+                    Some(Ok(Err(err))) => {
+                        tasks.abort_all();
+                        self.cancel_batch_inner(batch_id, parent_job_id, &err).await;
+                        return Err(err);
+                    }
+                    Some(Err(join_err)) => {
+                        tasks.abort_all();
+                        let msg = format!("DTLTO result resolve task panicked: {join_err}");
+                        self.cancel_batch_inner(batch_id, parent_job_id, &msg).await;
+                        return Err(msg);
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str) {
+        self.cancel_batch_inner(batch_id, parent_job_id, reason).await;
+    }
+}
+
+#[async_trait::async_trait]
+impl DtltoHostBridge for GrpcDtltoHostBridge {
+    async fn submit_and_upload_missing(
+        &self,
+        submit: ThinLtoBatchSubmit,
+        digest_to_host_file: HashMap<String, ConfinedHostFile>,
+    ) -> Result<(), String> {
+        let batch_id = submit.batch_id.clone();
+        let parent_job_id = submit.parent_job_id.clone();
+        let req_blobs = self.submit_batch(submit).await?;
+        if !req_blobs.rejected_reason.is_empty() {
+            return Err(req_blobs.rejected_reason);
+        }
+
+        let mut missing_files = HashMap::with_capacity(req_blobs.missing_digests.len());
+        for digest in req_blobs.missing_digests {
+            let Some(host_file) = digest_to_host_file.get(&digest).cloned() else {
+                self.cancel_batch_inner(
+                    &batch_id,
+                    &parent_job_id,
+                    "missing ConfinedHostFile for requested DTLTO digest",
+                )
+                .await;
+                return Err(format!(
+                    "missing ConfinedHostFile for requested DTLTO digest {digest}"
+                ));
+            };
+            missing_files.insert(digest, host_file);
+        }
+
+        self.upload_missing_blobs(&batch_id, &parent_job_id, missing_files)
+            .await
+    }
+
+    async fn run_batch_and_stream_job_results(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_count: usize,
+        result_tx: mpsc::Sender<ThinLtoJobResult>,
+    ) -> Result<(), String> {
+        let _mb_guard = DtltoBatchMailboxGuard {
+            mailboxes: Arc::clone(&self.batch_mailboxes),
+            pending_s3_upload_plans: Arc::clone(&self.pending_s3_upload_plans),
+            batch_id: batch_id.to_string(),
+            disarmed: false,
+        };
+        let rx_opt = self
+            .active_rxs
+            .lock()
+            .expect("dtlto active_rxs mutex poisoned")
+            .remove(batch_id);
+        let Some(mut rx) = rx_opt else {
+            self.cancel_batch_inner(batch_id, parent_job_id, "missing DTLTO batch receiver")
+                .await;
+            return Err("missing DTLTO batch receiver".to_string());
+        };
+
+        if self
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                    },
+                )),
+            })
+            .await
+            .is_err()
+        {
+            self.cancel_batch_inner(
+                batch_id,
+                parent_job_id,
+                "coordinator session closed sending ThinLtoBatchInputsReady",
+            )
+            .await;
+            return Err("coordinator session closed sending ThinLtoBatchInputsReady".to_string());
+        }
+
+        let mut received = 0usize;
+        while received < job_count {
+            tokio::select! {
+                biased;
+                _ = result_tx.closed() => {
+                    self.cancel_batch_inner(
+                        batch_id,
+                        parent_job_id,
+                        "DTLTO result receiver dropped",
+                    )
+                    .await;
+                    return Err("DTLTO result receiver dropped".to_string());
+                }
+                ev = rx.recv() => {
+                    match ev {
+                        Some(DtltoBatchEvent::JobResult(res)) => {
+                            if res.batch_id != batch_id || res.parent_job_id != parent_job_id {
+                                self.cancel_batch_inner(
+                                    batch_id,
+                                    parent_job_id,
+                                    "ThinLtoJobResult mismatch",
+                                )
+                                .await;
+                                return Err(format!(
+                                    "ThinLtoJobResult mismatch: got ({}, {}), expected ({batch_id}, {parent_job_id})",
+                                    res.batch_id, res.parent_job_id
+                                ));
+                            }
+                            if result_tx.send(res).await.is_err() {
+                                self.cancel_batch_inner(
+                                    batch_id,
+                                    parent_job_id,
+                                    "DTLTO result receiver dropped",
+                                )
+                                .await;
+                                return Err("DTLTO result receiver dropped".to_string());
+                            }
+                            received += 1;
+                        }
+                        Some(DtltoBatchEvent::RequestBlobs(late)) => {
+                            let reason = if late.rejected_reason.is_empty() {
+                                "DTLTO batch rejected at inputs-ready".to_string()
+                            } else {
+                                late.rejected_reason
+                            };
+                            self.cancel_batch_inner(batch_id, parent_job_id, &reason).await;
+                            return Err(reason);
+                        }
+                        None => {
+                            self.cancel_batch_inner(
+                                batch_id,
+                                parent_job_id,
+                                "coordinator session closed during DTLTO batch",
+                            )
+                            .await;
+                            return Err("coordinator session closed during DTLTO batch".to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn run_batch_and_collect_results(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_count: usize,
+    ) -> Result<DtltoBatchExecutionOutcome, String> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(job_count.max(1));
+        self.run_batch_and_stream_job_results(batch_id, parent_job_id, job_count, tx)
+            .await?;
+        let mut results = Vec::with_capacity(job_count);
+        while let Some(res) = rx.recv().await {
+            results.push(res);
+        }
+        Ok(DtltoBatchExecutionOutcome { results })
+    }
+
+    async fn download_output_object(
+        &self,
+        digest: &str,
+        expected_raw_size: u64,
+    ) -> Result<Vec<u8>, String> {
+        fetch_dtlto_output_object_from_cas(&self.cas_pool, &self.sandbox_mgr, digest, expected_raw_size)
+            .await
+    }
+
+    async fn materialize_output_object_to_file(
+        &self,
+        digest: &str,
+        expected_raw_size: u64,
+        emit_dir: &Path,
+        out_rel: &Path,
+        target_triple: &str,
+        cancel: crate::worker::executor::DtltoCancelToken,
+    ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+            return Err(format!("invalid DTLTO output digest {digest:?}"));
+        }
+        if expected_raw_size == 0
+            || expected_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        {
+            return Err(format!(
+                "invalid DTLTO output expected_raw_size {expected_raw_size}"
+            ));
+        }
+        // Streaming 64-byte header validation relies on DTLTO supporting Linux ELF64 targets only,
+        // where `clang::is_valid_object_for_target` inspects bytes `0..64`.
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple) {
+            return Err(format!(
+                "unsupported DTLTO target triple for streaming materialization: {target_triple:?}"
+            ));
+        }
+        let pins = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err("DTLTO materialization cancelled".to_string());
+            }
+            res = pull_digests_into_cas_singleflight(
+                &self.cas_pool,
+                &self.sandbox_mgr,
+                [digest.to_string()],
+            ) => {
+                res.map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
+        let digest_owned = digest.to_string();
+        let emit_dir_c = emit_dir.to_path_buf();
+        let out_rel_c = out_rel.to_path_buf();
+        let target_c = target_triple.to_string();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let _keep_pins = pins;
+            if cancel.is_cancelled() {
+                return Err("DTLTO materialization cancelled".to_string());
+            }
+            let key = CasBlobKey::new(&digest_owned, false);
+            let path = sandbox_mgr_c.cas.blob_path(&key).map_err(|e| {
+                format!("missing CAS blob path for DTLTO output {digest_owned}: {e}")
+            })?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| format!("invalid CAS blob path for {digest_owned}"))?;
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| format!("invalid CAS blob filename for {digest_owned}"))?;
+            let file =
+                crate::worker::safe_fs::open_confined_regular_file(parent, Path::new(file_name))
+                    .map_err(|e| {
+                        format!("failed opening confined CAS blob for {digest_owned}: {e}")
+                    })?;
+            let mut reader = CancellableReader {
+                inner: file,
+                cancel,
+            };
+            crate::worker::safe_fs::write_confined_regular_file_atomic_from_reader(
+                &emit_dir_c,
+                &out_rel_c,
+                &mut reader,
+                expected_raw_size,
+                &digest_owned,
+                0o644,
+                |hdr| {
+                    if crate::worker::clang::is_valid_object_for_target(hdr, &target_c) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "DTLTO output {digest_owned} is not a valid object for target {target_c}"
+                        ))
+                    }
+                },
+            )
+            .map_err(|e| {
+                format!(
+                    "DTLTO failed streaming atomic write to {}: {e}",
+                    out_rel_c.display()
+                )
+            })
+        })
+        .await
+        .map_err(|e| format!("DTLTO streaming materialize task panicked: {e}"))?
+    }
+
+    async fn materialize_transient_s3_object_to_file(
+        &self,
+        presigned_url: &str,
+        digest: &str,
+        expected_raw_size: u64,
+        emit_dir: &Path,
+        out_rel: &Path,
+        target_triple: &str,
+        cancel: crate::worker::executor::DtltoCancelToken,
+    ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        validate_presigned_url(presigned_url)
+            .map_err(|e| format!("invalid DTLTO transient output URL: {e}"))?;
+        if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+            return Err(format!("invalid DTLTO output digest {digest:?}"));
+        }
+        if expected_raw_size == 0
+            || expected_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        {
+            return Err(format!(
+                "invalid DTLTO output expected_raw_size {expected_raw_size}"
+            ));
+        }
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple) {
+            return Err(format!(
+                "unsupported DTLTO target triple for streaming materialization: {target_triple:?}"
+            ));
+        }
+
+        let shutdown_rx = self.cas_pool.subscribe_shutdown();
+        let digest_owned = digest.to_string();
+        let emit_dir_c = emit_dir.to_path_buf();
+        let out_rel_c = out_rel.to_path_buf();
+        let target_c = target_triple.to_string();
+        let cancel_c = cancel.clone();
+
+        stream_presigned_get_to_blocking(
+            &self.cas_pool.http_client,
+            presigned_url,
+            shutdown_rx,
+            Some(&cancel),
+            move |channel_reader| {
+                let decoder = new_dtlto_zstd_decoder(channel_reader)?;
+                let mut reader = CancellableReader {
+                    inner: decoder,
+                    cancel: cancel_c,
+                };
+                crate::worker::safe_fs::write_confined_regular_file_atomic_from_reader(
+                    &emit_dir_c,
+                    &out_rel_c,
+                    &mut reader,
+                    expected_raw_size,
+                    &digest_owned,
+                    0o644,
+                    |hdr| {
+                        if crate::worker::clang::is_valid_object_for_target(hdr, &target_c) {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "DTLTO output {digest_owned} is not a valid object for target {target_c}"
+                            ))
+                        }
+                    },
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "DTLTO failed streaming atomic write to {}: {e}",
+                        out_rel_c.display()
+                    )
+                })
+            },
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))
+    }
+
+    async fn materialize_output_object_to_cas(
+        &self,
+        digest: &str,
+        expected_size: u64,
+        target_triple: &str,
+        cancel: crate::worker::executor::DtltoCancelToken,
+    ) -> Result<PinGuard, String> {
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+            return Err(format!("invalid DTLTO output digest {digest:?}"));
+        }
+        if expected_size == 0
+            || expected_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        {
+            return Err(format!(
+                "invalid DTLTO output expected_raw_size {expected_size}"
+            ));
+        }
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple) {
+            return Err(format!(
+                "unsupported DTLTO target triple for CAS materialization: {target_triple:?}"
+            ));
+        }
+        let pins = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err("DTLTO materialization cancelled".to_string());
+            }
+            res = pull_digests_into_cas_singleflight(
+                &self.cas_pool,
+                &self.sandbox_mgr,
+                [digest.to_string()],
+            ) => {
+                res.map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
+        let digest_owned = digest.to_string();
+        let target_c = target_triple.to_string();
+        tokio::task::spawn_blocking(move || -> Result<PinGuard, String> {
+            let pin = pins.into_iter().next().ok_or_else(|| {
+                format!("missing PinGuard after CAS pull for DTLTO output {digest_owned}")
+            })?;
+            if cancel.is_cancelled() {
+                return Err("DTLTO materialization cancelled".to_string());
+            }
+            crate::worker::executor::verify_cas_object_size_and_target(
+                &sandbox_mgr_c.cas,
+                &digest_owned,
+                expected_size,
+                &target_c,
+            )?;
+            let long_pin = sandbox_mgr_c
+                .cas
+                .pin(
+                    &CasBlobKey::new(&digest_owned, false),
+                    Duration::from_secs(3600),
+                )
+                .unwrap_or(pin);
+            Ok(long_pin)
+        })
+        .await
+        .map_err(|e| format!("DTLTO CAS materialize task panicked: {e}"))?
+    }
+
+    async fn materialize_transient_s3_object_to_cas(
+        &self,
+        presigned_get_url: &str,
+        expected_digest: &str,
+        expected_size: u64,
+        target_triple: &str,
+        cancel: crate::worker::executor::DtltoCancelToken,
+    ) -> Result<PinGuard, String> {
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        validate_presigned_url(presigned_get_url)
+            .map_err(|e| format!("invalid DTLTO transient output URL: {e}"))?;
+        if !crate::dtlto_validate::is_valid_blake3_hex(expected_digest) {
+            return Err(format!("invalid DTLTO output digest {expected_digest:?}"));
+        }
+        if expected_size == 0
+            || expected_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        {
+            return Err(format!(
+                "invalid DTLTO output expected_raw_size {expected_size}"
+            ));
+        }
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple) {
+            return Err(format!(
+                "unsupported DTLTO target triple for CAS materialization: {target_triple:?}"
+            ));
+        }
+
+        if let Ok(existing_pin) = self
+            .sandbox_mgr
+            .cas
+            .pin(
+                &CasBlobKey::new(expected_digest, false),
+                Duration::from_secs(3600),
+            )
+        {
+            let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
+            let digest_c = expected_digest.to_string();
+            let target_c = target_triple.to_string();
+            let verify_res = tokio::task::spawn_blocking(move || {
+                crate::worker::executor::verify_cas_object_size_and_target(
+                    &sandbox_mgr_c.cas,
+                    &digest_c,
+                    expected_size,
+                    &target_c,
+                )
+                .map(|()| existing_pin)
+            })
+            .await
+            .map_err(|e| format!("DTLTO CAS verify task panicked: {e}"))?;
+            if let Ok(pin) = verify_res {
+                return Ok(pin);
+            }
+        }
+
+        let shutdown_rx = self.cas_pool.subscribe_shutdown();
+        let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
+        let digest_owned = expected_digest.to_string();
+        let target_c = target_triple.to_string();
+        let cancel_c = cancel.clone();
+
+        stream_presigned_get_to_blocking(
+            &self.cas_pool.http_client,
+            presigned_get_url,
+            shutdown_rx,
+            Some(&cancel),
+            move |channel_reader| {
+                let decoder = new_dtlto_zstd_decoder(channel_reader)?;
+                let mut reader = CancellableReader {
+                    inner: decoder,
+                    cancel: cancel_c,
+                };
+                crate::worker::executor::verify_and_put_dtlto_object_reader_to_cas(
+                    &sandbox_mgr_c.cas,
+                    &mut reader,
+                    expected_size,
+                    &digest_owned,
+                    &target_c,
+                    &format!("DTLTO transient S3 {digest_owned}"),
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))
+            },
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))
+    }
+
+    async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str) {
+        self.cancel_batch_inner(batch_id, parent_job_id, reason).await;
+    }
+
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        parent_job_id: &str,
+        dwos: &[(String, u64)],
+    ) -> Result<bool, String> {
+        let req = crate::proto::VerifyAndPinJobDwoOutputsRequest {
+            parent_job_id: parent_job_id.to_string(),
+            dwos: dwos
+                .iter()
+                .map(|(dwo_digest, dwo_raw_size)| crate::proto::JobDwoOutputSpec {
+                    dwo_digest: dwo_digest.clone(),
+                    dwo_raw_size: *dwo_raw_size,
+                })
+                .collect(),
+        };
+        match self
+            .dtlto_client
+            .clone()
+            .verify_and_pin_job_dwo_outputs(req)
+            .await
+        {
+            Ok(resp) => Ok(resp.into_inner().ok),
+            Err(status) => Err(format!("VerifyAndPinJobDwoOutputs RPC failed: {status}")),
+        }
+    }
+}
+
 struct CancelKeyGuard {
     active_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     key: String,
@@ -1969,219 +6041,7 @@ impl Drop for InFlightInstallGuard {
     }
 }
 
-fn build_scalar_probe_table() -> Vec<u32> {
-    const LEN: usize = 65_536;
-    let mut table: Vec<u32> = (0..LEN as u32).collect();
-    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
-    for i in (1..LEN).rev() {
-        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        let j = (z as usize) % i;
-        table.swap(i, j);
-    }
-    table
-}
-
-#[inline(never)]
-fn run_scalar_compiler_probe(table: &[u32]) -> u64 {
-    const STEPS: usize = 200_000;
-    let table: &[u32; 65_536] = table.try_into().expect("probe table must be 65536 entries");
-
-    let mut regs: [u64; 16] = [
-        0x9E37_79B9_7F4A_7C15,
-        0xBF58_476D_1CE4_E5B9,
-        0x94D0_49BB_1331_11EB,
-        0x243F_6A88_85A3_08D3,
-        0x1319_8A2E_0370_7344,
-        0xA409_3822_299F_31D0,
-        0x082E_FA98_EC4E_6C89,
-        0x4528_21E6_38D0_1377,
-        0xBE54_66CF_34E9_0C6C,
-        0xC0AC_29B7_C97C_50DD,
-        0x3F84_D5B5_B547_0917,
-        0x9216_D5D9_8979_FB1B,
-        0xD131_0BA6_98DF_B5AC,
-        0x2FFD_72DB_D01A_DFB7,
-        0xB8E1_AFED_6A26_7E96,
-        0xBA7C_9045_F12C_7F99,
-    ];
-    let mut state: u64 = 0x517C_C1B7_2722_0A95;
-    let mut idx: u32 = 0;
-
-    for _ in 0..STEPS {
-        idx = table[(idx as usize) & 0xFFFF];
-        let x = u64::from(idx);
-        let r_dst = (idx & 15) as usize;
-        let r_src = ((state >> 4) & 15) as usize;
-        let src = regs[r_src];
-        let mut dst = regs[r_dst];
-        match (state ^ x) & 7 {
-            0 => {
-                state = state.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(src);
-                dst = dst.wrapping_add(state);
-            }
-            1 => {
-                state = state.rotate_left(((x & 31) as u32) | 1) ^ src;
-                dst ^= state.rotate_right(7);
-            }
-            2 => {
-                if (state & 1) == 0 {
-                    state = state.wrapping_add(x ^ src);
-                } else {
-                    state = state.wrapping_sub(x.wrapping_add(dst));
-                }
-            }
-            3 => {
-                let tmp = dst;
-                dst = src.wrapping_mul(x | 1);
-                state ^= tmp;
-            }
-            4 => {
-                dst = dst.wrapping_add(x ^ src).rotate_left(13);
-                state = state.wrapping_add(dst);
-            }
-            5 => {
-                if ((src ^ x) & 0x3F) > 24 {
-                    state = state.wrapping_mul(3).wrapping_add(src);
-                } else {
-                    state = (state >> 1) ^ dst;
-                }
-            }
-            6 => {
-                dst = (dst ^ src).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                state ^= dst >> 17;
-            }
-            _ => {
-                dst = src.rotate_left(19).wrapping_sub(x);
-                state = state.wrapping_add(dst);
-            }
-        }
-        regs[r_dst] = dst;
-    }
-
-    state ^ regs[(idx & 15) as usize] ^ u64::from(idx)
-}
-
-fn measure_single_thread_cpu_speed_score(table: &[u32], iterations: usize) -> f64 {
-    std::hint::black_box(run_scalar_compiler_probe(std::hint::black_box(table)));
-
-    let mut min_elapsed = Duration::MAX;
-    for _ in 0..iterations.max(1) {
-        let start = Instant::now();
-        let out = run_scalar_compiler_probe(std::hint::black_box(table));
-        std::hint::black_box(out);
-        let elapsed = start.elapsed();
-        if elapsed < min_elapsed {
-            min_elapsed = elapsed;
-        }
-    }
-
-    let elapsed_secs = min_elapsed.as_secs_f64();
-    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
-        return 1.0;
-    }
-    let score = 0.010 / elapsed_secs;
-    if !score.is_finite() {
-        return 1.0;
-    }
-    score.clamp(0.2, 20.0)
-}
-
-#[cfg(target_os = "linux")]
-fn allowed_cpus() -> Vec<usize> {
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
-            return Vec::new();
-        }
-        let mut cpus = Vec::new();
-        for cpu in 0..libc::CPU_SETSIZE as usize {
-            if libc::CPU_ISSET(cpu, &set) {
-                cpus.push(cpu);
-            }
-        }
-        cpus
-    }
-}
-
-pub fn measure_cpu_speed_score() -> f64 {
-    const MAX_CPU_PROBES: usize = 10;
-    const PROBE_ITERATIONS: usize = 3;
-
-    let table = Arc::new(build_scalar_probe_table());
-
-    #[cfg(target_os = "linux")]
-    {
-        static PROBE_CPU_OFFSET: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
-        let cpus = allowed_cpus();
-        if cpus.len() > 1 {
-            let probe_count = cpus.len().min(MAX_CPU_PROBES);
-            let start_offset = PROBE_CPU_OFFSET
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_add(std::process::id() as usize);
-            let mut best: Option<f64> = None;
-            for step in 0..probe_count {
-                let i = (step + start_offset) % probe_count;
-                let cpu = cpus[i * cpus.len() / probe_count];
-                let table_c = Arc::clone(&table);
-                if let Ok(handle) = std::thread::Builder::new()
-                    .name("cpu-speed-probe".to_string())
-                    .spawn(move || {
-                        unsafe {
-                            let mut set: libc::cpu_set_t = std::mem::zeroed();
-                            libc::CPU_ZERO(&mut set);
-                            libc::CPU_SET(cpu, &mut set);
-                            let _ = libc::sched_setaffinity(
-                                0,
-                                std::mem::size_of::<libc::cpu_set_t>(),
-                                &set,
-                            );
-                        }
-                        measure_single_thread_cpu_speed_score(&table_c, PROBE_ITERATIONS)
-                    })
-                    && let Ok(score) = handle.join()
-                    && score.is_finite()
-                {
-                    best = Some(best.map_or(score, |prev| prev.max(score)));
-                }
-            }
-            if let Some(score) = best {
-                return score;
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let ncpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        if ncpus > 1 {
-            let probe_count = ncpus.min(4);
-            let mut best: Option<f64> = None;
-            for _ in 0..probe_count {
-                let table_c = Arc::clone(&table);
-                if let Ok(handle) = std::thread::Builder::new()
-                    .name("cpu-speed-probe".to_string())
-                    .spawn(move || measure_single_thread_cpu_speed_score(&table_c, PROBE_ITERATIONS))
-                    && let Ok(score) = handle.join()
-                    && score.is_finite()
-                {
-                    best = Some(best.map_or(score, |prev| prev.max(score)));
-                }
-            }
-            if let Some(score) = best {
-                return score;
-            }
-        }
-    }
-
-    measure_single_thread_cpu_speed_score(&table, 5)
-}
+pub use crate::toolchain::measure_cpu_speed_score;
 
 fn load_speed_score(score: &AtomicU64) -> f64 {
     f64::from_bits(score.load(Ordering::Relaxed))
@@ -2266,6 +6126,7 @@ fn update_rtt_ewma(prev_ms: f64, sample_ms: f64) -> f64 {
 fn aggregate_toolchain_infos(
     toolchains: &[DiscoveredToolchain],
     allow_sysroot_lld: bool,
+    allow_dtlto_leader: bool,
     allow_rustdoc: bool,
 ) -> Vec<ToolchainInfo> {
     let mut aggregated: Vec<ToolchainInfo> = Vec::new();
@@ -2278,11 +6139,17 @@ fn aggregate_toolchain_infos(
             tc.info.llvm_version.clone(),
         );
         if let Some(&idx) = index.get(&key) {
+            let bundled_lld = allow_sysroot_lld && tc.info.supports_bundled_rust_lld;
             aggregated[idx].cgu_sharding_supported |= tc.info.cgu_sharding_supported;
             aggregated[idx].supports_sysroot_lld_linking |=
                 allow_sysroot_lld && tc.info.supports_sysroot_lld_linking;
             aggregated[idx].supports_darwin_lld_linking |=
                 allow_sysroot_lld && tc.info.supports_darwin_lld_linking;
+            aggregated[idx].supports_msvc_lld_linking |=
+                allow_sysroot_lld && tc.info.supports_msvc_lld_linking;
+            aggregated[idx].supports_bundled_rust_lld |= bundled_lld;
+            aggregated[idx].supports_dtlto_leader |=
+                allow_dtlto_leader && bundled_lld && tc.info.supports_dtlto_leader;
             aggregated[idx].bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
             aggregated[idx].parallel_frontend_supported |= tc.info.parallel_frontend_supported;
             aggregated[idx].cranelift_supported |= tc.info.cranelift_supported;
@@ -2306,6 +6173,11 @@ fn aggregate_toolchain_infos(
                 allow_sysroot_lld && info.supports_sysroot_lld_linking;
             info.supports_darwin_lld_linking =
                 allow_sysroot_lld && info.supports_darwin_lld_linking;
+            info.supports_msvc_lld_linking =
+                allow_sysroot_lld && info.supports_msvc_lld_linking;
+            info.supports_bundled_rust_lld = allow_sysroot_lld && info.supports_bundled_rust_lld;
+            info.supports_dtlto_leader =
+                allow_dtlto_leader && info.supports_bundled_rust_lld && info.supports_dtlto_leader;
             info.rustdoc_supported = allow_rustdoc && info.rustdoc_supported;
             let mut dedup_targets = Vec::with_capacity(info.target_triples.len());
             for triple in info.target_triples {
@@ -2331,10 +6203,11 @@ fn aggregate_toolchain_infos(
 fn snapshot_toolchain_infos(
     toolchains: &RwLock<Vec<DiscoveredToolchain>>,
     allow_sysroot_lld: bool,
+    allow_dtlto_leader: bool,
     allow_rustdoc: bool,
 ) -> Vec<ToolchainInfo> {
     let guard = toolchains.read().expect("toolchains rwlock poisoned");
-    aggregate_toolchain_infos(&guard, allow_sysroot_lld, allow_rustdoc)
+    aggregate_toolchain_infos(&guard, allow_sysroot_lld, allow_dtlto_leader, allow_rustdoc)
 }
 
 fn hydrate_cached_cgu_plugins(toolchains: &mut [DiscoveredToolchain], plugins_dir: &Path) {
@@ -2356,6 +6229,7 @@ fn spawn_plugin_warmup_task(
     plugins_dir: PathBuf,
     auto_install_toolchains: bool,
     allow_sysroot_lld: bool,
+    allow_dtlto_leader: bool,
     allow_rustdoc: bool,
     install_lock: Arc<tokio::sync::Mutex<()>>,
     toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
@@ -2445,6 +6319,7 @@ fn spawn_plugin_warmup_task(
                             Some(aggregate_toolchain_infos(
                                 &guard,
                                 allow_sysroot_lld,
+                                allow_dtlto_leader,
                                 allow_rustdoc,
                             ))
                         } else {
@@ -2848,12 +6723,21 @@ fn apply_guest_capabilities_to_toolchain(
     caps: &GuestCapabilities,
 ) {
     let sysroot_dir = tc.sysroot();
-    let has_bundled_gnu_lld =
-        sysroot_dir.is_some_and(|s| tc.lld_bin.as_ref().is_some_and(|p| p.starts_with(s)));
+    let has_bundled_gnu_lld = sysroot_dir.is_some_and(|s| {
+        tc.lld_bin
+            .as_ref()
+            .is_some_and(|p| crate::worker::toolchain::is_lld_bin_inside_sysroot(p, s))
+    });
     let has_bundled_darwin_lld = sysroot_dir
         .is_some_and(|s| tc.darwin_lld_bin.as_ref().is_some_and(|p| p.starts_with(s)));
+    let has_bundled_msvc_lld = sysroot_dir
+        .is_some_and(|s| tc.msvc_lld_bin.as_ref().is_some_and(|p| p.starts_with(s)));
     tc.info.supports_sysroot_lld_linking = has_bundled_gnu_lld || caps.supports_gnu_lld;
     tc.info.supports_darwin_lld_linking = has_bundled_darwin_lld || caps.supports_darwin_lld;
+    tc.info.supports_msvc_lld_linking = has_bundled_msvc_lld || caps.supports_msvc_lld;
+    tc.info.supports_bundled_rust_lld = has_bundled_gnu_lld && tc.info.supports_bundled_rust_lld;
+    tc.info.supports_dtlto_leader =
+        has_bundled_gnu_lld && tc.info.supports_dtlto_leader && caps.supports_dtlto_leader;
     tc.info.rustdoc_supported = false;
     tc.rustdoc_bin = None;
 }
@@ -3212,6 +7096,8 @@ async fn run_worker_inner(
         None => None,
     };
     let allow_sysroot_lld = is_microvm || driver_bin.is_some();
+    let allow_dtlto_leader_sandbox = allow_sysroot_lld
+        && (matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. }) || is_microvm);
     let doctest_capture_bin = match driver_target_exe.as_deref() {
         Some(exe) => match crate::worker::doctest_capture::ensure_doctest_capture_symlink(
             &config.worker_bin_dir(),
@@ -3283,8 +7169,17 @@ async fn run_worker_inner(
         for tc in &mut discovered {
             tc.info.supports_sysroot_lld_linking = false;
             tc.info.supports_darwin_lld_linking = false;
+            tc.info.supports_msvc_lld_linking = false;
+            tc.info.supports_bundled_rust_lld = false;
+            tc.info.supports_dtlto_leader = false;
             tc.lld_bin = None;
             tc.darwin_lld_bin = None;
+            tc.msvc_lld_bin = None;
+        }
+    }
+    if !allow_dtlto_leader_sandbox {
+        for tc in &mut discovered {
+            tc.info.supports_dtlto_leader = false;
         }
     }
     if !allow_rustdoc {
@@ -3380,6 +7275,10 @@ async fn run_worker_inner(
     } else {
         (None, None)
     };
+    let allow_dtlto_leader = allow_dtlto_leader_sandbox
+        && kvm_ctx
+            .as_ref()
+            .is_none_or(|k| k.guest_caps.supports_dtlto_leader);
     let dynamic_tracker = Arc::new(Mutex::new(DynamicToolchainTracker::new(
         config.worker.max_auto_installed_toolchains,
         &discovered,
@@ -3389,6 +7288,8 @@ async fn run_worker_inner(
     let discovered_clang = Arc::new(discovery.clang);
     let dsymutil_bin = discovery.dsymutil_bin;
     let llvm_ar_bin = discovery.llvm_ar_bin;
+    let discovered_dtlto_clangs: Arc<Vec<DiscoveredDtltoClang>> =
+        Arc::new(discovery.dtlto_clang_backends);
     if let Some(ref kvm) = kvm_ctx {
         if let Some(ref clang) = kvm.guest_caps.clang {
             tracing::info!(
@@ -3442,11 +7343,12 @@ async fn run_worker_inner(
         .unwrap_or(1.0);
     let speed_score = Arc::new(AtomicU64::new(base_score.to_bits()));
 
-    let sandbox_mgr = Arc::new(SandboxManager::new(
+    let sandbox_mgr = Arc::new(SandboxManager::new_with_delta_base_cache_max(
         config.worker_cas_dir(),
         config.worker_work_dir(),
         config.worker.cas_max_bytes,
         config.worker.allow_root,
+        config.worker.resolved_delta_base_cache_max_bytes(),
     )?);
 
     let jobserver_budget = (max_concurrent_jobs.min(cpu_cores)).max(1) as usize;
@@ -3470,6 +7372,7 @@ async fn run_worker_inner(
             plugins_dir.clone(),
             config.worker.auto_install_toolchains,
             allow_sysroot_lld,
+            allow_dtlto_leader,
             allow_rustdoc,
             Arc::clone(&install_lock),
             Arc::clone(&toolchains),
@@ -3647,6 +7550,18 @@ async fn run_worker_inner(
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         };
+        let dtlto_client = DtltoServiceClient::new(InterceptedService::new(
+            first_cas_channel.clone(),
+            auth_interceptor.clone(),
+        ))
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let delta_worker_client = WorkerServiceClient::new(InterceptedService::new(
+            first_cas_channel.clone(),
+            auth_interceptor.clone(),
+        ))
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let mut cas_clients = Vec::with_capacity(WORKER_CAS_POOL_SIZE);
         cas_clients.push(wrap_cas_client(first_cas_channel));
 
@@ -3695,7 +7610,12 @@ async fn run_worker_inner(
         let (reg_gen, toolchain_infos) = {
             let guard = toolchains.read().expect("toolchains rwlock poisoned");
             let gen_val = toolchain_gen.load(Ordering::SeqCst);
-            let infos = aggregate_toolchain_infos(&guard, allow_sysroot_lld, allow_rustdoc);
+            let infos = aggregate_toolchain_infos(
+                &guard,
+                allow_sysroot_lld,
+                allow_dtlto_leader,
+                allow_rustdoc,
+            );
             (gen_val, infos)
         };
         let toolchain_count = toolchain_infos.len();
@@ -3725,6 +7645,21 @@ async fn run_worker_inner(
             0
         };
 
+        let advertised_dtlto_clang_backends = kvm_ctx.as_ref().map_or_else(
+            || {
+                discovered_dtlto_clangs
+                    .iter()
+                    .map(|d| d.info.clone())
+                    .collect()
+            },
+            |k| {
+                if k.guest_caps.supports_dtlto_peer {
+                    k.guest_caps.dtlto_clang_backends.clone()
+                } else {
+                    Vec::new()
+                }
+            },
+        );
         let (out_tx, out_rx) = mpsc::channel::<WorkerToCoordinator>(256);
         let reg_msg = WorkerToCoordinator {
             msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
@@ -3752,10 +7687,18 @@ async fn run_worker_inner(
                 supports_self_contained_linking: kvm_ctx
                     .as_ref()
                     .map_or(true, |k| k.guest_caps.supports_self_contained_linking),
+                supports_ws_extra_files: kvm_ctx
+                    .as_ref()
+                    .map_or(true, |k| k.guest_caps.supports_ws_extra_files),
                 clang: advertised_clang,
                 supports_darwin_dsymutil: advertised_darwin_dsymutil,
                 supports_darwin_llvm_ar: advertised_darwin_llvm_ar,
                 max_job_memory_bytes: advertised_max_job_memory_bytes,
+                dtlto_clang_backends: advertised_dtlto_clang_backends,
+                supports_binary_delta: sandbox_mgr.delta_base_cache.is_enabled(),
+                supports_dtlto_split_debuginfo: kvm_ctx.is_none()
+                    && matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. })
+                    && !discovered_dtlto_clangs.is_empty(),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -3909,7 +7852,12 @@ async fn run_worker_inner(
             continue;
         }
         if toolchain_gen.load(Ordering::SeqCst) != reg_gen {
-            let infos = snapshot_toolchain_infos(&toolchains, allow_sysroot_lld, allow_rustdoc);
+            let infos = snapshot_toolchain_infos(
+                &toolchains,
+                allow_sysroot_lld,
+                allow_dtlto_leader,
+                allow_rustdoc,
+            );
             if out_tx
                 .send(WorkerToCoordinator {
                     msg: Some(worker_to_coordinator::Msg::UpdateToolchains(
@@ -3956,9 +7904,13 @@ async fn run_worker_inner(
         let bitcode_result_mailboxes: BitcodeResultMailboxMap =
             Arc::new(Mutex::new(HashMap::new()));
         let slot_grant_mailboxes: SlotGrantMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let dtlto_batch_mailboxes: DtltoBatchMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let dtlto_park_mailboxes: DtltoParkMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let dtlto_resume_mailboxes: DtltoResumeMailboxMap = Arc::new(Mutex::new(HashMap::new()));
         let bg_uploads = Arc::new(BackgroundUploadSupervisor::new(
             sandbox_mgr.work_dir.join(UPLOAD_STAGING_DIR_NAME),
         ));
+        let post_link_bg_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS));
         let mut job_tasks: JoinSet<()> = JoinSet::new();
         let mut should_shutdown = false;
         let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -4204,7 +8156,15 @@ async fn run_worker_inner(
                                 let local_cas_c =
                                     direct_cas_auth.as_ref().map(|_| Arc::clone(&sandbox_mgr.cas));
                                 let slot_grant_mailboxes_c = Arc::clone(&slot_grant_mailboxes);
+                                let dtlto_batch_mailboxes_c = Arc::clone(&dtlto_batch_mailboxes);
+                                let dtlto_park_mailboxes_c = Arc::clone(&dtlto_park_mailboxes);
+                                let dtlto_resume_mailboxes_c = Arc::clone(&dtlto_resume_mailboxes);
+                                let dtlto_clangs_c = Arc::clone(&discovered_dtlto_clangs);
+                                let dtlto_client_c = dtlto_client.clone();
+                                let delta_worker_client_c = delta_worker_client.clone();
+                                let sandbox_mode_c = resolved_sandbox_mode.clone();
                                 let kvm_ctx_c = kvm_ctx.clone();
+                                let post_link_bg_sem_c = Arc::clone(&post_link_bg_sem);
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -4247,6 +8207,14 @@ async fn run_worker_inner(
                                         slot_grant_mailboxes_c,
                                         tenant_id,
                                         kvm_ctx_c,
+                                        sandbox_mode_c,
+                                        dtlto_clangs_c,
+                                        Some(dtlto_client_c),
+                                        dtlto_batch_mailboxes_c,
+                                        dtlto_park_mailboxes_c,
+                                        dtlto_resume_mailboxes_c,
+                                        Some(delta_worker_client_c),
+                                        post_link_bg_sem_c,
                                     )
                                     .await;
                                 });
@@ -4310,6 +8278,7 @@ async fn run_worker_inner(
                                         Some(aggregate_toolchain_infos(
                                             &guard,
                                             allow_sysroot_lld,
+                                            allow_dtlto_leader,
                                             allow_rustdoc,
                                         ))
                                     } else {
@@ -4426,6 +8395,7 @@ async fn run_worker_inner(
                                             Some(aggregate_toolchain_infos(
                                                 &guard,
                                                 allow_sysroot_lld,
+                                                allow_dtlto_leader,
                                                 allow_rustdoc,
                                             ))
                                         };
@@ -4574,8 +8544,15 @@ async fn run_worker_inner(
                                             if !allow_sysroot_lld {
                                                 tc.info.supports_sysroot_lld_linking = false;
                                                 tc.info.supports_darwin_lld_linking = false;
+                                                tc.info.supports_msvc_lld_linking = false;
+                                                tc.info.supports_bundled_rust_lld = false;
+                                                tc.info.supports_dtlto_leader = false;
                                                 tc.lld_bin = None;
                                                 tc.darwin_lld_bin = None;
+                                                tc.msvc_lld_bin = None;
+                                            }
+                                            if !allow_dtlto_leader {
+                                                tc.info.supports_dtlto_leader = false;
                                             }
                                             if !allow_rustdoc {
                                                 tc.info.rustdoc_supported = false;
@@ -4637,6 +8614,7 @@ async fn run_worker_inner(
                                                 aggregate_toolchain_infos(
                                                     &guard,
                                                     allow_sysroot_lld,
+                                                    allow_dtlto_leader,
                                                     allow_rustdoc,
                                                 )
                                             };
@@ -4800,6 +8778,73 @@ async fn run_worker_inner(
                                     });
                                 }
                             }
+                            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(task)) => {
+                                if draining {
+                                    send_thin_lto_backend_done_err(
+                                        &out_tx,
+                                        &task,
+                                        "worker draining".to_string(),
+                                        false,
+                                        0,
+                                        Instant::now(),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                if let Err(reason) =
+                                    validate_assigned_tenant_id(&sandbox_mode, &task.tenant_id)
+                                {
+                                    send_thin_lto_backend_done_err(
+                                        &out_tx,
+                                        &task,
+                                        reason,
+                                        false,
+                                        0,
+                                        Instant::now(),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                let (cancel_tx, cancel_rx) = oneshot::channel();
+                                active_cancels
+                                    .lock()
+                                    .expect("active_cancels mutex poisoned")
+                                    .insert(task.task_id.clone(), cancel_tx);
+                                let cancel_guard = CancelKeyGuard {
+                                    active_cancels: Arc::clone(&active_cancels),
+                                    key: task.task_id.clone(),
+                                };
+                                let dtlto_clangs_c = Arc::clone(&discovered_dtlto_clangs);
+                                let dtlto_client_c = dtlto_client.clone();
+                                let cas_pool_c = Arc::clone(&cas_pool);
+                                let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
+                                let semaphore_c = Arc::clone(&semaphore);
+                                let active_jobs_c = Arc::clone(&active_jobs);
+                                let out_tx_c = out_tx.clone();
+                                let sandbox_mode_c = resolved_sandbox_mode.clone();
+                                let kvm_ctx_c = kvm_ctx.clone();
+                                let dtlto_timeout = job_timeout.min(Duration::from_secs(
+                                    crate::dtlto_validate::DTLTO_TASK_TIMEOUT_SECS,
+                                ));
+                                job_tasks.spawn(async move {
+                                    run_dtlto_backend_task(
+                                        task,
+                                        dtlto_clangs_c,
+                                        dtlto_client_c,
+                                        cas_pool_c,
+                                        sandbox_mgr_c,
+                                        semaphore_c,
+                                        active_jobs_c,
+                                        out_tx_c,
+                                        sandbox_mode_c,
+                                        kvm_ctx_c,
+                                        dtlto_timeout,
+                                        cancel_rx,
+                                        cancel_guard,
+                                    )
+                                    .await;
+                                });
+                            }
                             Some(coordinator_to_worker::Msg::BitcodeCguResult(res)) => {
                                 let maybe_tx = bitcode_result_mailboxes
                                     .lock()
@@ -4920,7 +8965,57 @@ async fn run_worker_inner(
                                     .await;
                                 });
                             }
-                            Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
+                            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(req)) => {
+                                let maybe_tx = dtlto_batch_mailboxes
+                                    .lock()
+                                    .expect("dtlto_batch_mailboxes mutex poisoned")
+                                    .get(&req.batch_id)
+                                    .cloned();
+                                if let Some(tx) = maybe_tx {
+                                    let _ = tx.send(DtltoBatchEvent::RequestBlobs(req));
+                                }
+                            }
+                            Some(coordinator_to_worker::Msg::ThinLtoJobResult(res)) => {
+                                let maybe_tx = dtlto_batch_mailboxes
+                                    .lock()
+                                    .expect("dtlto_batch_mailboxes mutex poisoned")
+                                    .get(&res.batch_id)
+                                    .cloned();
+                                if let Some(tx) = maybe_tx {
+                                    let _ = tx.send(DtltoBatchEvent::JobResult(res));
+                                }
+                            }
+                            Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(ack)) => {
+                                let delivered = dtlto_park_mailboxes
+                                    .lock()
+                                    .expect("dtlto_park_mailboxes mutex poisoned")
+                                    .remove(&ack.job_id)
+                                    .is_some_and(|tx| tx.send(ack.parked).is_ok());
+                                if !delivered && ack.parked {
+                                    tracing::warn!(
+                                        job_id = %ack.job_id,
+                                        "late DtltoLeaderParkAck(parked=true) arrived with no active waiter; cancelling job to prevent slot desync"
+                                    );
+                                    let maybe_tx = active_cancels
+                                        .lock()
+                                        .expect("active_cancels mutex poisoned")
+                                        .remove(&ack.job_id);
+                                    if let Some(tx) = maybe_tx {
+                                        let _ = tx.send(());
+                                    }
+                                }
+                            }
+                            Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(grant)) => {
+                                if let Some(tx) = dtlto_resume_mailboxes
+                                    .lock()
+                                    .expect("dtlto_resume_mailboxes mutex poisoned")
+                                    .remove(&grant.job_id)
+                                {
+                                    let _ = tx.send(grant.granted_slots);
+                                }
+                            }
+                            Some(coordinator_to_worker::Msg::Registered(_))
+                            | None => {}
                         },
                         Ok(None) => {
                             tracing::info!("coordinator closed WorkerSession stream");
@@ -5016,6 +9111,17 @@ async fn run_worker_inner(
                                         )
                                         .await;
                                     }
+                                    Some(coordinator_to_worker::Msg::ThinLtoBackendTask(task)) => {
+                                        send_thin_lto_backend_done_err(
+                                            &out_tx,
+                                            &task,
+                                            "worker draining".to_string(),
+                                            false,
+                                            0,
+                                            Instant::now(),
+                                        )
+                                        .await;
+                                    }
                                     _ => {}
                                 },
                                 Ok(None) | Err(_) => {
@@ -5079,6 +9185,18 @@ async fn run_worker_inner(
             .lock()
             .expect("slot_grant_mailboxes mutex poisoned")
             .clear();
+        dtlto_batch_mailboxes
+            .lock()
+            .expect("dtlto_batch_mailboxes mutex poisoned")
+            .clear();
+        dtlto_park_mailboxes
+            .lock()
+            .expect("dtlto_park_mailboxes mutex poisoned")
+            .clear();
+        dtlto_resume_mailboxes
+            .lock()
+            .expect("dtlto_resume_mailboxes mutex poisoned")
+            .clear();
         while job_tasks.join_next().await.is_some() {}
         bg_uploads.shutdown().await;
 
@@ -5103,6 +9221,8 @@ async fn run_worker_inner(
     if let Some(ref kvm) = kvm_ctx {
         kvm.pool.shutdown_all().await;
     }
+    let prewarmer_c = Arc::clone(&sandbox_mgr.rlib_prewarmer);
+    let _ = tokio::task::spawn_blocking(move || prewarmer_c.shutdown()).await;
     session_res
 }
 
@@ -6093,6 +10213,10 @@ async fn run_bitcode_cgu_task(
             allow_overlapped_upload: false,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
         let upload_res = tokio::select! {
             biased;
@@ -6128,6 +10252,808 @@ async fn run_bitcode_cgu_task(
                 obj_zstd_inline,
                 duration_ms: start.elapsed().as_millis() as u64,
             })),
+        })
+        .await;
+}
+
+async fn send_thin_lto_backend_done_err(
+    out_tx: &mpsc::Sender<WorkerToCoordinator>,
+    task: &ThinLtoBackendTask,
+    error: String,
+    oom_killed: bool,
+    oom_limit_bytes: u64,
+    start: Instant,
+) {
+    let _ = out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::ThinLtoBackendDone(
+                ThinLtoBackendDone {
+                    task_id: task.task_id.clone(),
+                    batch_id: task.batch_id.clone(),
+                    parent_job_id: task.parent_job_id.clone(),
+                    job_index: task.job_index,
+                    ok: false,
+                    obj_digest: String::new(),
+                    obj_raw_size: 0,
+                    obj_zstd_inline: Vec::new(),
+                    error,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    oom_killed,
+                    oom_limit_bytes,
+                    obj_is_transient_s3: false,
+                    dwo_digest: String::new(),
+                    dwo_raw_size: 0,
+                },
+            )),
+        })
+        .await;
+}
+
+async fn hash_and_compress_dtlto_artifact(
+    bytes: Vec<u8>,
+    kind_label: &'static str,
+) -> anyhow::Result<(String, u64, Vec<u8>, Vec<u8>)> {
+    use anyhow::Context as _;
+
+    anyhow::ensure!(
+        !bytes.is_empty(),
+        "DTLTO backend produced empty {kind_label} output"
+    );
+    let raw_size = bytes.len() as u64;
+    anyhow::ensure!(
+        raw_size <= crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64,
+        "DTLTO {kind_label} output size ({raw_size}) exceeds max ({})",
+        crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES
+    );
+
+    let (digest, zstd_bytes, bytes) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Vec<u8>, Vec<u8>)> {
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            let zstd_bytes =
+                zstd::bulk::compress(&bytes, crate::worker::bitcode::BITCODE_ZSTD_LEVEL)
+                    .with_context(|| format!("failed compressing DTLTO {kind_label}"))?;
+            Ok((digest, zstd_bytes, bytes))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("DTLTO {kind_label} compress task failed: {e}"))??;
+
+    Ok((digest, raw_size, zstd_bytes, bytes))
+}
+
+async fn upload_dtlto_blob_via_grpc(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    digest: &str,
+    raw_bytes: Vec<u8>,
+    kind_label: &str,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let uploader = GrpcOutputUploader {
+        cas_pool: Arc::clone(cas_pool),
+        cas: Arc::clone(&sandbox_mgr.cas),
+        bg_uploads: None,
+        allow_overlapped_upload: false,
+        conditional_overlapped_upload_cap: None,
+        local_cas_for_direct_fetch: None,
+        binary_delta_ctx: None,
+        produced_binary_delta: std::sync::Mutex::new(None),
+        proactive_rlib_ctx: None,
+        produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+    };
+    uploader
+        .upload_blob(digest, raw_bytes)
+        .await
+        .with_context(|| format!("failed uploading DTLTO {kind_label} {digest} to CAS"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_dtlto_output_object(
+    task: &ThinLtoBackendTask,
+    dtlto_client: &DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    obj_bytes: Vec<u8>,
+) -> anyhow::Result<(String, u64, Vec<u8>, bool)> {
+    let (obj_digest, obj_raw_size, zstd_bytes, obj_bytes) =
+        hash_and_compress_dtlto_artifact(obj_bytes, ".o").await?;
+
+    let use_s3_out = cas_pool
+        .dtlto_output_presign_supported
+        .load(Ordering::Relaxed);
+    let inline_cap = if use_s3_out {
+        crate::dtlto_pack::DTLTO_S3_INLINE_MAX_COMPRESSED_BYTES
+    } else {
+        crate::worker::bitcode::BITCODE_INLINE_MAX_COMPRESSED_BYTES
+    };
+    let fits_full_inline = obj_raw_size <= crate::worker::bitcode::BITCODE_INLINE_MAX_RAW_BYTES as u64
+        && zstd_bytes.len()
+            <= crate::worker::bitcode::bitcode_inline_max_wire_bytes(obj_raw_size as usize);
+    if fits_full_inline && zstd_bytes.len() <= inline_cap {
+        return Ok((obj_digest, obj_raw_size, zstd_bytes, false));
+    }
+
+    if use_s3_out {
+        let mut client = dtlto_client.clone();
+        match client
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: task.batch_id.clone(),
+                parent_job_id: task.parent_job_id.clone(),
+                job_index: task.job_index,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size,
+                task_id: task.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
+            })
+            .await
+        {
+            Ok(resp) => {
+                drop(obj_bytes);
+                let inner = resp.into_inner();
+                if inner.already_present {
+                    return Ok((obj_digest, obj_raw_size, Vec::new(), false));
+                }
+                let parsed_url = validate_presigned_url(&inner.presigned_put_url)?;
+                put_presigned_with_retry(
+                    &cas_pool.http_client,
+                    &parsed_url,
+                    PresignedPutSource::Bytes(zstd_bytes.into()),
+                    &format!("DTLTO .o {obj_digest}"),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let confirm = client
+                    .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                        batch_id: task.batch_id.clone(),
+                        parent_job_id: task.parent_job_id.clone(),
+                        job_index: task.job_index,
+                        obj_digest: obj_digest.clone(),
+                        obj_raw_size,
+                        is_transient_fallback: inner.is_transient_fallback,
+                        task_id: task.task_id.clone(),
+                        artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
+                    })
+                    .await
+                    .map_err(|s| {
+                        anyhow::anyhow!("ConfirmDtltoOutputUpload RPC failed for {obj_digest}: {s}")
+                    })?
+                    .into_inner();
+                anyhow::ensure!(
+                    confirm.confirmed,
+                    "ConfirmDtltoOutputUpload rejected {obj_digest}: {}",
+                    confirm.error
+                );
+                return Ok((
+                    obj_digest,
+                    obj_raw_size,
+                    Vec::new(),
+                    inner.is_transient_fallback,
+                ));
+            }
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                cas_pool
+                    .dtlto_output_presign_supported
+                    .store(false, Ordering::Relaxed);
+                if fits_full_inline {
+                    return Ok((obj_digest, obj_raw_size, zstd_bytes, false));
+                }
+                upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &obj_digest, obj_bytes, ".o")
+                    .await?;
+                return Ok((obj_digest, obj_raw_size, Vec::new(), false));
+            }
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::FailedPrecondition | tonic::Code::ResourceExhausted
+                ) =>
+            {
+                upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &obj_digest, obj_bytes, ".o")
+                    .await?;
+                return Ok((obj_digest, obj_raw_size, Vec::new(), false));
+            }
+            Err(status) => {
+                anyhow::bail!(
+                    "RequestDtltoOutputUploadUrl RPC failed for {obj_digest}: {status}"
+                );
+            }
+        }
+    }
+
+    upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &obj_digest, obj_bytes, ".o").await?;
+    Ok((obj_digest, obj_raw_size, Vec::new(), false))
+}
+
+async fn upload_dtlto_dwo_output(
+    task: &ThinLtoBackendTask,
+    dtlto_client: &DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    dwo_bytes: Vec<u8>,
+) -> anyhow::Result<(String, u64)> {
+    let (dwo_digest, dwo_raw_size, zstd_bytes, dwo_bytes) =
+        hash_and_compress_dtlto_artifact(dwo_bytes, ".dwo").await?;
+
+    if cas_pool
+        .dtlto_output_presign_supported
+        .load(Ordering::Relaxed)
+    {
+        let mut client = dtlto_client.clone();
+        match client
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: task.batch_id.clone(),
+                parent_job_id: task.parent_job_id.clone(),
+                job_index: task.job_index,
+                obj_digest: dwo_digest.clone(),
+                obj_raw_size: dwo_raw_size,
+                task_id: task.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+        {
+            Ok(resp) => {
+                let inner = resp.into_inner();
+                if inner.already_present {
+                    return Ok((dwo_digest, dwo_raw_size));
+                }
+                if inner.is_transient_fallback {
+                    upload_dtlto_blob_via_grpc(
+                        cas_pool,
+                        sandbox_mgr,
+                        &dwo_digest,
+                        dwo_bytes,
+                        ".dwo",
+                    )
+                    .await?;
+                    return Ok((dwo_digest, dwo_raw_size));
+                }
+                drop(dwo_bytes);
+                let parsed_url = validate_presigned_url(&inner.presigned_put_url)?;
+                put_presigned_with_retry(
+                    &cas_pool.http_client,
+                    &parsed_url,
+                    PresignedPutSource::Bytes(zstd_bytes.into()),
+                    &format!("DTLTO .dwo {dwo_digest}"),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let confirm = client
+                    .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                        batch_id: task.batch_id.clone(),
+                        parent_job_id: task.parent_job_id.clone(),
+                        job_index: task.job_index,
+                        obj_digest: dwo_digest.clone(),
+                        obj_raw_size: dwo_raw_size,
+                        is_transient_fallback: false,
+                        task_id: task.task_id.clone(),
+                        artifact_kind: crate::proto::DtltoOutputArtifactKind::Dwo as i32,
+                    })
+                    .await
+                    .map_err(|s| {
+                        anyhow::anyhow!(
+                            "ConfirmDtltoOutputUpload RPC failed for .dwo {dwo_digest}: {s}"
+                        )
+                    })?
+                    .into_inner();
+                anyhow::ensure!(
+                    confirm.confirmed,
+                    "ConfirmDtltoOutputUpload rejected .dwo {dwo_digest}: {}",
+                    confirm.error
+                );
+                return Ok((dwo_digest, dwo_raw_size));
+            }
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                cas_pool
+                    .dtlto_output_presign_supported
+                    .store(false, Ordering::Relaxed);
+                upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &dwo_digest, dwo_bytes, ".dwo")
+                    .await?;
+                return Ok((dwo_digest, dwo_raw_size));
+            }
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::FailedPrecondition | tonic::Code::ResourceExhausted
+                ) =>
+            {
+                upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &dwo_digest, dwo_bytes, ".dwo")
+                    .await?;
+                return Ok((dwo_digest, dwo_raw_size));
+            }
+            Err(status) => {
+                anyhow::bail!(
+                    "RequestDtltoOutputUploadUrl RPC failed for .dwo {dwo_digest}: {status}"
+                );
+            }
+        }
+    }
+
+    upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &dwo_digest, dwo_bytes, ".dwo").await?;
+    Ok((dwo_digest, dwo_raw_size))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_dtlto_backend_task(
+    task: ThinLtoBackendTask,
+    discovered_dtlto_clangs: Arc<Vec<DiscoveredDtltoClang>>,
+    dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: Arc<WorkerCasPool>,
+    sandbox_mgr: Arc<SandboxManager>,
+    semaphore: Arc<Semaphore>,
+    active_jobs: Arc<AtomicU32>,
+    out_tx: mpsc::Sender<WorkerToCoordinator>,
+    sandbox_mode: WorkerSandboxMode,
+    kvm_ctx: Option<Arc<KvmRuntimeContext>>,
+    job_timeout: Duration,
+    mut cancel_rx: oneshot::Receiver<()>,
+    _cancel_guard: CancelKeyGuard,
+) {
+    use anyhow::Context as _;
+
+    let start = Instant::now();
+
+    let _permit = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => return,
+        res = semaphore.acquire() => match res {
+            Ok(p) => p,
+            Err(_) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    "worker semaphore closed".to_string(),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+        },
+    };
+    let _active_guard = ActiveJobGuard::new(active_jobs);
+
+    let validated_common_args = match crate::dtlto_validate::validate_dtlto_backend_task(&task) {
+        Ok(args) => args,
+        Err(err) => {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                format!("invalid ThinLtoBackendTask: {err}"),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let (obj_bytes, dwo_bytes) = if let Some(ref kvm) = kvm_ctx {
+        if !task.dwo_file_name.is_empty() {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                "kvm-microvm workers do not support DTLTO split-debuginfo (.dwo) tasks"
+                    .to_string(),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+        if !kvm.guest_caps.supports_dtlto_peer
+            || !kvm.guest_caps.dtlto_clang_backends.iter().any(|b| {
+                b.llvm_major == task.llvm_major
+                    && b.supported_targets.iter().any(|t| t == &task.target_triple)
+            })
+        {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                format!(
+                    "guest microVM does not support DTLTO clang-{} backend for target {}",
+                    task.llvm_major, task.target_triple
+                ),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+        if let Err(reason) =
+            validate_assigned_tenant_id(crate::config::SANDBOX_MODE_KVM_MICROVM, &task.tenant_id)
+        {
+            send_thin_lto_backend_done_err(&out_tx, &task, reason, false, 0, start).await;
+            return;
+        }
+
+        let pins = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = pull_dtlto_task_inputs(&cas_pool, &sandbox_mgr, &task) => match res {
+                Ok(p) => p,
+                Err(err) => {
+                    send_thin_lto_backend_done_err(
+                        &out_tx,
+                        &task,
+                        format!("failed fetching DTLTO inputs from CAS: {err:#}"),
+                        false,
+                        0,
+                        start,
+                    )
+                    .await;
+                    return;
+                }
+            },
+        };
+
+        let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
+        let vm_fut = crate::worker::vm_exec::execute_dtlto_backend_in_vm(
+            &kvm.pool,
+            KvmDtltoBackendJobParams {
+                task: task.clone(),
+                tenant_id: task.tenant_id.clone(),
+                host_cas: Arc::clone(&sandbox_mgr.cas),
+                input_pins: pins,
+                timeout: job_timeout,
+            },
+            exec_cancel_rx,
+        );
+        tokio::pin!(vm_fut);
+        let vm_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => {
+                let _ = exec_cancel_tx.send(());
+                let _ = vm_fut.await;
+                return;
+            }
+            res = &mut vm_fut => res,
+        };
+        match vm_res {
+            Ok(out) => (out.obj_bytes, out.dwo_bytes),
+            Err(BwrapDtltoError::Cancelled) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    "DTLTO backend unexpectedly reported cancelled".to_string(),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+            Err(BwrapDtltoError::OomKilled {
+                limit_bytes,
+                stderr,
+            }) => {
+                send_thin_lto_backend_done_err(&out_tx, &task, stderr, true, limit_bytes, start)
+                    .await;
+                return;
+            }
+            Err(BwrapDtltoError::Failed(err)) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    format!("{err:#}"),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        let (bwrap_bin, max_job_fsize_bytes, cgroup_cpu, seccomp_mode) = match &sandbox_mode {
+            WorkerSandboxMode::LinuxNs {
+                bwrap_bin,
+                max_job_fsize_bytes,
+                cgroup_cpu,
+                seccomp_mode,
+                ..
+            } => (bwrap_bin, *max_job_fsize_bytes, cgroup_cpu, *seccomp_mode),
+            WorkerSandboxMode::None => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    "DTLTO backend execution requires linux-ns sandbox mode".to_string(),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+        };
+
+        let Some(clang_bin) = discovered_dtlto_clangs
+            .iter()
+            .find(|d| {
+                d.info.llvm_major == task.llvm_major
+                    && d.info.supported_targets.iter().any(|t| t == &task.target_triple)
+            })
+            .map(|d| d.clang_bin.clone())
+        else {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                format!(
+                    "no DTLTO clang-{} backend supporting target {}",
+                    task.llvm_major, task.target_triple
+                ),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        };
+
+        let pins = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = pull_dtlto_task_inputs(&cas_pool, &sandbox_mgr, &task) => match res {
+                Ok(p) => p,
+                Err(err) => {
+                    send_thin_lto_backend_done_err(
+                        &out_tx,
+                        &task,
+                        format!("failed fetching DTLTO inputs from CAS: {err:#}"),
+                        false,
+                        0,
+                        start,
+                    )
+                    .await;
+                    return;
+                }
+            },
+        };
+
+        let mut stage_entries = Vec::with_capacity(2 + task.imports.len());
+        stage_entries.push((task.primary_bc_name.clone(), task.primary_bc_digest.clone()));
+        stage_entries.push((task.index_bc_name.clone(), task.index_bc_digest.clone()));
+        for imp in &task.imports {
+            stage_entries.push((imp.name.clone(), imp.digest.clone()));
+        }
+
+        let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
+        let stage_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::TempDir> {
+                let stage_dir = tempfile::Builder::new()
+                    .prefix("dtlto-stage-")
+                    .tempdir_in(&sandbox_mgr_c.work_dir)
+                    .with_context(|| {
+                        format!(
+                            "failed creating DTLTO stage_dir in {}",
+                            sandbox_mgr_c.work_dir.display()
+                        )
+                    })?;
+                let mut staged: HashMap<String, String> = HashMap::with_capacity(stage_entries.len());
+                for (name, digest) in stage_entries {
+                    if let Some(prev) = staged.get(&name) {
+                        anyhow::ensure!(
+                            prev == &digest,
+                            "DTLTO stage filename collision on {name:?}: {prev} vs {digest}"
+                        );
+                        continue;
+                    }
+                    let key = CasBlobKey::new(&digest, false);
+                    let src = sandbox_mgr_c.cas.blob_path(&key).with_context(|| {
+                        format!("missing CAS blob path for DTLTO input {digest}")
+                    })?;
+                    let dst = stage_dir.path().join(&name);
+                    match std::fs::hard_link(&src, &dst) {
+                        Ok(()) => {}
+                        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                            std::fs::copy(&src, &dst).with_context(|| {
+                                format!(
+                                    "failed copying DTLTO input {} to {}",
+                                    src.display(),
+                                    dst.display()
+                                )
+                            })?;
+                        }
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "failed hardlinking DTLTO input {} to {}",
+                                    src.display(),
+                                    dst.display()
+                                )
+                            });
+                        }
+                    }
+                    staged.insert(name, digest);
+                }
+                Ok(stage_dir)
+            }) => res,
+        };
+
+        let stage_dir = match stage_res {
+            Ok(Ok(dir)) => dir,
+            Ok(Err(err)) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    format!("failed staging DTLTO inputs: {err:#}"),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    format!("DTLTO input staging task failed: {err}"),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+        };
+
+        let compile_res = {
+            let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
+            let compile_fut = crate::worker::bwrap::run_bwrap_dtlto_compile_with_cgroup(
+                bwrap_bin,
+                max_job_fsize_bytes,
+                &clang_bin,
+                stage_dir.path(),
+                &task.primary_bc_name,
+                &task.index_bc_name,
+                &task.target_triple,
+                &validated_common_args,
+                (!task.dwo_file_name.is_empty()).then_some(task.dwo_file_name.as_str()),
+                task.min_memory_bytes,
+                job_timeout,
+                cgroup_cpu,
+                seccomp_mode,
+                exec_cancel_rx,
+            );
+            tokio::pin!(compile_fut);
+            tokio::select! {
+                biased;
+                _ = recv_cancel(&mut cancel_rx) => {
+                    let _ = exec_cancel_tx.send(());
+                    let _ = compile_fut.await;
+                    return;
+                }
+                res = &mut compile_fut => res,
+            }
+        };
+
+        let _ = tokio::task::spawn_blocking(move || drop(stage_dir)).await;
+        drop(pins);
+
+        match compile_res {
+            Ok(out) => (out.obj_bytes, out.dwo_bytes),
+            Err(BwrapDtltoError::Cancelled) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    "DTLTO backend unexpectedly reported cancelled".to_string(),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+            Err(BwrapDtltoError::OomKilled {
+                limit_bytes,
+                stderr,
+            }) => {
+                send_thin_lto_backend_done_err(&out_tx, &task, stderr, true, limit_bytes, start)
+                    .await;
+                return;
+            }
+            Err(BwrapDtltoError::Failed(err)) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    format!("{err:#}"),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+        }
+    };
+
+    if obj_bytes.is_empty() {
+        send_thin_lto_backend_done_err(
+            &out_tx,
+            &task,
+            "DTLTO backend produced empty .o output".to_string(),
+            false,
+            0,
+            start,
+        )
+        .await;
+        return;
+    }
+
+    let upload_res = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => return,
+        res = async {
+            let obj_fut = upload_dtlto_output_object(
+                &task,
+                &dtlto_client,
+                &cas_pool,
+                &sandbox_mgr,
+                obj_bytes,
+            );
+            if let Some(dwo_bytes) = dwo_bytes {
+                let dwo_fut = upload_dtlto_dwo_output(
+                    &task,
+                    &dtlto_client,
+                    &cas_pool,
+                    &sandbox_mgr,
+                    dwo_bytes,
+                );
+                let (obj_out, (dwo_digest, dwo_raw_size)) = tokio::try_join!(obj_fut, dwo_fut)?;
+                Ok::<_, anyhow::Error>((obj_out, dwo_digest, dwo_raw_size))
+            } else {
+                let obj_out = obj_fut.await?;
+                Ok::<_, anyhow::Error>((obj_out, String::new(), 0))
+            }
+        } => res,
+    };
+    let ((obj_digest, obj_raw_size, obj_zstd_inline, obj_is_transient_s3), dwo_digest, dwo_raw_size) =
+        match upload_res {
+            Ok(v) => v,
+            Err(err) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    format!("failed uploading DTLTO output: {err:#}"),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+        };
+
+    if matches!(cancel_rx.try_recv(), Ok(())) {
+        return;
+    }
+
+    let _ = out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::ThinLtoBackendDone(
+                ThinLtoBackendDone {
+                    task_id: task.task_id,
+                    batch_id: task.batch_id,
+                    parent_job_id: task.parent_job_id,
+                    job_index: task.job_index,
+                    ok: true,
+                    obj_digest,
+                    obj_raw_size,
+                    obj_zstd_inline,
+                    error: String::new(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    oom_killed: false,
+                    oom_limit_bytes: 0,
+                    obj_is_transient_s3,
+                    dwo_digest,
+                    dwo_raw_size,
+                },
+            )),
         })
         .await;
 }
@@ -6191,15 +11117,11 @@ async fn run_assigned_c_job(
         return;
     }
 
-    if !clang_info
-        .supported_targets
-        .iter()
-        .any(|t| t == &req.target_triple)
-        || !clang_info
-            .supported_languages
-            .iter()
-            .any(|l| l == &req.language)
-    {
+    if !crate::coordinator::validate::clang_supports_target_lang(
+        clang_info,
+        &req.target_triple,
+        &req.language,
+    ) {
         send_job_error(
             &out_tx,
             job_id,
@@ -6219,14 +11141,31 @@ async fn run_assigned_c_job(
         allow_overlapped_upload: false,
         conditional_overlapped_upload_cap: None,
         local_cas_for_direct_fetch: None,
+        binary_delta_ctx: None,
+        produced_binary_delta: std::sync::Mutex::new(None),
+        proactive_rlib_ctx: None,
+        produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
     };
 
-    let preprocessed_bytes = if let Some(inline) = req.inline_preprocessed.clone() {
+    let preprocessed_bytes = if let Some(ref inline_ref) = req.inline_preprocessed {
+        if inline_ref.data.len() > MAX_INLINE_C_PREPROCESSED_WIRE_BYTES {
+            send_job_error(
+                &out_tx,
+                job_id,
+                format!(
+                    "inline_preprocessed wire size {} exceeds MAX_INLINE_C_PREPROCESSED_WIRE_BYTES ({MAX_INLINE_C_PREPROCESSED_WIRE_BYTES})",
+                    inline_ref.data.len()
+                ),
+            )
+            .await;
+            return;
+        }
+        let inline = inline_ref.clone();
         let decode_res = tokio::select! {
             biased;
             _ = recv_cancel(&mut cancel_rx) => return,
             res = tokio::task::spawn_blocking(move || {
-                decode_inline_blob(inline, MAX_INLINE_INPUT_FILE_BYTES)
+                decode_inline_blob(inline, MAX_INLINE_C_PREPROCESSED_RAW_BYTES)
             }) => res,
         };
         let (decoded_digest, bytes) = match decode_res {
@@ -6511,6 +11450,24 @@ async fn run_assigned_c_job(
     }
 }
 
+fn discover_system_mold_bin() -> Option<PathBuf> {
+    static MOLD_BIN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    MOLD_BIN
+        .get_or_init(|| {
+            for cand in [Path::new("/usr/bin/mold"), Path::new("/usr/local/bin/mold")] {
+                if crate::platform::is_executable_file(cand) {
+                    tracing::info!(
+                        mold_bin = %cand.display(),
+                        "discovered system mold linker for prelink-cached native links"
+                    );
+                    return Some(cand.to_path_buf());
+                }
+            }
+            None
+        })
+        .clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_assigned_job(
     job_id: String,
@@ -6552,6 +11509,14 @@ async fn run_assigned_job(
     slot_grant_mailboxes: SlotGrantMailboxMap,
     tenant_id: String,
     kvm_ctx: Option<Arc<KvmRuntimeContext>>,
+    resolved_sandbox_mode: WorkerSandboxMode,
+    discovered_dtlto_clangs: Arc<Vec<DiscoveredDtltoClang>>,
+    dtlto_client: Option<DtltoServiceClient<CoordinatorChannel>>,
+    dtlto_batch_mailboxes: DtltoBatchMailboxMap,
+    dtlto_park_mailboxes: DtltoParkMailboxMap,
+    dtlto_resume_mailboxes: DtltoResumeMailboxMap,
+    delta_worker_client: Option<WorkerServiceClient<CoordinatorChannel>>,
+    post_link_bg_sem: Arc<Semaphore>,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
@@ -6642,6 +11607,20 @@ async fn run_assigned_job(
             &out_tx,
             job_id,
             "kvm guest does not support LINK_MODE_SELF_CONTAINED".to_string(),
+        )
+        .await;
+        return;
+    }
+    if crate::action_key::request_has_ws_extra_files(&req)
+        && kvm_ctx
+            .as_ref()
+            .is_some_and(|k| !k.guest_caps.supports_ws_extra_files)
+    {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "kvm guest does not support ws_extra files".to_string(),
         )
         .await;
         return;
@@ -6835,6 +11814,9 @@ async fn run_assigned_job(
     let is_rustc_driver = req.driver_kind == crate::proto::DriverKind::Rustc as i32;
     let requires_clippy = crate::action_key::request_requires_clippy(&req);
     let requires_rustdoc = crate::action_key::request_requires_rustdoc(&req);
+    let requires_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(&req);
+    let is_transparent_dtlto = crate::action_key::request_is_transparent_dtlto(&req);
+    let is_scoped_rlib_dtlto = crate::action_key::request_is_scoped_rlib_dtlto(&req);
     let MatchedToolchain {
         rustc_bin,
         clippy_bin,
@@ -6844,6 +11826,7 @@ async fn run_assigned_job(
         lld_bin: matched_lld_bin,
         llvm_lib_path: matched_llvm_lib_path,
         parallel_frontend_supported: matched_parallel_frontend_supported,
+        supports_dtlto_leader: matched_supports_dtlto_leader,
         rustup_toolchain_name: _,
     } = matched;
     let (driver_exec_bin, rustdoc_test) = if requires_rustdoc {
@@ -6956,7 +11939,15 @@ async fn run_assigned_job(
         && crate::worker::executor::should_pipeline_rmeta(&req.normalized_args);
     let allow_overlapped_upload =
         crate::action_key::should_allow_overlapped_upload(&req) && validated_shard.is_none();
-    let conditional_overlapped_upload_cap = if crate::action_key::request_is_linked_binary(&req)
+    let is_linked_binary_job = crate::action_key::request_is_linked_binary(&req);
+    let _fg_link_guard = is_linked_binary_job
+        .then(|| {
+            bg_uploads
+                .as_ref()
+                .map(|sup| sup.acquire_foreground_link_guard())
+        })
+        .flatten();
+    let conditional_overlapped_upload_cap = if is_linked_binary_job
         && !crate::action_key::should_skip_action_cache(&req)
         && !req.omit_output_blobs
         && validated_shard.is_none()
@@ -6965,6 +11956,43 @@ async fn run_assigned_job(
     } else {
         None
     };
+    let is_delta_eligible_job = !req.omit_output_blobs
+        && validated_shard.is_none()
+        && is_linked_binary_job
+        && sandbox_mgr.delta_base_cache.is_enabled();
+    let binary_delta_ctx = is_delta_eligible_job.then(|| {
+        let base_digest = (!req.delta_base_digest.is_empty()
+            && crate::cas::CasStore::validate_digest(&req.delta_base_digest).is_ok())
+        .then(|| req.delta_base_digest.clone());
+        BinaryDeltaJobContext {
+            job_id: job_id.clone(),
+            tenant_id: tenant_id.clone(),
+            delta_base_digest: base_digest,
+            delta_base_cache: Arc::clone(&sandbox_mgr.delta_base_cache),
+            worker_client: delta_worker_client.clone(),
+            cpu_budget: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(effective_cpu_slots as usize)
+                .clamp(1, crate::binary_delta::DEFAULT_MAX_ENCODE_THREADS),
+        }
+    });
+    let linux_ns_input_rlib_digests: HashMap<String, String> =
+        if kvm_ctx.is_none() && link_mode == LinkMode::ClientVirtualSysroot {
+        req.input_manifest
+            .iter()
+            .filter(|f| {
+                f.kind == InputKind::Regular as i32 && f.canonical_path.ends_with(".rlib")
+            })
+            .map(|f| {
+                (
+                    format!("{CANONICAL_PREFIX}/{}", f.canonical_path),
+                    f.digest.clone(),
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let (sandbox, kvm_input_pins, input_manifest) = if kvm_ctx.is_some() {
         let (reg_pins, _tree_pins) = input_pins;
         (None, reg_pins, req.input_manifest)
@@ -6972,10 +12000,20 @@ async fn run_assigned_job(
         let job_id_clone = job_id.clone();
         let manifest = req.input_manifest;
         let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
+        let materialize_started = Instant::now();
+        let manifest_len = manifest.len();
         let materialize_res = tokio::task::spawn_blocking(move || {
             sandbox_mgr_c.materialize(&job_id_clone, &manifest)
         })
         .await;
+        if manifest_len >= 200 {
+            tracing::debug!(
+                job_id = %job_id,
+                manifest_len,
+                materialize_ms = materialize_started.elapsed().as_millis() as u64,
+                "worker sandbox materialize timing"
+            );
+        }
 
         drop(input_pins);
 
@@ -7054,14 +12092,66 @@ async fn run_assigned_job(
         0
     };
 
-    let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader {
+    let parsed_llvm_major = crate::dtlto_validate::parse_llvm_major(&req.llvm_version);
+    let local_clang_bin_for_target = discovered_dtlto_clangs
+        .iter()
+        .find(|d| {
+            d.info.llvm_major == parsed_llvm_major
+                && d.info.supported_targets.iter().any(|t| t == &req.target_triple)
+        })
+        .map(|d| d.clang_bin.clone());
+    let bg_uploads_for_dtlto = bg_uploads.clone();
+    let proactive_rlib_ctx = if kvm_ctx.is_none()
+        && matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. })
+        && !sandbox_mgr.copy_mode
+        && is_rustc_driver
+        && rustdoc_test.is_none()
+        && validated_shard.is_none()
+        && validated_bitcode.is_none()
+        && parsed_llvm_major >= crate::worker::clang::MIN_DTLTO_CLANG_MAJOR
+        && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str())
+        && let Some(extract_embedded_llvmbc) =
+            crate::action_key::args_rlib_extract_embedded_llvmbc(&req.normalized_args)
+    {
+        let split_publisher = if let (Some(client), Some(sup)) =
+            (dtlto_client.as_ref(), bg_uploads.as_ref())
+        {
+            Some(Arc::new(SessionRlibSplitPublisher {
+                job_id: job_id.clone(),
+                dtlto_client: client.clone(),
+                cas_pool: Arc::clone(&cas_pool),
+                cas_tmp_dir: sandbox_mgr.cas.temp_dir(),
+                bg_uploads: Arc::clone(sup),
+                rt_handle: tokio::runtime::Handle::current(),
+            }) as Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>)
+        } else {
+            None
+        };
+        Some(ProactiveRlibUploadContext {
+            extract_embedded_llvmbc,
+            llvm_major: parsed_llvm_major,
+            local_clang_bin: local_clang_bin_for_target.clone(),
+            min_bytes: crate::worker::rlib_unpack::PROACTIVE_RLIB_PREWARM_MIN_BYTES,
+            prewarmer: Arc::clone(&sandbox_mgr.rlib_prewarmer),
+            split_publisher,
+        })
+    } else {
+        None
+    };
+
+    let grpc_uploader = Arc::new(GrpcOutputUploader {
         cas_pool: Arc::clone(&cas_pool),
         cas: Arc::clone(&sandbox_mgr.cas),
         bg_uploads,
         allow_overlapped_upload,
         conditional_overlapped_upload_cap,
         local_cas_for_direct_fetch,
+        binary_delta_ctx,
+        produced_binary_delta: std::sync::Mutex::new(None),
+        proactive_rlib_ctx,
+        produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
     });
+    let uploader: Arc<dyn OutputUploader> = Arc::clone(&grpc_uploader) as Arc<dyn OutputUploader>;
     let is_sharded = validated_shard.is_some() || validated_bitcode.is_some();
     let shard_role_index = validated_shard.as_ref().and_then(|s| match s.role {
         ValidatedShardRole::Shard => Some(s.shard_index),
@@ -7192,7 +12282,7 @@ async fn run_assigned_job(
                     mb_rx,
                     spec.shard_total,
                     dir,
-                    cas_pool,
+                    Arc::clone(&cas_pool),
                     Arc::clone(&sandbox_mgr),
                     Arc::clone(&decision_slot),
                 ));
@@ -7298,153 +12388,126 @@ async fn run_assigned_job(
         (None, None)
     };
 
-    let (slot_control_tx, slot_control_task) = if is_sandboxed
+    let (slot_control_tx, slot_control_task, mut fallback_resident_permit) = if is_sandboxed
         && ((effective_cpu_slots >= 2 && !is_sharded && codegen_slot_cap > 1)
             || link_mode == LinkMode::ClientVirtualSysroot)
     {
-        let mut extra_permits =
+        let extra_permits =
             if !is_sharded && !(can_pipeline_rmeta && codegen_slot_cap == 1) && semaphore_permits > 1
             {
                 permit.split((semaphore_permits - 1) as usize)
             } else {
                 None
             };
-        let (tx, mut rx) = mpsc::unbounded_channel::<SlotControlMsg>();
-        let out_tx_c = out_tx.clone();
-        let job_id_c = job_id.clone();
-        let semaphore_c = Arc::clone(&semaphore);
-        let handle = tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                match msg {
-                    SlotControlMsg::Release(n) => {
-                        let to_drop = extra_permits
-                            .as_ref()
-                            .map_or(0, |p| (n as usize).min(p.num_permits()));
-                        if to_drop > 0 {
-                            if let Some(ref mut p) = extra_permits {
-                                drop(p.split(to_drop));
-                            }
-                            if !send_job_slots_released(&out_tx_c, &job_id_c, to_drop as u32).await
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    SlotControlMsg::RequestBoost {
-                        desired_extra,
-                        mut reply_tx,
-                    } => {
-                        if desired_extra == 0 {
-                            let _ = reply_tx.send(0);
-                            continue;
-                        }
-                        let (grant_tx, mut grant_rx) = oneshot::channel::<u32>();
-                        slot_grant_mailboxes
-                            .lock()
-                            .expect("slot_grant_mailboxes mutex poisoned")
-                            .insert(job_id_c.clone(), grant_tx);
-                        let mailbox_guard = SlotGrantMailboxGuard {
-                            mailboxes: Arc::clone(&slot_grant_mailboxes),
-                            job_id: job_id_c.clone(),
-                        };
-                        if out_tx_c
-                            .send(WorkerToCoordinator {
-                                msg: Some(worker_to_coordinator::Msg::JobSlotsRequest(
-                                    JobSlotsRequest {
-                                        job_id: job_id_c.clone(),
-                                        desired_extra_slots: desired_extra,
-                                    },
-                                )),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            drop(mailbox_guard);
-                            let _ = reply_tx.send(0);
-                            break;
-                        }
+        let (tx, handle) = spawn_slot_control_task(
+            job_id.clone(),
+            permit,
+            extra_permits,
+            Arc::clone(&semaphore),
+            out_tx.clone(),
+            slot_grant_mailboxes,
+            dtlto_park_mailboxes,
+            dtlto_resume_mailboxes,
+        );
+        (Some(tx), Some(handle), None)
+    } else {
+        (None, None, Some(permit))
+    };
 
-                        let wait_res = tokio::select! {
-                            biased;
-                            _ = reply_tx.closed() => None,
-                            res = tokio::time::timeout(Duration::from_millis(500), &mut grant_rx) => Some(res),
-                        };
-                        drop(mailbox_guard);
-
-                        let granted = match wait_res {
-                            None => {
-                                grant_rx.close();
-                                if let Ok(late_g) = grant_rx.try_recv()
-                                    && late_g > 0
-                                {
-                                    let _ = send_job_slots_released(&out_tx_c, &job_id_c, late_g)
-                                        .await;
-                                }
-                                continue;
-                            }
-                            Some(Err(_elapsed)) => {
-                                grant_rx.close();
-                                if let Ok(late_g) = grant_rx.try_recv()
-                                    && late_g > 0
-                                {
-                                    let _ = send_job_slots_released(&out_tx_c, &job_id_c, late_g)
-                                        .await;
-                                }
-                                let _ = reply_tx.send(0);
-                                continue;
-                            }
-                            Some(Ok(Err(_closed))) => {
-                                let _ = reply_tx.send(0);
-                                continue;
-                            }
-                            Some(Ok(Ok(g))) => g,
-                        };
-
-                        if granted == 0 {
-                            let _ = reply_tx.send(0);
-                            continue;
-                        }
-
-                        let acquired = match Arc::clone(&semaphore_c).try_acquire_many_owned(granted)
-                        {
-                            Ok(p) => Some(p),
-                            Err(_) => tokio::time::timeout(
-                                Duration::from_millis(50),
-                                Arc::clone(&semaphore_c).acquire_many_owned(granted),
-                            )
-                            .await
-                            .ok()
-                            .and_then(Result::ok),
-                        };
-
-                        if let Some(p) = acquired {
-                            if reply_tx.send(granted).is_ok() {
-                                if let Some(ref mut existing) = extra_permits {
-                                    existing.merge(p);
-                                } else {
-                                    extra_permits = Some(p);
-                                }
-                            } else {
-                                drop(p);
-                                let _ =
-                                    send_job_slots_released(&out_tx_c, &job_id_c, granted).await;
-                            }
-                        } else {
-                            let _ = send_job_slots_released(&out_tx_c, &job_id_c, granted).await;
-                            let _ = reply_tx.send(0);
-                        }
-                    }
-                }
-            }
+    let dtlto_eligible = link_mode == LinkMode::ClientVirtualSysroot
+        && (requires_bundled_rust_lld || is_transparent_dtlto || is_scoped_rlib_dtlto)
+        && matched_supports_dtlto_leader
+        && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str())
+        && rustdoc_test.is_none()
+        && !is_sharded
+        && parsed_llvm_major >= 22;
+    let make_grpc_dtlto_bridge = |client: DtltoServiceClient<CoordinatorChannel>| {
+        Arc::new(GrpcDtltoHostBridge {
+            out_tx: out_tx.clone(),
+            dtlto_client: client,
+            cas_pool: Arc::clone(&cas_pool),
+            sandbox_mgr: Arc::clone(&sandbox_mgr),
+            batch_mailboxes: dtlto_batch_mailboxes.clone(),
+            active_rxs: Mutex::new(HashMap::new()),
+            pending_s3_upload_plans: Arc::new(Mutex::new(HashMap::new())),
+        })
+    };
+    let (kvm_dtlto_enabled, kvm_dtlto_bridge, dtlto_config) = if let Some(ref kvm) = kvm_ctx {
+        if dtlto_eligible
+            && kvm.guest_caps.supports_dtlto_leader
+            && let Some(client) = dtlto_client
+        {
+            let bridge: Arc<dyn HostGuestDtltoBridge> = make_grpc_dtlto_bridge(client);
+            (true, Some(bridge), None)
+        } else {
+            (false, None, None)
+        }
+    } else if matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. })
+        && dtlto_eligible
+        && let Some(client) = dtlto_client
+    {
+        let local_clang_bin = local_clang_bin_for_target;
+        let client_for_split = client.clone();
+        let bridge: Arc<dyn DtltoHostBridge> = make_grpc_dtlto_bridge(client);
+        let rlib_split_fetcher: Arc<dyn crate::worker::rlib_unpack::RlibSplitRemoteFetcher> =
+            Arc::new(SessionRlibSplitFetcher {
+                link_job_id: job_id.clone(),
+                dtlto_client: client_for_split.clone(),
+                cas_pool: Arc::clone(&cas_pool),
+                rt_handle: tokio::runtime::Handle::current(),
+            });
+        let rlib_split_publisher = bg_uploads_for_dtlto.map(|sup| {
+            Arc::new(SessionRlibSplitPublisher {
+                job_id: job_id.clone(),
+                dtlto_client: client_for_split,
+                cas_pool: Arc::clone(&cas_pool),
+                cas_tmp_dir: sandbox_mgr.cas.temp_dir(),
+                bg_uploads: sup,
+                rt_handle: tokio::runtime::Handle::current(),
+            }) as Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>
         });
-        (Some(tx), Some(handle))
+        (
+            false,
+            None,
+            Some(DtltoLinkLeaderConfig {
+                llvm_major: parsed_llvm_major,
+                target_triple: req.target_triple.clone(),
+                tenant_id: tenant_id.clone(),
+                bridge,
+                local_clang_bin,
+                work_dir: sandbox_mgr.work_dir.clone(),
+                transparent_dtlto: is_transparent_dtlto && !requires_bundled_rust_lld,
+                scoped_rlib_dtlto: is_scoped_rlib_dtlto && !requires_bundled_rust_lld,
+                rlib_unpack_cache: Some(Arc::clone(&sandbox_mgr.rlib_unpack_cache)),
+                prelink_cache: Some(Arc::clone(&sandbox_mgr.thinlto_prelink_cache)),
+                cas: Some(Arc::clone(&sandbox_mgr.cas)),
+                mold_bin: discover_system_mold_bin(),
+                input_rlib_digests: Arc::new(linux_ns_input_rlib_digests),
+                split_dwarf: crate::worker::executor::resolve_dtlto_split_dwarf_config(
+                    &req.target_triple,
+                    &req.normalized_args,
+                ),
+                rlib_split_fetcher: Some(rlib_split_fetcher),
+                rlib_split_publisher,
+            }),
+        )
+    } else {
+        (false, None, None)
+    };
+    let dtlto_disabled = if kvm_ctx.is_some() {
+        !kvm_dtlto_enabled
+    } else {
+        dtlto_config.is_none()
+    };
+
+    let normalized_args =
+        ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
+    let (post_link_bg_tx, post_link_bg_rx) = if shard_role_index.is_none() {
+        let (tx, rx) = oneshot::channel();
+        (Some(tx), Some(rx))
     } else {
         (None, None)
     };
-
-    let _permit = permit;
-    let normalized_args =
-        ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
     let start = Instant::now();
     let outcome = if let Some(ref kvm) = kvm_ctx {
         let (bitcode_emit_tx, bitcode_result_rx) = match bitcode_shard {
@@ -7484,6 +12547,10 @@ async fn run_assigned_job(
             slot_control_tx,
             timeout: job_timeout,
             real_ws_manifest_root: req.real_ws_manifest_root,
+            thinlto_mode: req.thinlto_mode,
+            dtlto_enabled: kvm_dtlto_enabled,
+            dtlto_llvm_major: parsed_llvm_major,
+            dtlto_bridge: kvm_dtlto_bridge,
         };
         crate::worker::vm_exec::execute_rustc_job_in_vm(&kvm.pool, params, exec_cancel_rx).await
     } else {
@@ -7524,8 +12591,10 @@ async fn run_assigned_job(
                     min_memory_bytes: requested_min_memory_bytes,
                     slot_control_tx,
                     rustdoc_test,
+                    dtlto_config,
                     real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
                         .then_some(req.real_ws_manifest_root),
+                    post_link_bg_tx,
                 },
                 exec_cancel_rx,
                 uploader,
@@ -7534,9 +12603,11 @@ async fn run_assigned_job(
     };
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    if let Some(handle) = slot_control_task {
-        let _ = handle.await;
-    }
+    let _held_permits = if let Some(handle) = slot_control_task {
+        handle.await.ok()
+    } else {
+        Some((fallback_resident_permit.take(), None))
+    };
 
     if let Some(handle) = bc_emit_forwarder {
         handle.abort();
@@ -7645,10 +12716,18 @@ async fn run_assigned_job(
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                dtlto_fallback,
+                dtlto_telemetry,
             } => {
                 if !is_sharded {
                     update_speed_score_completed(&speed_score, base_score);
                 }
+                let succeeded = result.exit_code == 0;
+                let binary_delta = if succeeded {
+                    grpc_uploader.take_binary_delta()
+                } else {
+                    None
+                };
                 let _ = out_tx
                     .send(WorkerToCoordinator {
                         msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
@@ -7656,9 +12735,50 @@ async fn run_assigned_job(
                             result: Some(result),
                             duration_ms,
                             inline_outputs,
+                            dtlto_telemetry,
+                            dtlto_fallback: dtlto_fallback
+                                || (is_transparent_dtlto && dtlto_disabled),
+                            binary_delta,
                         })),
                     })
                     .await;
+                if succeeded {
+                    if let Some((pctx, pinned_rlibs)) =
+                        grpc_uploader.take_produced_rlibs_for_prewarm()
+                    {
+                        tokio::task::spawn_blocking(move || {
+                            let split_tools = crate::worker::clang::discover_llvm_split_tools(
+                                pctx.llvm_major,
+                                pctx.local_clang_bin.as_deref(),
+                            );
+                            let split_llvm_major =
+                                split_tools.as_ref().map_or(0, |t| t.llvm_major);
+                            let split_uniquified = split_tools
+                                .as_ref()
+                                .is_some_and(|t| t.supports_uniquified_split());
+                            for (pin, cas_path, digest) in pinned_rlibs {
+                                pctx.prewarmer.try_enqueue(
+                                    crate::worker::rlib_unpack::ProactiveRlibUnpackJob {
+                                        rlib_path: cas_path,
+                                        key: crate::worker::rlib_unpack::RlibUnpackCacheKey {
+                                            rlib_digest: digest,
+                                            extract_embedded_llvmbc: pctx.extract_embedded_llvmbc,
+                                            split_llvm_major,
+                                            split_uniquified,
+                                        },
+                                        max_rlib_extract_bytes:
+                                            crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                                        split_tools: split_tools.clone(),
+                                        split_publisher: pctx.split_publisher.clone(),
+                                        _cas_pin: pin,
+                                    },
+                                );
+                            }
+                        });
+                    }
+                } else {
+                    let _ = grpc_uploader.take_produced_rlibs_for_prewarm();
+                }
             }
             ExecutionOutcome::LinkFallback {
                 reason,
@@ -7695,6 +12815,24 @@ async fn run_assigned_job(
             }
         }
     }
+    spawn_post_link_bg_work(&post_link_bg_sem, post_link_bg_rx);
+}
+
+fn spawn_post_link_bg_work(
+    sem: &Arc<Semaphore>,
+    bg_rx: Option<oneshot::Receiver<Box<dyn FnOnce() + Send>>>,
+) {
+    let Some(mut rx) = bg_rx else {
+        return;
+    };
+    let Ok(work) = rx.try_recv() else {
+        return;
+    };
+    let sem = Arc::clone(sem);
+    tokio::spawn(async move {
+        let _permit = sem.acquire_owned().await.ok();
+        let _ = tokio::task::spawn_blocking(work).await;
+    });
 }
 
 fn remove_cancel(
@@ -7732,6 +12870,7 @@ struct MatchedToolchain {
     lld_bin: Option<PathBuf>,
     llvm_lib_path: Option<PathBuf>,
     parallel_frontend_supported: bool,
+    supports_dtlto_leader: bool,
     rustup_toolchain_name: Option<String>,
 }
 
@@ -7816,6 +12955,9 @@ fn find_matching_toolchain_inner(
     let require_clippy = crate::action_key::request_requires_clippy(req);
     let require_rustdoc = crate::action_key::request_requires_rustdoc(req);
     let require_darwin_lld = crate::worker::toolchain::is_darwin_target(&req.target_triple);
+    let require_msvc_lld = crate::worker::toolchain::is_windows_msvc_target(&req.target_triple);
+    let require_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(req);
+    let require_dtlto_leader = crate::action_key::request_requires_dtlto_leader(req);
     let matches = |tc: &&DiscoveredToolchain, require_host: bool| -> bool {
         tc.info.rustc_release == req.rustc_release
             && tc.info.commit_hash == req.rustc_commit_hash
@@ -7836,10 +12978,36 @@ fn find_matching_toolchain_inner(
                     && tc.rustdoc_bin.as_ref().is_some_and(|p| p.is_file())))
             && (!require_cgu_plugin || tc.cgu_plugin_path.as_ref().is_some_and(|p| p.is_file()))
             && (!require_lld
-                || if require_darwin_lld {
-                    tc.info.supports_darwin_lld_linking
+                || if require_dtlto_leader {
+                    !require_darwin_lld
+                        && !require_msvc_lld
+                        && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS
+                            .contains(&req.target_triple.as_str())
+                        && tc.info.supports_dtlto_leader
+                        && tc.info.supports_bundled_rust_lld
+                        && (is_microvm
+                            || tc.lld_bin.as_ref().is_some_and(|p| {
+                                tc.sysroot().is_some_and(|s| {
+                                    crate::worker::toolchain::is_lld_bin_inside_sysroot(p, s)
+                                })
+                            }))
+                } else if require_darwin_lld {
+                    !require_bundled_rust_lld
+                        && tc.info.supports_darwin_lld_linking
                         && (is_microvm
                             || tc.darwin_lld_bin.as_ref().is_some_and(|p| p.is_file()))
+                } else if require_msvc_lld {
+                    !require_bundled_rust_lld
+                        && tc.info.supports_msvc_lld_linking
+                        && (is_microvm || tc.msvc_lld_bin.as_ref().is_some_and(|p| p.is_file()))
+                } else if require_bundled_rust_lld {
+                    tc.info.supports_bundled_rust_lld
+                        && (is_microvm
+                            || tc.lld_bin.as_ref().is_some_and(|p| {
+                                tc.sysroot().is_some_and(|s| {
+                                    crate::worker::toolchain::is_lld_bin_inside_sysroot(p, s)
+                                })
+                            }))
                 } else {
                     tc.info.supports_sysroot_lld_linking
                         && (is_microvm || tc.lld_bin.as_ref().is_some_and(|p| p.is_file()))
@@ -7874,11 +13042,14 @@ fn find_matching_toolchain_inner(
                     cgu_plugin_path: tc.cgu_plugin_path.clone(),
                     lld_bin: if require_lld && require_darwin_lld {
                         tc.darwin_lld_bin.clone()
+                    } else if require_lld && require_msvc_lld {
+                        tc.msvc_lld_bin.clone()
                     } else {
                         tc.lld_bin.clone()
                     },
                     llvm_lib_path: tc.llvm_lib_path.clone(),
                     parallel_frontend_supported: tc.info.parallel_frontend_supported,
+                    supports_dtlto_leader: tc.info.supports_dtlto_leader,
                     rustup_toolchain_name: tc.rustup_toolchain_name.clone(),
                 },
                 canonical_toolchain_key(tc),
@@ -8173,6 +13344,522 @@ async fn pull_missing_inputs_with_pool(
         .await
 }
 
+struct InFlightDtltoPackGuard {
+    map: InFlightDtltoPackMap,
+    key: (String, String),
+    tx: Option<tokio::sync::watch::Sender<Option<Result<(), String>>>>,
+}
+
+impl InFlightDtltoPackGuard {
+    fn complete(mut self, res: Result<(), String>) {
+        {
+            let mut guard = self
+                .map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&self.key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(res));
+        }
+    }
+}
+
+impl Drop for InFlightDtltoPackGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut guard = self
+                    .map
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&self.key);
+            }
+            let _ = tx.send(Some(Err("DTLTO S3 download task aborted".to_string())));
+        }
+    }
+}
+
+struct CasChunkWriter(CasWriter);
+
+impl std::io::Write for CasChunkWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .write_chunk(buf)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn completed_pack_is_satisfied(
+    completed_dtlto_packs: &Mutex<CompletedDtltoPackCache>,
+    completed_key: &CompletedDtltoPackKey,
+    missing_digests: &HashSet<String>,
+    cas: &Arc<CasStore>,
+) -> bool {
+    let needed_opt = {
+        let cache = completed_dtlto_packs
+            .lock()
+            .expect("completed_dtlto_packs mutex poisoned");
+        cache.get(completed_key).map(|members| {
+            missing_digests
+                .iter()
+                .filter(|d| members.contains(*d))
+                .cloned()
+                .collect::<Vec<String>>()
+        })
+    };
+    let Some(needed) = needed_opt else {
+        return false;
+    };
+    for digest in needed {
+        if cas
+            .pin(&CasBlobKey::new(&digest, false), CAS_PIN_GRACE)
+            .is_err()
+        {
+            completed_dtlto_packs
+                .lock()
+                .expect("completed_dtlto_packs mutex poisoned")
+                .remove(completed_key);
+            return false;
+        }
+    }
+    true
+}
+
+async fn ensure_dtlto_s3_plan_downloaded(
+    cas_pool: &Arc<WorkerCasPool>,
+    cas: &Arc<CasStore>,
+    batch_id: &str,
+    plan: &DtltoS3DownloadPlan,
+    missing_digests: &Arc<HashSet<String>>,
+) -> anyhow::Result<()> {
+    let _ = validate_presigned_url(&plan.presigned_get_url)?;
+    if plan.is_pack {
+        anyhow::ensure!(
+            crate::dtlto_validate::is_valid_blake3_hex(&plan.pack_manifest_digest),
+            "invalid pack_manifest_digest {:?}",
+            plan.pack_manifest_digest
+        );
+    } else {
+        anyhow::ensure!(
+            plan.member_digests.len() == 1
+                && crate::dtlto_validate::is_valid_blake3_hex(&plan.member_digests[0]),
+            "invalid standalone DtltoS3DownloadPlan member_digests"
+        );
+        anyhow::ensure!(
+            plan.raw_size <= crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES,
+            "DtltoS3DownloadPlan raw_size ({}) exceeds max ({})",
+            plan.raw_size,
+            crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES
+        );
+    }
+
+    let in_flight_key = (batch_id.to_string(), plan.item_id.clone());
+    let completed_key = (
+        batch_id.to_string(),
+        plan.item_id.clone(),
+        plan.pack_manifest_digest.clone(),
+    );
+
+    let (mut rx, spawn_tx) = {
+        let mut map = cas_pool
+            .in_flight_dtlto_packs
+            .lock()
+            .expect("in_flight_dtlto_packs mutex poisoned");
+        if let Some(existing_rx) = map.get(&in_flight_key) {
+            (existing_rx.clone(), None)
+        } else if plan.is_pack {
+            // Re-check completed_dtlto_packs under in_flight_dtlto_packs lock to close any TOCTOU
+            // window if a pack finished unpacking between Step 2 and Step 3.
+            if completed_pack_is_satisfied(
+                &cas_pool.completed_dtlto_packs,
+                &completed_key,
+                missing_digests,
+                cas,
+            ) {
+                return Ok(());
+            }
+            let (tx, rx) = tokio::sync::watch::channel::<Option<Result<(), String>>>(None);
+            map.insert(in_flight_key.clone(), rx.clone());
+            (rx, Some(tx))
+        } else {
+            let key = CasBlobKey::new(&plan.member_digests[0], false);
+            if cas.pin(&key, CAS_PIN_GRACE).is_ok() {
+                return Ok(());
+            }
+            let (tx, rx) = tokio::sync::watch::channel::<Option<Result<(), String>>>(None);
+            map.insert(in_flight_key.clone(), rx.clone());
+            (rx, Some(tx))
+        }
+    };
+
+    if let Some(tx) = spawn_tx {
+        let pool_clone = Arc::clone(cas_pool);
+        let cas_clone = Arc::clone(cas);
+        let mut pool_shutdown_rx = pool_clone.subscribe_shutdown();
+        let guard = InFlightDtltoPackGuard {
+            map: Arc::clone(&pool_clone.in_flight_dtlto_packs),
+            key: in_flight_key,
+            tx: Some(tx),
+        };
+        if *pool_shutdown_rx.borrow() {
+            guard.complete(Err("worker CAS pool shutting down".to_string()));
+            anyhow::bail!("worker CAS pool shutting down");
+        }
+        let plan_c = plan.clone();
+        let missing_c = Arc::clone(missing_digests);
+        tokio::spawn(async move {
+            let run_fut = async move {
+                let Ok(_permit) = pool_clone.download_sem.clone().acquire_owned().await else {
+                    guard.complete(Err("worker CAS download semaphore closed".to_string()));
+                    return;
+                };
+                if plan_c.is_pack {
+                    if completed_pack_is_satisfied(
+                        &pool_clone.completed_dtlto_packs,
+                        &completed_key,
+                        &missing_c,
+                        &cas_clone,
+                    ) {
+                        guard.complete(Ok(()));
+                        return;
+                    }
+                    let manifest_c = plan_c.pack_manifest_digest.clone();
+                    let cas_for_decode = Arc::clone(&cas_clone);
+                    let res = stream_presigned_get_to_blocking(
+                        &pool_clone.http_client,
+                        &plan_c.presigned_get_url,
+                        pool_clone.subscribe_shutdown(),
+                        None,
+                        move |reader| {
+                            crate::dtlto_pack::decode_dtlto_pack_zstd_into_cas(
+                                reader,
+                                &manifest_c,
+                                &cas_for_decode,
+                                CAS_PIN_GRACE,
+                            )
+                        },
+                    )
+                    .await;
+                    match res {
+                        Ok(decoded) => {
+                            let member_set: HashSet<String> =
+                                decoded.into_iter().map(|(d, _pin)| d).collect();
+                            pool_clone
+                                .completed_dtlto_packs
+                                .lock()
+                                .expect("completed_dtlto_packs mutex poisoned")
+                                .insert(completed_key, member_set);
+                            guard.complete(Ok(()));
+                        }
+                        Err(err) => {
+                            guard.complete(Err(format!("{err:#}")));
+                        }
+                    }
+                } else {
+                    let digest = plan_c.member_digests[0].clone();
+                    let expected_raw_size = plan_c.raw_size;
+                    if cas_clone
+                        .pin(&CasBlobKey::new(&digest, false), CAS_PIN_GRACE)
+                        .is_ok()
+                    {
+                        guard.complete(Ok(()));
+                        return;
+                    }
+                    let digest_c = digest.clone();
+                    let cas_for_write = Arc::clone(&cas_clone);
+                    let res = stream_presigned_get_to_blocking(
+                        &pool_clone.http_client,
+                        &plan_c.presigned_get_url,
+                        pool_clone.subscribe_shutdown(),
+                        None,
+                        move |reader| {
+                            let writer = cas_for_write.begin_write(digest_c.clone(), false)?;
+                            let mut sink = CasChunkWriter(writer);
+                            stream_zstd_exact(
+                                reader,
+                                expected_raw_size,
+                                &format!("DTLTO S3 input {digest_c}"),
+                                &mut sink,
+                            )?;
+                            let (_written, _pin) = sink.0.commit_and_pin(CAS_PIN_GRACE)?;
+                            Ok(())
+                        },
+                    )
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                    guard.complete(res);
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = pool_shutdown_rx.wait_for(|v| *v) => {}
+                _ = run_fut => {}
+            }
+        });
+    }
+
+    loop {
+        if let Some(ref outcome) = *rx.borrow_and_update() {
+            match outcome {
+                Ok(()) => return Ok(()),
+                Err(msg) => anyhow::bail!("{msg}"),
+            }
+        }
+        if rx.changed().await.is_err() {
+            anyhow::bail!(
+                "singleflight DTLTO S3 download channel closed unexpectedly for {}",
+                plan.item_id
+            );
+        }
+    }
+}
+
+async fn pull_dtlto_task_inputs(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    task: &ThinLtoBackendTask,
+) -> anyhow::Result<Vec<PinGuard>> {
+    let mut seen = HashSet::with_capacity(2 + task.imports.len());
+    let mut unique_digests = Vec::with_capacity(2 + task.imports.len());
+    for d in std::iter::once(&task.primary_bc_digest)
+        .chain(std::iter::once(&task.index_bc_digest))
+        .chain(task.imports.iter().map(|i| &i.digest))
+    {
+        if seen.insert(d.clone()) {
+            unique_digests.push(d.clone());
+        }
+    }
+
+    if task.s3_download_plans.is_empty() {
+        return pull_digests_into_cas_singleflight(cas_pool, sandbox_mgr, unique_digests).await;
+    }
+
+    let mut pins = Vec::with_capacity(unique_digests.len());
+    let mut missing_digests = HashSet::new();
+    for d in unique_digests {
+        match sandbox_mgr
+            .cas
+            .pin(&CasBlobKey::new(&d, false), CAS_PIN_GRACE)
+        {
+            Ok(pin) => pins.push(pin),
+            Err(_) => {
+                missing_digests.insert(d);
+            }
+        }
+    }
+    if missing_digests.is_empty() {
+        return Ok(pins);
+    }
+
+    let mut needed_plans = Vec::new();
+    for plan in &task.s3_download_plans {
+        if !plan.is_pack {
+            if plan
+                .member_digests
+                .first()
+                .is_some_and(|d| missing_digests.contains(d))
+            {
+                needed_plans.push(plan.clone());
+            }
+        } else {
+            let completed_key = (
+                task.batch_id.clone(),
+                plan.item_id.clone(),
+                plan.pack_manifest_digest.clone(),
+            );
+            let skip = {
+                let mut cache = cas_pool
+                    .completed_dtlto_packs
+                    .lock()
+                    .expect("completed_dtlto_packs mutex poisoned");
+                if let Some(members) = cache.get(&completed_key) {
+                    if missing_digests.is_disjoint(members) {
+                        true
+                    } else {
+                        cache.remove(&completed_key);
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if !skip {
+                needed_plans.push(plan.clone());
+            }
+        }
+    }
+
+    if !needed_plans.is_empty() {
+        let missing_arc = Arc::new(missing_digests.clone());
+        let sem = Arc::new(Semaphore::new(DTLTO_S3_DOWNLOAD_CONCURRENCY));
+        let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
+        for plan in needed_plans {
+            let cas_pool_c = Arc::clone(cas_pool);
+            let cas_c = Arc::clone(&sandbox_mgr.cas);
+            let batch_id_c = task.batch_id.clone();
+            let missing_c = Arc::clone(&missing_arc);
+            let sem_c = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = sem_c
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("DTLTO S3 download semaphore closed"))?;
+                ensure_dtlto_s3_plan_downloaded(
+                    &cas_pool_c,
+                    &cas_c,
+                    &batch_id_c,
+                    &plan,
+                    &missing_c,
+                )
+                .await
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Err(err);
+                }
+                Err(err) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    anyhow::bail!("DTLTO S3 download task panicked: {err}");
+                }
+            }
+        }
+    }
+
+    let mut still_missing = Vec::new();
+    for d in missing_digests {
+        match sandbox_mgr
+            .cas
+            .pin(&CasBlobKey::new(&d, false), CAS_PIN_GRACE)
+        {
+            Ok(pin) => pins.push(pin),
+            Err(_) => still_missing.push(d),
+        }
+    }
+    if !still_missing.is_empty() {
+        let extra_pins =
+            pull_digests_into_cas_singleflight(cas_pool, sandbox_mgr, still_missing).await?;
+        pins.extend(extra_pins);
+    }
+
+    Ok(pins)
+}
+
+async fn pull_digests_into_cas_singleflight(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    digests: impl IntoIterator<Item = String>,
+) -> anyhow::Result<Vec<PinGuard>> {
+    let manifest: Vec<InputFile> = digests
+        .into_iter()
+        .enumerate()
+        .map(|(idx, digest)| InputFile {
+            canonical_path: format!("dtlto/{idx}"),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest,
+            symlink_target: String::new(),
+        })
+        .collect();
+    if manifest.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (pins, _tree_pins) = pull_missing_inputs_with_pool_opts(
+        cas_pool,
+        &sandbox_mgr.cas,
+        &sandbox_mgr.tree_cache,
+        &manifest,
+        &[],
+        false,
+    )
+    .await?;
+    Ok(pins)
+}
+
+async fn download_grpc_fallback_targets(
+    pool_clone: &Arc<WorkerCasPool>,
+    cas_clone: &Arc<CasStore>,
+    tree_cache_clone: &Arc<WorkerTreeCache>,
+    task_shutdown_rx: &watch::Receiver<bool>,
+    grpc_fallback_targets: Vec<OwnedDigestTarget>,
+) {
+    if grpc_fallback_targets.is_empty() {
+        return;
+    }
+    if *task_shutdown_rx.borrow() {
+        for target in grpc_fallback_targets {
+            target.complete_all(Err("worker CAS pool shutting down".to_string()));
+        }
+        return;
+    }
+
+    let Ok(_permit) = pool_clone.download_sem.clone().acquire_owned().await else {
+        for target in grpc_fallback_targets {
+            target.complete_all(Err(
+                "worker CAS download semaphore closed".to_string()
+            ));
+        }
+        return;
+    };
+
+    // Re-check local CAS in case another task populated targets while waiting.
+    let mut final_grpc_targets = Vec::with_capacity(grpc_fallback_targets.len());
+    for mut target in grpc_fallback_targets {
+        let mut still_needed_reg = Vec::with_capacity(target.regular_guards.len());
+        for (key, guard) in target.regular_guards {
+            if let Ok(_pin) = cas_clone.pin(&key, CAS_PIN_GRACE) {
+                guard.complete(Ok(()));
+            } else {
+                still_needed_reg.push((key, guard));
+            }
+        }
+        target.regular_guards = still_needed_reg;
+        if let Some(tg) = target.tree_guard.take() {
+            if let Ok(_pin) = tree_cache_clone.pin(&target.digest, CAS_PIN_GRACE) {
+                tg.complete(Ok(()));
+            } else {
+                target.tree_guard = Some(tg);
+            }
+        }
+        if !target.regular_guards.is_empty() || target.tree_guard.is_some() {
+            final_grpc_targets.push(target);
+        }
+    }
+
+    if final_grpc_targets.is_empty() {
+        return;
+    }
+
+    if pool_clone.batch_download_supported.load(Ordering::Relaxed) {
+        run_batch_download_or_fallback(
+            pool_clone,
+            cas_clone,
+            tree_cache_clone,
+            final_grpc_targets,
+        )
+        .await;
+    } else {
+        download_targets_individually(
+            pool_clone,
+            cas_clone,
+            tree_cache_clone,
+            final_grpc_targets,
+        )
+        .await;
+    }
+}
+
 async fn pull_missing_inputs_with_pool_opts(
     cas_pool: &Arc<WorkerCasPool>,
     cas: &Arc<CasStore>,
@@ -8463,7 +14150,7 @@ async fn pull_missing_inputs_with_pool_opts(
                         return;
                     }
 
-                    let mut grpc_fallback_targets = if pool_clone
+                    if pool_clone
                         .presigned_download_supported
                         .load(Ordering::Relaxed)
                     {
@@ -8502,143 +14189,107 @@ async fn pull_missing_inputs_with_pool_opts(
 
                         let mut presigned_targets: Vec<(OwnedDigestTarget, String, u64)> =
                             Vec::new();
-                        let mut fallback_targets: Vec<OwnedDigestTarget> = Vec::new();
+                        let mut initial_grpc_targets: Vec<OwnedDigestTarget> = Vec::new();
                         for target in remaining_batch {
                             if let Some((url, raw_size_bytes)) = url_map.get(&target.digest) {
                                 presigned_targets.push((target, url.clone(), *raw_size_bytes));
                             } else {
-                                fallback_targets.push(target);
+                                initial_grpc_targets.push(target);
                             }
                         }
 
-                        if !presigned_targets.is_empty() {
-                            let mut join_set: JoinSet<(OwnedDigestTarget, anyhow::Result<()>)> =
-                                JoinSet::new();
-                            for (target, url, raw_size_bytes) in presigned_targets {
-                                let pool_for_task = Arc::clone(&pool_clone);
-                                let cas_for_task = Arc::clone(&cas_clone);
-                                let tc_for_task = Arc::clone(&tree_cache_clone);
-                                let mut http_shutdown_rx = pool_clone.subscribe_shutdown();
-                                join_set.spawn(async move {
-                                    let Ok(_permit) =
-                                        pool_for_task.download_sem.clone().acquire_owned().await
-                                    else {
-                                        return (
-                                            target,
-                                            Err(anyhow::anyhow!(
-                                                "worker CAS download semaphore closed"
-                                            )),
-                                        );
-                                    };
-                                    let res = download_target_from_presigned_url(
-                                        &pool_for_task.http_client,
-                                        &url,
-                                        raw_size_bytes,
-                                        &cas_for_task,
-                                        &tc_for_task,
-                                        &target,
-                                        &mut http_shutdown_rx,
-                                    )
-                                    .await;
-                                    (target, res)
-                                });
-                            }
-
-                            while let Some(joined) = join_set.join_next().await {
-                                match joined {
-                                    Ok((target, Ok(()))) => {
-                                        target.complete_all(Ok(()));
-                                    }
-                                    Ok((target, Err(err))) => {
-                                        if *task_shutdown_rx.borrow() {
-                                            target.complete_all(Err(format!(
-                                                "worker CAS pool shutting down: {err:#}"
-                                            )));
-                                        } else {
-                                            tracing::debug!(
-                                                digest = %target.digest,
-                                                error = %err,
-                                                "direct S3 pre-signed download failed; falling back to gRPC"
+                        let s3_fut = async {
+                            let mut s3_failed_targets: Vec<OwnedDigestTarget> = Vec::new();
+                            if !presigned_targets.is_empty() {
+                                let mut join_set: JoinSet<(OwnedDigestTarget, anyhow::Result<()>)> =
+                                    JoinSet::new();
+                                for (target, url, raw_size_bytes) in presigned_targets {
+                                    let pool_for_task = Arc::clone(&pool_clone);
+                                    let cas_for_task = Arc::clone(&cas_clone);
+                                    let tc_for_task = Arc::clone(&tree_cache_clone);
+                                    let mut http_shutdown_rx = pool_clone.subscribe_shutdown();
+                                    join_set.spawn(async move {
+                                        let Ok(_permit) =
+                                            pool_for_task.download_sem.clone().acquire_owned().await
+                                        else {
+                                            return (
+                                                target,
+                                                Err(anyhow::anyhow!(
+                                                    "worker CAS download semaphore closed"
+                                                )),
                                             );
-                                            fallback_targets.push(target);
+                                        };
+                                        let res = download_target_from_presigned_url(
+                                            &pool_for_task.http_client,
+                                            &url,
+                                            raw_size_bytes,
+                                            &cas_for_task,
+                                            &tc_for_task,
+                                            &target,
+                                            &mut http_shutdown_rx,
+                                        )
+                                        .await;
+                                        (target, res)
+                                    });
+                                }
+
+                                while let Some(joined) = join_set.join_next().await {
+                                    match joined {
+                                        Ok((target, Ok(()))) => {
+                                            target.complete_all(Ok(()));
                                         }
-                                    }
-                                    Err(join_err) => {
-                                        tracing::warn!(
-                                            error = %join_err,
-                                            "pre-signed download task panicked"
-                                        );
+                                        Ok((target, Err(err))) => {
+                                            if *task_shutdown_rx.borrow() {
+                                                target.complete_all(Err(format!(
+                                                    "worker CAS pool shutting down: {err:#}"
+                                                )));
+                                            } else {
+                                                tracing::debug!(
+                                                    digest = %target.digest,
+                                                    error = %err,
+                                                    "direct S3 pre-signed download failed; falling back to gRPC"
+                                                );
+                                                s3_failed_targets.push(target);
+                                            }
+                                        }
+                                        Err(join_err) => {
+                                            tracing::warn!(
+                                                error = %join_err,
+                                                "pre-signed download task panicked"
+                                            );
+                                        }
                                     }
                                 }
                             }
-                        }
+                            s3_failed_targets
+                        };
 
-                        fallback_targets
-                    } else {
-                        remaining_batch
-                    };
-
-                    if grpc_fallback_targets.is_empty() {
-                        return;
-                    }
-                    if *task_shutdown_rx.borrow() {
-                        for target in grpc_fallback_targets {
-                            target.complete_all(Err("worker CAS pool shutting down".to_string()));
-                        }
-                        return;
-                    }
-
-                    let Ok(_permit) = pool_clone.download_sem.clone().acquire_owned().await else {
-                        for target in grpc_fallback_targets {
-                            target.complete_all(Err(
-                                "worker CAS download semaphore closed".to_string()
-                            ));
-                        }
-                        return;
-                    };
-
-                    // Re-check local CAS in case another task populated targets while waiting.
-                    let mut final_grpc_targets = Vec::with_capacity(grpc_fallback_targets.len());
-                    for mut target in grpc_fallback_targets.drain(..) {
-                        let mut still_needed_reg = Vec::with_capacity(target.regular_guards.len());
-                        for (key, guard) in target.regular_guards {
-                            if let Ok(_pin) = cas_clone.pin(&key, CAS_PIN_GRACE) {
-                                guard.complete(Ok(()));
-                            } else {
-                                still_needed_reg.push((key, guard));
-                            }
-                        }
-                        target.regular_guards = still_needed_reg;
-                        if let Some(tg) = target.tree_guard.take() {
-                            if let Ok(_pin) = tree_cache_clone.pin(&target.digest, CAS_PIN_GRACE) {
-                                tg.complete(Ok(()));
-                            } else {
-                                target.tree_guard = Some(tg);
-                            }
-                        }
-                        if !target.regular_guards.is_empty() || target.tree_guard.is_some() {
-                            final_grpc_targets.push(target);
-                        }
-                    }
-
-                    if final_grpc_targets.is_empty() {
-                        return;
-                    }
-
-                    if pool_clone.batch_download_supported.load(Ordering::Relaxed) {
-                        run_batch_download_or_fallback(
+                        let initial_grpc_fut = download_grpc_fallback_targets(
                             &pool_clone,
                             &cas_clone,
                             &tree_cache_clone,
-                            final_grpc_targets,
-                        )
-                        .await;
+                            &task_shutdown_rx,
+                            initial_grpc_targets,
+                        );
+
+                        let (s3_failed_targets, ()) = tokio::join!(s3_fut, initial_grpc_fut);
+                        if !s3_failed_targets.is_empty() {
+                            download_grpc_fallback_targets(
+                                &pool_clone,
+                                &cas_clone,
+                                &tree_cache_clone,
+                                &task_shutdown_rx,
+                                s3_failed_targets,
+                            )
+                            .await;
+                        }
                     } else {
-                        download_targets_individually(
+                        download_grpc_fallback_targets(
                             &pool_clone,
                             &cas_clone,
                             &tree_cache_clone,
-                            final_grpc_targets,
+                            &task_shutdown_rx,
+                            remaining_batch,
                         )
                         .await;
                     }
@@ -8768,7 +14419,7 @@ async fn download_target_from_presigned_url(
             anyhow::bail!("worker CAS pool shutting down");
         }
         res = http.get(parsed_url).send() => {
-            res.map_err(|e| anyhow::anyhow!("S3 pre-signed GET request failed: {e}"))?
+            res.map_err(|e| anyhow::anyhow!("S3 pre-signed GET request failed: {}", e.without_url()))?
         }
     };
     anyhow::ensure!(
@@ -9614,6 +15265,7 @@ mod tests {
 
     #[test]
     fn worker_measure_cpu_speed_score_is_bounded_and_finite() {
+        use crate::toolchain::{build_scalar_probe_table, run_scalar_compiler_probe};
         let table = build_scalar_probe_table();
         assert_eq!(table.len(), 65_536);
         // Verify single-cycle Sattolo permutation visits all 65,536 entries.
@@ -9701,8 +15353,11 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let toolchains = vec![
             DiscoveredToolchain {
@@ -9713,6 +15368,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -9727,6 +15383,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -9751,6 +15408,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -9770,12 +15428,13 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
 
         let lock = RwLock::new(toolchains);
-        let aggregated = snapshot_toolchain_infos(&lock, true, false);
+        let aggregated = snapshot_toolchain_infos(&lock, true, false, false);
         assert_eq!(aggregated.len(), 1);
         assert_eq!(
             aggregated[0].target_triples,
@@ -9819,8 +15478,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -9828,6 +15490,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -9857,6 +15520,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -9905,6 +15569,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10075,6 +15740,10 @@ mod tests {
             allow_overlapped_upload: false,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
         let mut out_blobs = Vec::new();
         let mut expected_outputs = Vec::new();
@@ -10121,8 +15790,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: supported,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -10130,6 +15802,7 @@ mod tests {
             cgu_plugin_path: supported.then(|| PathBuf::from("/tmp/libshardc_codegen.so")),
             lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
             darwin_lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
+            msvc_lld_bin: None,
             llvm_lib_path: supported.then(|| PathBuf::from("/tmp/libLLVM.so.22")),
             rustup_toolchain_name: None,
         };
@@ -10144,6 +15817,7 @@ mod tests {
                 ),
             ],
             true,
+            false,
             false,
         );
         assert_eq!(aggregated.len(), 1);
@@ -10169,6 +15843,7 @@ mod tests {
             ],
             false,
             false,
+            false,
         );
         assert_eq!(aggregated_disallowed.len(), 1);
         assert!(!aggregated_disallowed[0].supports_sysroot_lld_linking);
@@ -10180,6 +15855,7 @@ mod tests {
                 make_tc(vec!["aarch64-unknown-linux-gnu"], "/opt/b/bin/rustc", false),
             ],
             true,
+            false,
             false,
         );
         assert_eq!(aggregated_false.len(), 1);
@@ -10206,8 +15882,11 @@ mod tests {
                 parallel_frontend_supported,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -10215,6 +15894,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -10226,6 +15906,7 @@ mod tests {
             ],
             false,
             false,
+            false,
         );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].parallel_frontend_supported);
@@ -10235,6 +15916,7 @@ mod tests {
                 make_tc("/opt/a/bin/rustc", false),
                 make_tc("/opt/b/bin/rustc", false),
             ],
+            false,
             false,
             false,
         );
@@ -10259,8 +15941,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -10268,6 +15953,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -10279,6 +15965,7 @@ mod tests {
             ],
             false,
             false,
+            false,
         );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].cranelift_supported);
@@ -10288,6 +15975,7 @@ mod tests {
                 make_tc("/opt/a/bin/rustc", false),
                 make_tc("/opt/b/bin/rustc", false),
             ],
+            false,
             false,
             false,
         );
@@ -10312,8 +16000,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -10321,6 +16012,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -10389,8 +16081,11 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    supports_msvc_lld_linking: false,
                     clippy_supported,
                     rustdoc_supported: false,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 },
                 rustc_bin: PathBuf::from(bin),
                 clippy_bin,
@@ -10398,6 +16093,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             }
@@ -10433,6 +16129,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10456,11 +16153,12 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
 
-        let aggregated = aggregate_toolchain_infos(&toolchains, false, false);
+        let aggregated = aggregate_toolchain_infos(&toolchains, false, false, false);
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].clippy_supported);
     }
@@ -10488,8 +16186,11 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    supports_msvc_lld_linking: false,
                     clippy_supported: false,
                     rustdoc_supported,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 },
                 rustc_bin: PathBuf::from(bin),
                 clippy_bin: None,
@@ -10497,6 +16198,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             }
@@ -10532,6 +16234,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10555,15 +16258,16 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
 
-        let masked = aggregate_toolchain_infos(&toolchains, false, false);
+        let masked = aggregate_toolchain_infos(&toolchains, false, false, false);
         assert_eq!(masked.len(), 1);
         assert!(!masked[0].rustdoc_supported);
 
-        let allowed = aggregate_toolchain_infos(&toolchains, false, true);
+        let allowed = aggregate_toolchain_infos(&toolchains, false, false, true);
         assert_eq!(allowed.len(), 1);
         assert!(allowed[0].rustdoc_supported);
     }
@@ -10603,8 +16307,11 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    supports_msvc_lld_linking: false,
                     clippy_supported: false,
                     rustdoc_supported: false,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-cached/bin/rustc"),
                 clippy_bin: None,
@@ -10612,6 +16319,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -10630,8 +16338,11 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    supports_msvc_lld_linking: false,
                     clippy_supported: false,
                     rustdoc_supported: false,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-uncached/bin/rustc"),
                 clippy_bin: None,
@@ -10639,6 +16350,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -10657,8 +16369,11 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    supports_msvc_lld_linking: false,
                     clippy_supported: false,
                     rustdoc_supported: false,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 },
                 rustc_bin: PathBuf::from("/opt/stable/bin/rustc"),
                 clippy_bin: None,
@@ -10666,6 +16381,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -10705,8 +16421,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -10714,6 +16433,7 @@ mod tests {
             cgu_plugin_path: plugin,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -10745,6 +16465,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10761,6 +16482,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -11705,8 +17427,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -11714,6 +17439,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -11758,6 +17484,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -11798,6 +17525,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: Some(real_lld.clone()),
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -11812,6 +17540,7 @@ mod tests {
                 lld_bin: Some(real_lld),
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -11885,8 +17614,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
             clippy_bin: None,
@@ -11894,6 +17626,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -11969,6 +17702,14 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             String::new(),
             None,
+            WorkerSandboxMode::None,
+            Arc::new(Vec::new()),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            None,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
         )
         .await;
 
@@ -12047,6 +17788,8 @@ mod tests {
                         embeds_canonical_out_path: false,
                     },
                     inline_outputs: Vec::new(),
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 }
             }
         }
@@ -12079,8 +17822,11 @@ mod tests {
                 parallel_frontend_supported: true,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
             clippy_bin: None,
@@ -12088,6 +17834,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -12162,6 +17909,14 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             String::new(),
             None,
+            WorkerSandboxMode::None,
+            Arc::new(Vec::new()),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            None,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
         )
         .await;
 
@@ -12244,6 +17999,14 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             String::new(),
             None,
+            WorkerSandboxMode::None,
+            Arc::new(Vec::new()),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            None,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");
@@ -12440,12 +18203,18 @@ mod tests {
             allow_overlapped_upload: false,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         uploader
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: expected_digest.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::File {
                     path: file_path.clone(),
                     size_bytes: expected_size,
@@ -12485,6 +18254,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: expected_digest.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::File {
                     path: dir.path().join("does-not-exist.rlib"),
                     size_bytes: 128,
@@ -12503,6 +18274,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: expected_digest,
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::File {
                     path: file_path,
                     size_bytes: expected_size + 1,
@@ -12842,6 +18615,10 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         uploader
@@ -12849,11 +18626,15 @@ mod tests {
                 OutputUploadEntry {
                     digest: small_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(small_bytes.clone()),
                 },
                 OutputUploadEntry {
                     digest: digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: sandbox_file.clone(),
                         size_bytes: total_size as u64,
@@ -12934,11 +18715,17 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         up_1.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest_1.clone(),
             is_executable: false,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::File {
                 path: file_1.clone(),
                 size_bytes: payload_1.len() as u64,
@@ -12991,11 +18778,17 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         up_2.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest_2.clone(),
             is_executable: false,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::File {
                 path: file_2.clone(),
                 size_bytes: payload_2.len() as u64,
@@ -13050,11 +18843,17 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         up_3.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest_3.clone(),
             is_executable: false,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::File {
                 path: file_3,
                 size_bytes: payload_3.len() as u64,
@@ -13096,8 +18895,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from("/opt/aarch64/bin/rustc"),
             clippy_bin: None,
@@ -13105,6 +18907,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: Some(llvm_lib.clone()),
             rustup_toolchain_name: None,
         };
@@ -13441,6 +19244,7 @@ mod tests {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
 
         // (a) Valid inline C compile -> CJobCompleted with inline_object & valid Mach-O arm64.
@@ -13560,6 +19364,164 @@ mod tests {
         .await;
         assert!(active_cancels.lock().unwrap().is_empty());
         assert!(out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn run_assigned_c_job_accepts_large_compressible_inline_and_rejects_oversized_wire() {
+        let clang = match discover_clang(None) {
+            Some(c) => c,
+            None if !cfg!(target_os = "linux") => {
+                eprintln!(
+                    "skipping run_assigned_c_job_accepts_large_compressible_inline_and_rejects_oversized_wire: no LLVM 19+ clang on non-Linux host"
+                );
+                return;
+            }
+            None => panic!("host must have LLVM 19+ clang installed for worker::runner C tests"),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            crate::cas::CasKeyMode::DigestAndExec,
+            1024 * 1024,
+        )
+        .unwrap();
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch),
+        )));
+        let semaphore = Arc::new(Semaphore::new(2));
+        let active_jobs = Arc::new(AtomicU32::new(0));
+        let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let discovered = Arc::new(Some(clang));
+
+        // (a) > 64 KiB (128 KiB) compressible inline C input decodes and compiles cleanly.
+        let mut large_src = b"/* ".to_vec();
+        large_src.extend(std::iter::repeat_n(b'A', 128 * 1024));
+        large_src.extend_from_slice(b" */\nint c_big_add(int a, int b) { return a + b; }\n");
+        assert!(large_src.len() > MAX_INLINE_INPUT_FILE_BYTES);
+        assert!(large_src.len() <= MAX_INLINE_C_PREPROCESSED_RAW_BYTES);
+        let large_digest = blake3::hash(&large_src).to_hex().to_string();
+        let large_blob = encode_inline_blob(large_digest.clone(), large_src.clone());
+        assert!(large_blob.data.len() <= MAX_INLINE_C_PREPROCESSED_WIRE_BYTES);
+
+        let large_req = ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: large_digest.clone(),
+            preprocessed_size_bytes: large_src.len() as u64,
+            inline_preprocessed: Some(large_blob),
+            output_rel_path: "large.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        let (c_tx1, c_rx1) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert("c-job-large".to_string(), c_tx1);
+        let guard1 = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: "c-job-large".to_string(),
+        };
+        run_assigned_c_job(
+            "c-job-large".to_string(),
+            large_req,
+            Arc::clone(&discovered),
+            Arc::clone(&cas_pool),
+            Arc::clone(&cas),
+            Arc::clone(&semaphore),
+            Arc::clone(&active_jobs),
+            out_tx.clone(),
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
+            c_rx1,
+            guard1,
+            String::new(),
+            None,
+        )
+        .await;
+        match out_rx.recv().await.and_then(|m| m.msg) {
+            Some(worker_to_coordinator::Msg::CJobCompleted(done)) => {
+                assert_eq!(done.job_id, "c-job-large");
+                let res = done.result.expect("result");
+                assert_eq!(res.exit_code, 0);
+                let obj_file = res.object_file.expect("object_file");
+                assert_eq!(obj_file.rel_path, "large.o");
+                let inline = done.inline_object.expect("inline_object");
+                let (dec_digest, dec_bytes) =
+                    decode_inline_blob(inline, MAX_INLINE_OUTPUT_FILE_BYTES).unwrap();
+                assert_eq!(dec_digest, obj_file.digest);
+                assert!(crate::worker::clang::is_valid_object_for_target(
+                    &dec_bytes,
+                    "aarch64-apple-darwin"
+                ));
+            }
+            other => panic!("expected CJobCompleted, got {other:?}"),
+        }
+
+        // (b) Oversized wire blob (> MAX_INLINE_C_PREPROCESSED_WIRE_BYTES) fails cleanly with JobError.
+        let small_digest = blake3::hash(b"int x = 1;").to_hex().to_string();
+        let bad_wire_req = ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: small_digest.clone(),
+            preprocessed_size_bytes: 10,
+            inline_preprocessed: Some(InlineBlob {
+                digest: small_digest,
+                data: vec![0u8; MAX_INLINE_C_PREPROCESSED_WIRE_BYTES + 1],
+                is_zstd: true,
+                raw_len: 10,
+            }),
+            output_rel_path: "bad_wire.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        let (c_tx2, c_rx2) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert("c-job-bad-wire".to_string(), c_tx2);
+        let guard2 = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: "c-job-bad-wire".to_string(),
+        };
+        run_assigned_c_job(
+            "c-job-bad-wire".to_string(),
+            bad_wire_req,
+            discovered,
+            cas_pool,
+            cas,
+            semaphore,
+            active_jobs,
+            out_tx,
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
+            c_rx2,
+            guard2,
+            String::new(),
+            None,
+        )
+        .await;
+        match out_rx.recv().await.and_then(|m| m.msg) {
+            Some(worker_to_coordinator::Msg::JobError(err)) => {
+                assert_eq!(err.job_id, "c-job-bad-wire");
+                assert!(err.reason.contains("wire size"), "{}", err.reason);
+            }
+            other => panic!("expected JobError, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -13939,6 +19901,10 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: Some(Arc::clone(&local_cas)),
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         // 1. Live upload with force_rename persists exec file BEFORE stage_file moves src away,
@@ -13959,11 +19925,15 @@ mod tests {
                 OutputUploadEntry {
                     digest: bytes_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(bytes_payload.clone()),
                 },
                 OutputUploadEntry {
                     digest: live_digest.clone(),
                     is_executable: true,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: live_src.clone(),
                         size_bytes: live_size as u64,
@@ -14001,6 +19971,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: sync_digest.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::File {
                     path: sync_src,
                     size_bytes: sync_size as u64,
@@ -14043,8 +20015,11 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let req = ExecuteRequest {
@@ -14069,6 +20044,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: Some(lld_path.clone()),
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -14084,6 +20060,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: Some(llvm_path.clone()),
             rustup_toolchain_name: None,
         };
@@ -14099,6 +20076,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: Some(lld_path.clone()),
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: Some(llvm_path.clone()),
             rustup_toolchain_name: None,
         };
@@ -14143,6 +20121,7 @@ mod tests {
                 lld_bin: Some(lld_path),
                 llvm_lib_path: Some(llvm_path),
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -14174,6 +20153,10 @@ mod tests {
             allow_overlapped_upload,
             conditional_overlapped_upload_cap: cap_opt,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         // Conditional cap thresholds: < cap (false), == cap (false), > cap (true).
@@ -14218,6 +20201,8 @@ mod tests {
         cond.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest.clone(),
             is_executable: true,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::File {
                 path: out_path,
                 size_bytes: file_size as u64,
@@ -14328,6 +20313,211 @@ mod tests {
             !staged_2_path.exists(),
             "expected shutdown() to abort stalled upload and clean staged file 2"
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_pause_gate_pauses_chunks_after_first_until_foreground_link_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = BackgroundUploadSupervisor::new(dir.path().join(UPLOAD_STAGING_DIR_NAME));
+        let payload = make_prng_bytes(3 * CHUNK_SIZE_BYTES, 0x1122_3344_5566_7788);
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let path = dir.path().join("deferred-3m.bin");
+        std::fs::write(&path, &payload).unwrap();
+
+        let guard1 = Some(supervisor.acquire_foreground_link_guard());
+        let guard2 = Some(supervisor.acquire_foreground_link_guard());
+
+        let (mut chunk_rx, enc_err, _enc_guard, _bridge_guard) = spawn_file_chunk_stream(
+            digest,
+            path,
+            payload.len() as u64,
+            Some(supervisor.deferred_pause_gate()),
+        );
+
+        let chunk0 = tokio::time::timeout(Duration::from_secs(2), chunk_rx.recv())
+            .await
+            .expect("chunk 0 should arrive promptly while guards are held")
+            .expect("expected chunk 0");
+        assert_eq!(chunk0.offset, 0);
+
+        let mut reconstructed =
+            decompress_chunk(&chunk0.zstd_data, chunk0.raw_len as usize).unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), chunk_rx.recv())
+                .await
+                .is_err(),
+            "chunk 1 must stay paused while both foreground link guards are held"
+        );
+
+        drop(guard1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), chunk_rx.recv())
+                .await
+                .is_err(),
+            "chunk 1 must stay paused while nested foreground link guard2 is still held"
+        );
+
+        drop(guard2);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(chunk) = chunk_rx.recv().await {
+                let bytes = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                reconstructed.extend_from_slice(&bytes);
+            }
+        })
+        .await
+        .expect("remaining chunks should stream promptly after guard2 drops");
+
+        assert!(enc_err.lock().unwrap().is_none());
+        assert_eq!(reconstructed, payload);
+    }
+
+    #[tokio::test]
+    async fn deferred_pause_gate_respects_max_pause_budget_and_non_deferred_never_pauses() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = BackgroundUploadSupervisor::new(dir.path().join(UPLOAD_STAGING_DIR_NAME));
+        supervisor.set_max_deferred_pause(Duration::from_millis(200));
+
+        let _guard = supervisor.acquire_foreground_link_guard();
+        let payload = make_prng_bytes(3 * CHUNK_SIZE_BYTES, 0x99aa_bbcc_ddee_ff00);
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let path = dir.path().join("budget-3m.bin");
+        std::fs::write(&path, &payload).unwrap();
+
+        let (mut chunk_rx, enc_err, _enc_guard, _bridge_guard) = spawn_file_chunk_stream(
+            digest.clone(),
+            path.clone(),
+            payload.len() as u64,
+            Some(supervisor.deferred_pause_gate()),
+        );
+
+        let chunk0 = tokio::time::timeout(Duration::from_secs(2), chunk_rx.recv())
+            .await
+            .expect("chunk 0 should arrive immediately")
+            .expect("expected chunk 0");
+        assert_eq!(chunk0.offset, 0);
+        let mut reconstructed =
+            decompress_chunk(&chunk0.zstd_data, chunk0.raw_len as usize).unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), chunk_rx.recv())
+                .await
+                .is_err(),
+            "chunk 1 must pause initially while foreground guard is held"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(chunk) = chunk_rx.recv().await {
+                let bytes = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                reconstructed.extend_from_slice(&bytes);
+            }
+        })
+        .await
+        .expect("deferred upload should resume once 200ms pause budget expires");
+
+        assert!(enc_err.lock().unwrap().is_none());
+        assert_eq!(reconstructed, payload);
+
+        supervisor.set_max_deferred_pause(Duration::from_secs(10));
+        let (mut non_deferred_rx, non_deferred_err, _enc2, _bridge2) =
+            spawn_file_chunk_stream(digest, path, payload.len() as u64, None);
+
+        let mut non_deferred = Vec::with_capacity(payload.len());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(chunk) = non_deferred_rx.recv().await {
+                let bytes = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                non_deferred.extend_from_slice(&bytes);
+            }
+        })
+        .await
+        .expect("non-deferred chunk stream must never pause while guard is held");
+
+        assert!(non_deferred_err.lock().unwrap().is_none());
+        assert_eq!(non_deferred, payload);
+    }
+
+    #[tokio::test]
+    async fn upload_blob_entries_live_inner_force_live_for_delta_registers_while_guard_held_and_commits_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join(UPLOAD_STAGING_DIR_NAME);
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            crate::cas::CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+
+        let payload = make_prng_bytes(3 * CHUNK_SIZE_BYTES, 0x2468_ace0_1357_9bdf);
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let src_path = dir.path().join("deferred_live_bin");
+        std::fs::write(&src_path, &payload).unwrap();
+
+        let (_gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let mock_cas = MockLiveCas::new(MockLiveUploadMode::AcceptWithCommitGate(gate_rx));
+        let (client, server_task) = spawn_mock_live_cas(mock_cas.clone()).await;
+
+        let cas_pool = Arc::new(WorkerCasPool::from_single(client));
+        let supervisor = Arc::new(BackgroundUploadSupervisor::new(staging_dir));
+        let guard = Some(supervisor.acquire_foreground_link_guard());
+
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas,
+            bg_uploads: Some(Arc::clone(&supervisor)),
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            uploader.upload_blob_entries_live_inner(
+                vec![OutputUploadEntry {
+                    digest: digest.clone(),
+                    is_executable: true,
+                    is_linked_binary: true,
+                    rel_path: "deps/deferred_live_bin".to_string(),
+                    payload: OutputUploadPayload::File {
+                        path: src_path,
+                        size_bytes: payload.len() as u64,
+                    },
+                }],
+                true,
+            ),
+        )
+        .await
+        .expect("force_live_for_delta upload registration timed out while guard held")
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            supervisor.staged_bytes() > 0,
+            "expected deferred upload to remain staged while foreground link guard is held"
+        );
+        assert!(
+            mock_cas.live_uploads.lock().unwrap().is_empty(),
+            "expected deferred upload to remain uncommitted while foreground link guard is held"
+        );
+
+        drop(guard);
+        let drained = supervisor
+            .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await;
+        assert!(drained, "expected deferred upload to drain after guard dropped");
+        assert_eq!(supervisor.staged_bytes(), 0);
+        {
+            let live = mock_cas.live_uploads.lock().unwrap();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].0, digest);
+            assert_eq!(live[0].1, payload);
+        }
+
+        supervisor.shutdown().await;
+        server_task.abort();
     }
 
     #[derive(Clone)]
@@ -14549,6 +20739,14 @@ mod tests {
             let _ = self.session_tx.send((reg, out_tx, obs_rx));
             Ok(tonic::Response::new(ReceiverStream::new(out_rx)))
         }
+            async fn request_binary_delta_upload_url(
+                &self,
+                _request: tonic::Request<crate::proto::RequestBinaryDeltaUploadUrlRequest>,
+            ) -> Result<tonic::Response<crate::proto::RequestBinaryDeltaUploadUrlResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "binary delta upload url not yet wired",
+                ))
+            }
     }
 
     #[tokio::test]
@@ -15672,6 +21870,352 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pull_missing_inputs_overlaps_initial_grpc_with_slow_presigned_s3_downloads() {
+        use crate::cas::CasKeyMode;
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BlobChunk,
+            FindMissingBlobsRequest, FindMissingBlobsResponse, GetPresignedDownloadUrlsRequest,
+            GetPresignedDownloadUrlsResponse, PresignedBlobUrl, UploadBlobResponse,
+            batch_download_blob_event,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let s3_slow_bytes = vec![b'S'; 16 * 1024];
+        let s3_slow_digest = blake3::hash(&s3_slow_bytes).to_hex().to_string();
+        let s3_slow_zst = zstd::bulk::compress(&s3_slow_bytes, 3).unwrap();
+
+        let s3_fail_bytes = vec![b'F'; 16 * 1024];
+        let s3_fail_digest = blake3::hash(&s3_fail_bytes).to_hex().to_string();
+
+        let grpc_only_bytes = vec![b'G'; 16 * 1024];
+        let grpc_only_digest = blake3::hash(&grpc_only_bytes).to_hex().to_string();
+
+        let grpc_served = Arc::new(tokio::sync::Notify::new());
+        let grpc_served_http = Arc::clone(&grpc_served);
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let s3_slow_zst = s3_slow_zst.clone();
+                let grpc_served = Arc::clone(&grpc_served_http);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&buf);
+                    let path = req_text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    match path {
+                        "/slow" => {
+                            if tokio::time::timeout(Duration::from_secs(5), grpc_served.notified())
+                                .await
+                                .is_ok()
+                            {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    s3_slow_zst.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&s3_slow_zst).await;
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                        "/fail" => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        #[derive(Clone)]
+        struct OverlapMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            presigned_urls: Arc<HashMap<String, (String, u64)>>,
+            grpc_only_digest: String,
+            grpc_served: Arc<tokio::sync::Notify>,
+            batch_requests: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for OverlapMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                let digests = request.into_inner().digests;
+                let has_grpc_only = digests.iter().any(|d| d == &self.grpc_only_digest);
+                self.batch_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(digests.clone());
+                if has_grpc_only {
+                    self.grpc_served.notify_one();
+                }
+                let blobs = Arc::clone(&self.blobs);
+                let (tx, rx) = mpsc::channel(16);
+                tokio::spawn(async move {
+                    for d in digests {
+                        if let Some(data) = blobs.get(&d) {
+                            let chunks = encode_blob_chunks(&d, data).unwrap();
+                            for chunk in chunks {
+                                let _ = tx
+                                    .send(Ok(BatchDownloadBlobEvent {
+                                        event: Some(batch_download_blob_event::Event::Chunk(chunk)),
+                                    }))
+                                    .await;
+                            }
+                        } else {
+                            let _ = tx
+                                .send(Ok(BatchDownloadBlobEvent {
+                                    event: Some(
+                                        batch_download_blob_event::Event::NotFoundDigest(d),
+                                    ),
+                                }))
+                                .await;
+                        }
+                    }
+                });
+                Ok(tonic::Response::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                request: tonic::Request<GetPresignedDownloadUrlsRequest>,
+            ) -> Result<tonic::Response<GetPresignedDownloadUrlsResponse>, tonic::Status>
+            {
+                let mut urls = Vec::new();
+                for d in request.into_inner().digests {
+                    if let Some((url, raw_size_bytes)) = self.presigned_urls.get(&d) {
+                        urls.push(PresignedBlobUrl {
+                            digest: d,
+                            url: url.clone(),
+                            raw_size_bytes: *raw_size_bytes,
+                            expires_at_unix_secs: current_unix_secs() + 300,
+                        });
+                    }
+                }
+                Ok(tonic::Response::new(GetPresignedDownloadUrlsResponse { urls }))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        let mut blobs = HashMap::new();
+        blobs.insert(s3_slow_digest.clone(), s3_slow_bytes.clone());
+        blobs.insert(s3_fail_digest.clone(), s3_fail_bytes.clone());
+        blobs.insert(grpc_only_digest.clone(), grpc_only_bytes.clone());
+
+        let mut presigned_urls = HashMap::new();
+        presigned_urls.insert(
+            s3_slow_digest.clone(),
+            (format!("http://{http_addr}/slow"), s3_slow_bytes.len() as u64),
+        );
+        presigned_urls.insert(
+            s3_fail_digest.clone(),
+            (format!("http://{http_addr}/fail"), s3_fail_bytes.len() as u64),
+        );
+
+        let batch_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_cas = OverlapMockCas {
+            blobs: Arc::new(blobs),
+            presigned_urls: Arc::new(presigned_urls),
+            grpc_only_digest: grpc_only_digest.clone(),
+            grpc_served: Arc::clone(&grpc_served),
+            batch_requests: Arc::clone(&batch_requests),
+        };
+
+        let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_addr = grpc_listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(grpc_listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{grpc_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch))
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let cas_pool = Arc::new(WorkerCasPool::from_single(cas_client));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas"), CasKeyMode::DigestAndExec, 32 * 1024 * 1024)
+            .unwrap();
+        let tc = WorkerTreeCache::open(&dir.path().join("cas"), 32 * 1024 * 1024).unwrap();
+        let manifest = vec![
+            InputFile {
+                canonical_path: "deps/slow.rlib".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: s3_slow_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "deps/fail.rlib".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: s3_fail_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "deps/grpc_only.rlib".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: grpc_only_digest.clone(),
+                symlink_target: String::new(),
+            },
+        ];
+
+        let (pins, tree_pins) =
+            pull_missing_inputs_with_pool(&cas_pool, &cas, &tc, &manifest, &[])
+                .await
+                .unwrap();
+        assert_eq!(pins.len(), 3);
+        assert!(tree_pins.is_empty());
+        assert_eq!(
+            cas.read_bytes(&CasBlobKey::new(&s3_slow_digest, false)).unwrap(),
+            s3_slow_bytes
+        );
+        assert_eq!(
+            cas.read_bytes(&CasBlobKey::new(&s3_fail_digest, false)).unwrap(),
+            s3_fail_bytes
+        );
+        assert_eq!(
+            cas.read_bytes(&CasBlobKey::new(&grpc_only_digest, false)).unwrap(),
+            grpc_only_bytes
+        );
+        assert_eq!(
+            *batch_requests.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![
+                vec![grpc_only_digest.clone()],
+                vec![s3_fail_digest.clone()],
+            ]
+        );
+
+        grpc_task.abort();
+        http_task.abort();
+    }
+
+    #[tokio::test]
     async fn worker_direct_s3_upload_skips_already_present_confirms_and_falls_back_on_503() {
         use std::sync::atomic::AtomicUsize;
         use crate::cas::CasKeyMode;
@@ -16026,6 +22570,10 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: Some(Arc::clone(&local_direct_cas)),
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         // 1. upload_blob_entries: already_present + Bytes PUT + File PUT + 503 fallback + <threshold gRPC.
@@ -16055,16 +22603,22 @@ mod tests {
                 OutputUploadEntry {
                     digest: already_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(already_bytes.clone()),
                 },
                 OutputUploadEntry {
                     digest: put_bytes_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(put_bytes.clone()),
                 },
                 OutputUploadEntry {
                     digest: put_file_digest.clone(),
                     is_executable: true,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: put_file_path,
                         size_bytes: put_file_bytes.len() as u64,
@@ -16073,6 +22627,8 @@ mod tests {
                 OutputUploadEntry {
                     digest: f503_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: f503_path,
                         size_bytes: f503_bytes.len() as u64,
@@ -16081,6 +22637,8 @@ mod tests {
                 OutputUploadEntry {
                     digest: small_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(small_bytes.clone()),
                 },
             ])
@@ -16131,6 +22689,11 @@ mod tests {
                 .unwrap(),
             put_file_bytes
         );
+        assert_eq!(
+            std::fs::read_dir(uploader.cas.temp_dir()).unwrap().count(),
+            0,
+            "CasStore::temp_dir() must have no leftover temp files after OutputUploadPayload::File presigned upload"
+        );
 
         // 2. upload_blob_entries_live: covers Bytes, File > MAX_INLINE_OUTPUT_FILE_BYTES,
         //    already_present, 503 fallback to live upload, <threshold fallback to gRPC,
@@ -16170,6 +22733,8 @@ mod tests {
                 OutputUploadEntry {
                     digest: live_already_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: live_already_path,
                         size_bytes: live_already_bytes.len() as u64,
@@ -16178,11 +22743,15 @@ mod tests {
                 OutputUploadEntry {
                     digest: live_put_bytes_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(live_put_bytes.clone()),
                 },
                 OutputUploadEntry {
                     digest: live_put_file_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: live_put_file_path,
                         size_bytes: live_put_file_bytes.len() as u64,
@@ -16191,6 +22760,8 @@ mod tests {
                 OutputUploadEntry {
                     digest: live_f503_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: live_f503_path,
                         size_bytes: live_f503_bytes.len() as u64,
@@ -16199,6 +22770,8 @@ mod tests {
                 OutputUploadEntry {
                     digest: live_small_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(live_small_bytes.clone()),
                 },
             ])
@@ -16245,6 +22818,11 @@ mod tests {
             grpc_uploaded.lock().unwrap().get(&live_small_digest).unwrap(),
             &live_small_bytes
         );
+        assert_eq!(
+            std::fs::read_dir(uploader.cas.temp_dir()).unwrap().count(),
+            0,
+            "CasStore::temp_dir() must have no leftover temp files after live OutputUploadPayload::File presigned upload"
+        );
 
         // 3. Unimplemented caches `presigned_upload_supported = false`.
         unimplemented.store(true, Ordering::Relaxed);
@@ -16255,6 +22833,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: u1_d.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::Bytes(u1.clone()),
             }])
             .await
@@ -16268,6 +22848,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: u2_d.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::Bytes(u2.clone()),
             }])
             .await
@@ -16295,8 +22877,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from("/opt/rustup/bin/rustc"),
             clippy_bin: None,
@@ -16304,6 +22889,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: name.map(ToString::to_string),
         };
@@ -16527,8 +23113,11 @@ mod tests {
                     parallel_frontend_supported: true,
                     cranelift_supported: cranelift,
                     supports_darwin_lld_linking: false,
+                    supports_msvc_lld_linking: false,
                     clippy_supported: clippy,
                     rustdoc_supported: false,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 },
                 rustc_bin,
                 clippy_bin: clippy.then(|| bin_dir.join("cargo-clippy")),
@@ -16536,6 +23125,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: Some(name.to_string()),
             }
@@ -16715,8 +23305,11 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from("/opt/x86_64/bin/rustc"),
             clippy_bin: None,
@@ -16724,6 +23317,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -16749,6 +23343,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -16759,5 +23354,4740 @@ mod tests {
             find_matching_toolchain(&toolchains, &non_wasm_req, false),
             None
         );
+    }
+
+    #[test]
+    fn find_matching_toolchain_selects_msvc_lld_bin_for_windows_msvc_virtual_sysroot() {
+        let dir = tempfile::tempdir().unwrap();
+        let gnu_lld = dir.path().join("ld.lld");
+        let msvc_lld = dir.path().join("lld-link");
+        std::fs::write(&gnu_lld, b"gnu").unwrap();
+        std::fs::write(&msvc_lld, b"msvc").unwrap();
+
+        let make_tc = |supports_msvc: bool, msvc_bin: Option<PathBuf>| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.88.0".to_string(),
+                commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                commit_date: "2025-06-23".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "20.1.5".to_string(),
+                target_triples: vec![
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    "x86_64-pc-windows-msvc".to_string(),
+                ],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: supports_msvc,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
+            },
+            rustc_bin: PathBuf::from("/opt/x86_64/bin/rustc"),
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: Some(gnu_lld.clone()),
+            darwin_lld_bin: None,
+            msvc_lld_bin: msvc_bin,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let msvc_req = ExecuteRequest {
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            host_triple: "x86_64-pc-windows-msvc".to_string(),
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            ..Default::default()
+        };
+
+        // Toolchain with only GNU lld is rejected for x86_64-pc-windows-msvc.
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(false, None)], &msvc_req, false),
+            None
+        );
+
+        // Toolchain with supports_msvc_lld_linking + existing msvc_lld_bin selects msvc_lld_bin.
+        let matched = find_matching_toolchain(
+            &[make_tc(true, Some(msvc_lld.clone()))],
+            &msvc_req,
+            false,
+        )
+        .expect("expected matching toolchain for windows-msvc virtual sysroot");
+        assert_eq!(matched.lld_bin, Some(msvc_lld));
+
+        // Missing on-disk msvc_lld_bin fails in linux-ns mode, but succeeds in microvm mode.
+        let missing = dir.path().join("missing-lld-link");
+        let tc_missing_file = vec![make_tc(true, Some(missing))];
+        assert_eq!(find_matching_toolchain(&tc_missing_file, &msvc_req, false), None);
+        assert!(
+            find_matching_toolchain_with_mode(&tc_missing_file, &msvc_req, false, true).is_some()
+        );
+    }
+
+    #[test]
+    fn aggregate_toolchain_infos_gates_dtlto_leader_by_sandbox_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot = dir.path().join("sysroot");
+        let host = "x86_64-unknown-linux-gnu";
+        let rustc_bin = sysroot.join("bin").join("rustc");
+        let bundled_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        std::fs::create_dir_all(rustc_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bundled_lld.parent().unwrap()).unwrap();
+        std::fs::write(&rustc_bin, b"rustc").unwrap();
+        std::fs::write(&bundled_lld, b"rust-lld").unwrap();
+
+        let base_tc = DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.99.0".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-09-01".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec![host.to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_leader: true,
+            },
+            rustc_bin,
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: Some(bundled_lld),
+            darwin_lld_bin: None,
+            msvc_lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        // 1. linux-ns (allow_sysroot_lld=true, allow_dtlto_leader=true) preserves both.
+        let linux_ns = aggregate_toolchain_infos(&[base_tc.clone()], true, true, false);
+        assert_eq!(linux_ns.len(), 1);
+        assert!(linux_ns[0].supports_bundled_rust_lld);
+        assert!(linux_ns[0].supports_dtlto_leader);
+
+        // 2. none (allow_sysroot_lld=true, allow_dtlto_leader=false) clamps dtlto_leader=false
+        //    while preserving supports_bundled_rust_lld.
+        let sandbox_none = aggregate_toolchain_infos(&[base_tc.clone()], true, false, false);
+        assert_eq!(sandbox_none.len(), 1);
+        assert!(sandbox_none[0].supports_bundled_rust_lld);
+        assert!(!sandbox_none[0].supports_dtlto_leader);
+
+        // 3. No sysroot lld (allow_sysroot_lld=false) clears both even if allow_dtlto_leader=true.
+        let no_lld = aggregate_toolchain_infos(&[base_tc.clone()], false, true, false);
+        assert_eq!(no_lld.len(), 1);
+        assert!(!no_lld[0].supports_bundled_rust_lld);
+        assert!(!no_lld[0].supports_dtlto_leader);
+
+        // 4. kvm-microvm legacy guest_caps (supports_dtlto_leader=false) clamps supports_dtlto_leader=false
+        //    while updated guest_caps (supports_dtlto_leader=true) preserves supports_dtlto_leader=true.
+        let mut kvm_tc_legacy = base_tc.clone();
+        let legacy_guest_caps = GuestCapabilities {
+            host_triple: host.to_string(),
+            glibc_major: 2,
+            glibc_minor: 39,
+            has_glibc: true,
+            supports_native_linking: false,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            supports_gnu_lld: true,
+            supports_darwin_lld: false,
+            supports_real_ws_manifest: true,
+            supports_self_contained_linking: true,
+            supports_msvc_lld: false,
+            supports_ws_extra_files: true,
+            dtlto_clang_backends: Vec::new(),
+            supports_dtlto_leader: false,
+            supports_dtlto_peer: false,
+            supports_dtlto_split_debuginfo: false,
+        };
+        apply_guest_capabilities_to_toolchain(&mut kvm_tc_legacy, &legacy_guest_caps);
+        assert!(kvm_tc_legacy.info.supports_bundled_rust_lld);
+        assert!(!kvm_tc_legacy.info.supports_dtlto_leader);
+        let kvm_agg_legacy = aggregate_toolchain_infos(&[kvm_tc_legacy], true, false, false);
+        assert!(kvm_agg_legacy[0].supports_bundled_rust_lld);
+        assert!(!kvm_agg_legacy[0].supports_dtlto_leader);
+
+        let mut kvm_tc_dtlto = base_tc;
+        let dtlto_guest_caps = GuestCapabilities {
+            supports_dtlto_leader: true,
+            supports_dtlto_peer: true,
+            ..legacy_guest_caps
+        };
+        apply_guest_capabilities_to_toolchain(&mut kvm_tc_dtlto, &dtlto_guest_caps);
+        assert!(kvm_tc_dtlto.info.supports_bundled_rust_lld);
+        assert!(kvm_tc_dtlto.info.supports_dtlto_leader);
+        let kvm_agg_dtlto = aggregate_toolchain_infos(&[kvm_tc_dtlto], true, true, false);
+        assert!(kvm_agg_dtlto[0].supports_bundled_rust_lld);
+        assert!(kvm_agg_dtlto[0].supports_dtlto_leader);
+    }
+
+    #[test]
+    fn apply_guest_capabilities_gates_dtlto_leader_on_guest_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot = dir.path().join("sysroot");
+        let host = "x86_64-unknown-linux-gnu";
+        let rustc_bin = sysroot.join("bin").join("rustc");
+        let bundled_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        std::fs::create_dir_all(rustc_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bundled_lld.parent().unwrap()).unwrap();
+        std::fs::write(&rustc_bin, b"rustc").unwrap();
+        std::fs::write(&bundled_lld, b"rust-lld").unwrap();
+
+        let base_tc = DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.99.0".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-09-01".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec![host.to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_leader: true,
+            },
+            rustc_bin,
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: Some(bundled_lld),
+            darwin_lld_bin: None,
+            msvc_lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let mut legacy = base_tc.clone();
+        let legacy_caps = GuestCapabilities {
+            host_triple: host.to_string(),
+            glibc_major: 2,
+            glibc_minor: 39,
+            has_glibc: true,
+            supports_native_linking: false,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            supports_gnu_lld: true,
+            supports_darwin_lld: false,
+            supports_real_ws_manifest: true,
+            supports_self_contained_linking: true,
+            supports_msvc_lld: false,
+            supports_ws_extra_files: true,
+            dtlto_clang_backends: Vec::new(),
+            supports_dtlto_leader: false,
+            supports_dtlto_peer: false,
+            supports_dtlto_split_debuginfo: false,
+        };
+        apply_guest_capabilities_to_toolchain(&mut legacy, &legacy_caps);
+        assert!(legacy.info.supports_bundled_rust_lld);
+        assert!(!legacy.info.supports_dtlto_leader);
+
+        let mut capable = base_tc;
+        let capable_caps = GuestCapabilities {
+            supports_dtlto_leader: true,
+            supports_dtlto_peer: true,
+            ..legacy_caps
+        };
+        apply_guest_capabilities_to_toolchain(&mut capable, &capable_caps);
+        assert!(capable.info.supports_bundled_rust_lld);
+        assert!(capable.info.supports_dtlto_leader);
+    }
+
+    #[test]
+    fn find_matching_toolchain_rejects_system_lld_for_linker_plugin_lto() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = "x86_64-unknown-linux-gnu";
+        let sysroot = dir.path().join("sysroot");
+        let rustc_bin = sysroot.join("bin").join("rustc");
+        let bundled_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        let system_lld = dir.path().join("usr_bin").join("ld.lld");
+        std::fs::create_dir_all(rustc_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bundled_lld.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(system_lld.parent().unwrap()).unwrap();
+        std::fs::write(&rustc_bin, b"rustc").unwrap();
+        std::fs::write(&bundled_lld, b"rust-lld").unwrap();
+        std::fs::write(&system_lld, b"system-ld.lld").unwrap();
+
+        let make_tc = |bundled: bool, lld_path: PathBuf| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.99.0".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-09-01".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec![
+                    host.to_string(),
+                    "aarch64-apple-darwin".to_string(),
+                    "x86_64-pc-windows-msvc".to_string(),
+                ],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: true,
+                supports_msvc_lld_linking: true,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: bundled,
+                supports_dtlto_leader: false,
+            },
+            rustc_bin: rustc_bin.clone(),
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: Some(lld_path.clone()),
+            darwin_lld_bin: Some(lld_path.clone()),
+            msvc_lld_bin: Some(lld_path),
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let lto_req = ExecuteRequest {
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "deadbeef12345678".to_string(),
+            host_triple: host.to_string(),
+            target_triple: host.to_string(),
+            llvm_version: "22.0.0".to_string(),
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            normalized_args: vec!["-C".to_string(), "linker-plugin-lto".to_string()],
+            ..Default::default()
+        };
+
+        // System lld outside sysroot is rejected even if supports_sysroot_lld_linking=true
+        // or even if supports_bundled_rust_lld were erroneously true.
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(false, system_lld.clone())], &lto_req, false),
+            None
+        );
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(true, system_lld)], &lto_req, false),
+            None
+        );
+
+        // Bundled rust-lld inside sysroot with supports_bundled_rust_lld=false is rejected.
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(false, bundled_lld.clone())], &lto_req, false),
+            None
+        );
+
+        // Bundled rust-lld inside sysroot with supports_bundled_rust_lld=true is accepted.
+        let matched = find_matching_toolchain(&[make_tc(true, bundled_lld.clone())], &lto_req, false)
+            .expect("bundled rust-lld inside sysroot should match");
+        assert_eq!(matched.lld_bin, Some(bundled_lld.clone()));
+
+        // Darwin & MSVC targets are always rejected for -C linker-plugin-lto.
+        let mut darwin_req = lto_req.clone();
+        darwin_req.target_triple = "aarch64-apple-darwin".to_string();
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(true, bundled_lld.clone())], &darwin_req, false),
+            None
+        );
+        let mut msvc_req = lto_req;
+        msvc_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(true, bundled_lld)], &msvc_req, false),
+            None
+        );
+    }
+
+    #[test]
+    fn find_matching_toolchain_require_dtlto_leader_gates_linux_ns_and_bundled_lld() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = "x86_64-unknown-linux-gnu";
+        let sysroot = dir.path().join("sysroot");
+        let rustc_bin = sysroot.join("bin").join("rustc");
+        let bundled_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        let system_lld = dir.path().join("usr_bin").join("ld.lld");
+        std::fs::create_dir_all(rustc_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bundled_lld.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(system_lld.parent().unwrap()).unwrap();
+        std::fs::write(&rustc_bin, b"rustc").unwrap();
+        std::fs::write(&bundled_lld, b"rust-lld").unwrap();
+        std::fs::write(&system_lld, b"system-ld.lld").unwrap();
+
+        let make_tc = |dtlto_leader: bool, bundled: bool, lld_path: PathBuf| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.99.0".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-09-01".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec![
+                    host.to_string(),
+                    "aarch64-apple-darwin".to_string(),
+                    "x86_64-pc-windows-msvc".to_string(),
+                ],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: true,
+                supports_msvc_lld_linking: true,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: bundled,
+                supports_dtlto_leader: dtlto_leader,
+            },
+            rustc_bin: rustc_bin.clone(),
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: Some(lld_path.clone()),
+            darwin_lld_bin: Some(lld_path.clone()),
+            msvc_lld_bin: Some(lld_path),
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let transparent_req = ExecuteRequest {
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "deadbeef12345678".to_string(),
+            host_triple: host.to_string(),
+            target_triple: host.to_string(),
+            llvm_version: "22.0.0".to_string(),
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            thinlto_mode: crate::proto::ThinLtoMode::TransparentDtlto as i32,
+            normalized_args: vec!["-C".to_string(), "lto=thin".to_string()],
+            ..Default::default()
+        };
+
+        // Rejects supports_dtlto_leader=false even when supports_bundled_rust_lld=true.
+        assert_eq!(
+            find_matching_toolchain(
+                &[make_tc(false, true, bundled_lld.clone())],
+                &transparent_req,
+                false
+            ),
+            None
+        );
+        // Rejects supports_bundled_rust_lld=false even when supports_dtlto_leader=true.
+        assert_eq!(
+            find_matching_toolchain(
+                &[make_tc(true, false, bundled_lld.clone())],
+                &transparent_req,
+                false
+            ),
+            None
+        );
+        // Rejects system lld outside sysroot.
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(true, true, system_lld)], &transparent_req, false),
+            None
+        );
+        // microvm mode accepts supports_dtlto_leader=true and rejects supports_dtlto_leader=false.
+        assert_eq!(
+            find_matching_toolchain_with_mode(
+                &[make_tc(false, true, bundled_lld.clone())],
+                &transparent_req,
+                false,
+                true,
+            ),
+            None
+        );
+        assert!(
+            find_matching_toolchain_with_mode(
+                &[make_tc(true, true, bundled_lld.clone())],
+                &transparent_req,
+                false,
+                true,
+            )
+            .is_some()
+        );
+        // Accepts valid linux-ns leader toolchain with bundled rust-lld inside sysroot.
+        let matched = find_matching_toolchain(
+            &[make_tc(true, true, bundled_lld.clone())],
+            &transparent_req,
+            false,
+        )
+        .expect("valid DTLTO leader toolchain must match");
+        assert_eq!(matched.lld_bin, Some(bundled_lld.clone()));
+        assert!(matched.supports_dtlto_leader);
+
+        // Rejects Darwin and MSVC targets.
+        let mut darwin_req = transparent_req.clone();
+        darwin_req.target_triple = "aarch64-apple-darwin".to_string();
+        assert_eq!(
+            find_matching_toolchain(
+                &[make_tc(true, true, bundled_lld.clone())],
+                &darwin_req,
+                false
+            ),
+            None
+        );
+        let mut msvc_req = transparent_req;
+        msvc_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(true, true, bundled_lld)], &msvc_req, false),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn run_dtlto_backend_task_validates_rejects_mismatch_and_handles_cancel_and_drain() {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use crate::proto::worker_service_server::WorkerServiceServer;
+        use tokio::net::TcpListener;
+        use tonic::transport::Endpoint;
+        use tonic::transport::server::TcpIncoming;
+
+        assert!(
+            validate_assigned_tenant_id(crate::config::SANDBOX_MODE_KVM_MICROVM, "").is_err(),
+            "kvm-microvm must reject empty tenant_id"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox_mgr = Arc::new(
+            SandboxManager::new(
+                dir.path().join("cas"),
+                dir.path().join("work"),
+                32 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch.clone()),
+        )));
+        let dtlto_client =
+            DtltoServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch));
+        let clangs = Arc::new(vec![DiscoveredDtltoClang {
+            clang_bin: PathBuf::from("/usr/bin/clang-22"),
+            info: crate::proto::DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            },
+        }]);
+        let linux_ns_mode = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+        };
+        let base_task = ThinLtoBackendTask {
+            task_id: "dtlto-task-1".to_string(),
+            batch_id: "batch-1".to_string(),
+            parent_job_id: "parent-1".to_string(),
+            job_index: 0,
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec!["-O2".to_string()],
+            primary_bc_name: "a.bc".to_string(),
+            primary_bc_digest: "a".repeat(64),
+            index_bc_name: "a.bc.thinlto.bc".to_string(),
+            index_bc_digest: "b".repeat(64),
+            imports: Vec::new(),
+            tenant_id: String::new(),
+            min_memory_bytes: 0,
+            s3_download_plans: Vec::new(),
+            dwo_file_name: String::new(),
+        };
+
+        // 1. Disallowed backend flag (-Xclang) fails closed with ok = false.
+        {
+            let mut bad_flag_task = base_task.clone();
+            bad_flag_task.common_backend_args = vec!["-Xclang".to_string()];
+            let semaphore = Arc::new(Semaphore::new(1));
+            let active_jobs = Arc::new(AtomicU32::new(0));
+            let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+            let (out_tx, mut out_rx) = mpsc::channel(8);
+            let (_cancel_tx, cancel_rx) = oneshot::channel();
+            let cancel_guard = CancelKeyGuard {
+                active_cancels: Arc::clone(&active_cancels),
+                key: bad_flag_task.task_id.clone(),
+            };
+            run_dtlto_backend_task(
+                bad_flag_task,
+                Arc::clone(&clangs),
+                dtlto_client.clone(),
+                Arc::clone(&cas_pool),
+                Arc::clone(&sandbox_mgr),
+                semaphore,
+                active_jobs,
+                out_tx,
+                linux_ns_mode.clone(),
+                None,
+                Duration::from_secs(10),
+                cancel_rx,
+                cancel_guard,
+            )
+            .await;
+            let msg = out_rx.recv().await.expect("expected ThinLtoBackendDone");
+            match msg.msg {
+                Some(worker_to_coordinator::Msg::ThinLtoBackendDone(done)) => {
+                    assert!(!done.ok);
+                    assert!(done.error.contains("invalid ThinLtoBackendTask"));
+                }
+                other => panic!("expected ThinLtoBackendDone, got {other:?}"),
+            }
+        }
+
+        // 2. Missing clang-<major> fails closed with ok = false.
+        {
+            let mut missing_clang_task = base_task.clone();
+            missing_clang_task.llvm_major = 99;
+            let semaphore = Arc::new(Semaphore::new(1));
+            let active_jobs = Arc::new(AtomicU32::new(0));
+            let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+            let (out_tx, mut out_rx) = mpsc::channel(8);
+            let (_cancel_tx, cancel_rx) = oneshot::channel();
+            let cancel_guard = CancelKeyGuard {
+                active_cancels: Arc::clone(&active_cancels),
+                key: missing_clang_task.task_id.clone(),
+            };
+            run_dtlto_backend_task(
+                missing_clang_task,
+                Arc::clone(&clangs),
+                dtlto_client.clone(),
+                Arc::clone(&cas_pool),
+                Arc::clone(&sandbox_mgr),
+                semaphore,
+                active_jobs,
+                out_tx,
+                linux_ns_mode.clone(),
+                None,
+                Duration::from_secs(10),
+                cancel_rx,
+                cancel_guard,
+            )
+            .await;
+            let msg = out_rx.recv().await.expect("expected ThinLtoBackendDone");
+            match msg.msg {
+                Some(worker_to_coordinator::Msg::ThinLtoBackendDone(done)) => {
+                    assert!(!done.ok);
+                    assert!(done.error.contains("clang-99"));
+                }
+                other => panic!("expected ThinLtoBackendDone, got {other:?}"),
+            }
+        }
+
+        // 3. Cancellation via cancel_rx returns silently without emitting ThinLtoBackendDone.
+        {
+            let semaphore = Arc::new(Semaphore::new(1));
+            let held_permit = semaphore.clone().acquire_owned().await.unwrap();
+            let active_jobs = Arc::new(AtomicU32::new(0));
+            let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+            let (out_tx, mut out_rx) = mpsc::channel(8);
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let cancel_guard = CancelKeyGuard {
+                active_cancels: Arc::clone(&active_cancels),
+                key: base_task.task_id.clone(),
+            };
+            let handle = tokio::spawn(run_dtlto_backend_task(
+                base_task.clone(),
+                Arc::clone(&clangs),
+                dtlto_client,
+                Arc::clone(&cas_pool),
+                Arc::clone(&sandbox_mgr),
+                semaphore,
+                active_jobs,
+                out_tx,
+                linux_ns_mode,
+                None,
+                Duration::from_secs(10),
+                cancel_rx,
+                cancel_guard,
+            ));
+            cancel_tx.send(()).unwrap();
+            handle.await.unwrap();
+            drop(held_permit);
+            assert!(
+                out_rx.try_recv().is_err(),
+                "cancelled ThinLtoBackendTask must not emit ThinLtoBackendDone"
+            );
+        }
+
+        // 4. Drain rejects a racing ThinLtoBackendTask with "worker draining" while an in-flight
+        //    job holds the session open.
+        {
+            let src_bytes = b"pub fn drain_dtlto_test() -> i32 { 7 }\n".to_vec();
+            let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+            let (cas_gate_tx, cas_gate_rx) = watch::channel(false);
+            let (download_started_tx, download_started_rx) = oneshot::channel();
+            let mock_cas = MockDrainCas {
+                src_digest: src_digest.clone(),
+                src_bytes,
+                gate_rx: cas_gate_rx,
+                download_started_tx: Arc::new(Mutex::new(Some(download_started_tx))),
+                download_cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            let connect_count = Arc::new(AtomicUsize::new(0));
+            let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+            let svc = MockDrainWorkerService {
+                connect_count: Arc::clone(&connect_count),
+                session_tx,
+            };
+            let server_task = tokio::spawn(async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(WorkerServiceServer::new(svc))
+                    .add_service(CasServiceServer::new(mock_cas))
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+
+            let worker_dir = tempfile::tempdir().unwrap();
+            let mut config = Config {
+                data_dir: Some(worker_dir.path().to_path_buf()),
+                ..Config::default()
+            };
+            config.worker.coordinator_url = format!("http://{addr}");
+            config.worker.sandbox_mode = "none".to_string();
+            config.worker.drain_timeout_secs = 15;
+            config.worker.max_concurrent_jobs = 2;
+
+            let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+            let (_drain_tx, drain_rx) = mpsc::unbounded_channel();
+            let worker_handle = tokio::spawn(async move {
+                run_worker_with_drain(&config, shutdown_rx, drain_rx).await
+            });
+
+            let (reg, out_tx, mut obs_rx) = tokio::time::timeout(
+                Duration::from_secs(5),
+                session_rx.recv(),
+            )
+            .await
+            .expect("timed out waiting for worker session")
+            .expect("session channel closed");
+
+            out_tx
+                .send(Ok(crate::proto::CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::Registered(
+                        crate::proto::WorkerRegistered {
+                            worker_id: reg.worker_id.clone(),
+                            heartbeat_interval_ms: 100,
+                            direct_fetch_hmac_secret: Vec::new(),
+                        },
+                    )),
+                }))
+                .await
+                .unwrap();
+
+            let tc = reg
+                .toolchains
+                .first()
+                .expect("expected at least one discovered toolchain on test host")
+                .clone();
+            let target_triple = tc
+                .target_triples
+                .first()
+                .cloned()
+                .unwrap_or_else(|| tc.host_triple.clone());
+            let inflight_req = ExecuteRequest {
+                rustc_release: tc.rustc_release.clone(),
+                rustc_commit_hash: tc.commit_hash.clone(),
+                host_triple: tc.host_triple.clone(),
+                target_triple,
+                llvm_version: tc.llvm_version.clone(),
+                normalized_args: vec![
+                    "--crate-name".to_string(),
+                    "drain_dtlto_ok".to_string(),
+                    "--crate-type".to_string(),
+                    "rlib".to_string(),
+                    "--edition".to_string(),
+                    "2021".to_string(),
+                    format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                ],
+                input_manifest: vec![InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest,
+                    symlink_target: String::new(),
+                }],
+                link_mode: LinkMode::None as i32,
+                ..Default::default()
+            };
+            out_tx
+                .send(Ok(crate::proto::CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::AssignJob(
+                        crate::proto::AssignJob {
+                            job_id: "job-inflight-dtlto-drain".to_string(),
+                            request: Some(inflight_req),
+                            ..Default::default()
+                        },
+                    )),
+                }))
+                .await
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), download_started_rx)
+                .await
+                .expect("in-flight job did not start downloading input")
+                .unwrap();
+
+            out_tx
+                .send(Ok(crate::proto::CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::Drain(
+                        crate::proto::DrainWorkerSignal {},
+                    )),
+                }))
+                .await
+                .unwrap();
+
+            let mut saw_draining = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !saw_draining {
+                    let msg = obs_rx.recv().await.expect("obs_rx closed unexpectedly");
+                    if matches!(msg.msg, Some(worker_to_coordinator::Msg::Draining(_))) {
+                        saw_draining = true;
+                    }
+                }
+            })
+            .await
+            .expect("did not observe WorkerDraining");
+
+            let mut racing_dtlto = base_task;
+            racing_dtlto.task_id = "dtlto-race-drain".to_string();
+            out_tx
+                .send(Ok(crate::proto::CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::ThinLtoBackendTask(racing_dtlto)),
+                }))
+                .await
+                .unwrap();
+
+            let mut rejected_dtlto = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !rejected_dtlto {
+                    let msg = obs_rx.recv().await.expect("obs_rx closed before rejection");
+                    if let Some(worker_to_coordinator::Msg::ThinLtoBackendDone(done)) = msg.msg
+                        && done.task_id == "dtlto-race-drain"
+                    {
+                        assert!(!done.ok);
+                        assert_eq!(done.error, "worker draining");
+                        rejected_dtlto = true;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for DTLTO drain rejection");
+
+            cas_gate_tx.send(true).unwrap();
+
+            let mut inflight_finished = false;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(msg) = obs_rx.recv().await {
+                    match msg.msg {
+                        Some(worker_to_coordinator::Msg::JobCompleted(done))
+                            if done.job_id == "job-inflight-dtlto-drain" =>
+                        {
+                            inflight_finished = true;
+                        }
+                        Some(worker_to_coordinator::Msg::JobError(err))
+                            if err.job_id == "job-inflight-dtlto-drain" =>
+                        {
+                            panic!("in-flight job failed unexpectedly: {}", err.reason);
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for worker to close outbound stream");
+            assert!(inflight_finished);
+
+            drop(out_tx);
+            let worker_res = tokio::time::timeout(Duration::from_secs(5), worker_handle)
+                .await
+                .expect("worker did not exit cleanly after drain")
+                .unwrap();
+            assert!(worker_res.is_ok(), "worker returned error: {worker_res:?}");
+            server_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn slot_control_park_and_resume_dtlto_releases_and_reacquires_resident_permit() {
+            // Part A: ParkDtlto drops N -> 0 permits, RequestBoost returns 0 while parked,
+            // ResumeDtlto reacquires granted_slots, and returned permits stay alive until dropped.
+            let semaphore = Arc::new(Semaphore::new(4));
+            let mut initial_permit = Arc::clone(&semaphore).acquire_many_owned(2).await.unwrap();
+            let extra = initial_permit.split(1);
+            assert_eq!(semaphore.available_permits(), 2);
+
+            let (out_tx, mut out_rx) = mpsc::channel::<WorkerToCoordinator>(8);
+            let slot_grant_mailboxes: SlotGrantMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+            let dtlto_park_mailboxes: DtltoParkMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+            let dtlto_resume_mailboxes: DtltoResumeMailboxMap =
+                Arc::new(Mutex::new(HashMap::new()));
+
+            let (ctrl_tx, ctrl_handle) = spawn_slot_control_task(
+                "job-park-1".to_string(),
+                initial_permit,
+                extra,
+                Arc::clone(&semaphore),
+                out_tx,
+                slot_grant_mailboxes,
+                Arc::clone(&dtlto_park_mailboxes),
+                Arc::clone(&dtlto_resume_mailboxes),
+            );
+
+            // 1. ParkDtlto -> sends DtltoLeaderParkRequest, releases all permits on ParkAck(true).
+            let (park_reply_tx, park_reply_rx) = oneshot::channel();
+            ctrl_tx
+                .send(SlotControlMsg::ParkDtlto {
+                    reply_tx: park_reply_tx,
+                })
+                .unwrap();
+            let park_msg = out_rx.recv().await.expect("expected DtltoLeaderPark");
+            assert!(matches!(
+                park_msg.msg,
+                Some(worker_to_coordinator::Msg::DtltoLeaderPark(ref p)) if p.job_id == "job-park-1"
+            ));
+            let park_mb = dtlto_park_mailboxes
+                .lock()
+                .unwrap()
+                .remove("job-park-1")
+                .expect("park mailbox registered");
+            park_mb.send(true).unwrap();
+            assert!(park_reply_rx.await.unwrap());
+            assert_eq!(
+                semaphore.available_permits(),
+                4,
+                "ParkDtlto must release all N -> 0 permits"
+            );
+
+            // 2. RequestBoost while parked must immediately return 0.
+            let (boost_reply_tx, boost_reply_rx) = oneshot::channel();
+            ctrl_tx
+                .send(SlotControlMsg::RequestBoost {
+                    desired_extra: 2,
+                    reply_tx: boost_reply_tx,
+                })
+                .unwrap();
+            assert_eq!(boost_reply_rx.await.unwrap(), 0);
+            assert!(out_rx.try_recv().is_err());
+
+            // 3. ResumeDtlto -> sends DtltoLeaderResumeRequest, acquires granted_slots on grant.
+            let (resume_reply_tx, resume_reply_rx) = oneshot::channel();
+            ctrl_tx
+                .send(SlotControlMsg::ResumeDtlto {
+                    desired_extra: 2,
+                    reply_tx: resume_reply_tx,
+                })
+                .unwrap();
+            let resume_msg = out_rx.recv().await.expect("expected DtltoLeaderResume");
+            assert!(matches!(
+                resume_msg.msg,
+                Some(worker_to_coordinator::Msg::DtltoLeaderResume(ref r))
+                    if r.job_id == "job-park-1" && r.desired_extra_slots == 2
+            ));
+            let resume_mb = dtlto_resume_mailboxes
+                .lock()
+                .unwrap()
+                .remove("job-park-1")
+                .expect("resume mailbox registered");
+            resume_mb.send(3).unwrap();
+            assert_eq!(resume_reply_rx.await.unwrap(), 3);
+            assert_eq!(semaphore.available_permits(), 1);
+
+            // Dropping ctrl_tx returns (resident, extra) permits without dropping them early.
+            drop(ctrl_tx);
+            let (ret_res, ret_ext) = ctrl_handle.await.unwrap();
+            assert_eq!(ret_res.as_ref().map(|p| p.num_permits()), Some(1));
+            assert_eq!(ret_ext.as_ref().map(|p| p.num_permits()), Some(2));
+            assert_eq!(semaphore.available_permits(), 1);
+            drop((ret_res, ret_ext));
+            assert_eq!(semaphore.available_permits(), 4);
+
+            // Part B: Cancel during blocked acquire_many_owned exits promptly without hanging.
+            let sem_b = Arc::new(Semaphore::new(3));
+            let blocker = Arc::clone(&sem_b).acquire_many_owned(2).await.unwrap();
+            let p_b = Arc::clone(&sem_b).acquire_many_owned(1).await.unwrap();
+            let (out_tx_b, mut out_rx_b) = mpsc::channel::<WorkerToCoordinator>(8);
+            let park_mb_b: DtltoParkMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+            let resume_mb_b: DtltoResumeMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+            let (ctrl_tx_b, ctrl_handle_b) = spawn_slot_control_task(
+                "job-park-cancel".to_string(),
+                p_b,
+                None,
+                Arc::clone(&sem_b),
+                out_tx_b,
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::clone(&park_mb_b),
+                Arc::clone(&resume_mb_b),
+            );
+            let (ptx_b, prx_b) = oneshot::channel();
+            ctrl_tx_b
+                .send(SlotControlMsg::ParkDtlto { reply_tx: ptx_b })
+                .unwrap();
+            let _ = out_rx_b.recv().await.unwrap();
+            park_mb_b
+                .lock()
+                .unwrap()
+                .remove("job-park-cancel")
+                .unwrap()
+                .send(true)
+                .unwrap();
+            assert!(prx_b.await.unwrap());
+
+            let (rtx_b, rrx_b) = oneshot::channel();
+            ctrl_tx_b
+                .send(SlotControlMsg::ResumeDtlto {
+                    desired_extra: 2,
+                    reply_tx: rtx_b,
+                })
+                .unwrap();
+            let _ = out_rx_b.recv().await.unwrap();
+            resume_mb_b
+                .lock()
+                .unwrap()
+                .remove("job-park-cancel")
+                .unwrap()
+                .send(3)
+                .unwrap();
+            // Give slot_control_task a moment to enter blocked acquire_many_owned(3), then cancel.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(rrx_b);
+            drop(ctrl_tx_b);
+            let (b_res, b_ext) = tokio::time::timeout(Duration::from_secs(2), ctrl_handle_b)
+                .await
+                .expect("slot_control_task must not hang when cancelled during acquire_many_owned")
+                .unwrap();
+            assert!(b_res.is_none());
+            assert!(b_ext.is_none());
+            drop(blocker);
+            assert_eq!(sem_b.available_permits(), 3);
+
+            // Part C: Returned permits in run_assigned_job stay alive until JobCompleted is sent.
+            struct MockCompleteExec;
+            #[async_trait::async_trait]
+            impl Executor for MockCompleteExec {
+                async fn execute(
+                    &self,
+                    _ctx: ExecutionContext,
+                    _cancel: oneshot::Receiver<()>,
+                    _cas_uploader: Arc<dyn OutputUploader>,
+                ) -> ExecutionOutcome {
+                    ExecutionOutcome::Completed {
+                        result: crate::proto::ActionResult {
+                            exit_code: 0,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            outputs: Vec::new(),
+                            linked_glibc: None,
+                            orig_compile_ms: 0,
+                            orig_worker_speed_score: 0.0,
+                            embeds_canonical_src_path: false,
+                            embeds_canonical_out_path: false,
+                        },
+                        inline_outputs: Vec::new(),
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
+                    }
+                }
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let fake_lld = dir.path().join("rust-lld");
+            std::fs::write(&fake_lld, b"").unwrap();
+            let sandbox_mgr = Arc::new(
+                SandboxManager::new(
+                    dir.path().join("cas"),
+                    dir.path().join("work"),
+                    10 * 1024 * 1024,
+                    true,
+                )
+                .unwrap(),
+            );
+            let jobserver = EpochJobserver::new(dir.path().join("jobserver"), 1).unwrap();
+            let tc = DiscoveredToolchain {
+                info: ToolchainInfo {
+                    rustc_release: "1.88.0".to_string(),
+                    commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                    commit_date: "2025-06-23".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    llvm_version: "20.1.5".to_string(),
+                    target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    cgu_sharding_supported: false,
+                    supports_sysroot_lld_linking: true,
+                    bitcode_sharding_supported: false,
+                    llvm_targets: Vec::new(),
+                    parallel_frontend_supported: false,
+                    cranelift_supported: false,
+                    supports_darwin_lld_linking: false,
+                    supports_msvc_lld_linking: false,
+                    clippy_supported: false,
+                    rustdoc_supported: false,
+                    supports_bundled_rust_lld: true,
+                    supports_dtlto_leader: false,
+                },
+                rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
+                clippy_bin: None,
+                rustdoc_bin: None,
+                cgu_plugin_path: None,
+                lld_bin: Some(fake_lld),
+                darwin_lld_bin: None,
+                msvc_lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            };
+            let toolchains = Arc::new(RwLock::new(vec![tc]));
+            let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+            let cas_client =
+                CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch));
+            let cas_pool = Arc::new(WorkerCasPool::from_single(cas_client));
+            let sem_c = Arc::new(Semaphore::new(1));
+            let (out_tx_c, mut out_rx_c) = mpsc::channel::<WorkerToCoordinator>(1);
+            // Pre-fill channel so out_tx_c.send(JobCompleted) blocks until we drain it.
+            out_tx_c
+                .send(WorkerToCoordinator { msg: None })
+                .await
+                .unwrap();
+            let active_cancels_c = Arc::new(Mutex::new(HashMap::new()));
+            let (_ctx_c, crx_c) = oneshot::channel();
+            active_cancels_c
+                .lock()
+                .unwrap()
+                .insert("job-hold-permit".to_string(), _ctx_c);
+
+            let req_c = ExecuteRequest {
+                rustc_release: "1.88.0".to_string(),
+                rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "20.1.5".to_string(),
+                link_mode: LinkMode::ClientVirtualSysroot as i32,
+                ..Default::default()
+            };
+
+            let sem_c_obs = Arc::clone(&sem_c);
+            let job_handle = tokio::spawn(async move {
+                run_assigned_job(
+                    "job-hold-permit".to_string(),
+                    req_c,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    crx_c,
+                    cas_pool,
+                    sandbox_mgr,
+                    toolchains,
+                    None,
+                    sem_c,
+                    jobserver,
+                    Arc::new(AtomicU32::new(0)),
+                    active_cancels_c,
+                    Arc::new(MockCompleteExec),
+                    out_tx_c,
+                    Duration::from_secs(10),
+                    Arc::new(AtomicU64::new(1.0f64.to_bits())),
+                    1.0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    true,
+                    false,
+                    1,
+                    0,
+                    1,
+                    1,
+                    Arc::new(Mutex::new(HashMap::new())),
+                    String::new(),
+                    None,
+                    WorkerSandboxMode::None,
+                    Arc::new(Vec::new()),
+                    None,
+                    Arc::new(Mutex::new(HashMap::new())),
+                    Arc::new(Mutex::new(HashMap::new())),
+                    Arc::new(Mutex::new(HashMap::new())),
+                    None,
+                    Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
+                )
+                .await;
+            });
+
+            // Wait briefly for MockCompleteExec to return and run_assigned_job to block on out_tx_c.send(JobCompleted).
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                sem_c_obs.available_permits(),
+                0,
+                "resident permit must remain held until JobCompleted is sent"
+            );
+            let sentinel = out_rx_c.recv().await.unwrap();
+            assert!(sentinel.msg.is_none());
+            let completed = out_rx_c.recv().await.unwrap();
+            assert!(matches!(
+                completed.msg,
+                Some(worker_to_coordinator::Msg::JobCompleted(ref jc)) if jc.job_id == "job-hold-permit"
+            ));
+            job_handle.await.unwrap();
+            assert_eq!(
+                sem_c_obs.available_permits(),
+                1,
+                "resident permit must be released after run_assigned_job finishes"
+            );
+        }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn grpc_dtlto_host_bridge_materialize_output_object_to_file_streams_and_validates() {
+        use crate::worker::executor::{DtltoCancelToken, DtltoHostBridge as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let emit_dir = dir.path().join("emit");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        let sandbox_mgr = Arc::new(
+            SandboxManager::new(
+                dir.path().join("cas"),
+                dir.path().join("work"),
+                16 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_client =
+            CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch.clone()));
+        let dtlto_client =
+            DtltoServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch));
+        let cas_pool = Arc::new(WorkerCasPool::from_single(cas_client));
+        let (out_tx, _out_rx) = mpsc::channel::<WorkerToCoordinator>(4);
+        let bridge = GrpcDtltoHostBridge {
+            out_tx,
+            dtlto_client,
+            cas_pool,
+            sandbox_mgr: Arc::clone(&sandbox_mgr),
+            batch_mailboxes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_rxs: Mutex::new(HashMap::new()),
+            pending_s3_upload_plans: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        // 192 KiB valid x86_64 ELF64 object (exercises multi-chunk 64 KiB streaming).
+        let mut valid_obj = vec![0x5Au8; 192 * 1024];
+        valid_obj[0..4].copy_from_slice(b"\x7fELF");
+        valid_obj[4] = 2; // ELFCLASS64
+        valid_obj[5] = 1; // ELFDATA2LSB
+        valid_obj[6] = 1; // EV_CURRENT
+        valid_obj[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        valid_obj[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        valid_obj[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        let digest = sandbox_mgr
+            .cas
+            .put_bytes(None, false, &valid_obj, Duration::from_secs(60))
+            .unwrap();
+
+        // 1. Valid ELF64 streaming copy from local CAS into emit_dir.
+        bridge
+            .materialize_output_object_to_file(
+                &digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("m0.native.o"),
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .expect("valid ELF64 streaming copy must succeed");
+        assert_eq!(std::fs::read(emit_dir.join("m0.native.o")).unwrap(), valid_obj);
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&emit_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp.write."))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "no .tmp.write.* may remain");
+
+        // 2. Rejects unsupported target triple.
+        let target_err = bridge
+            .materialize_output_object_to_file(
+                &digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("bad_target.native.o"),
+                "x86_64-apple-darwin",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            target_err.contains("unsupported DTLTO target triple"),
+            "unexpected error: {target_err}"
+        );
+        assert!(!emit_dir.join("bad_target.native.o").exists());
+
+        // 3. Rejects pre-cancelled DtltoCancelToken.
+        let cancelled = DtltoCancelToken::new();
+        cancelled.cancel();
+        let cancel_err = bridge
+            .materialize_output_object_to_file(
+                &digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("cancelled.native.o"),
+                "x86_64-unknown-linux-gnu",
+                cancelled,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            cancel_err.contains("cancelled"),
+            "unexpected error: {cancel_err}"
+        );
+        assert!(!emit_dir.join("cancelled.native.o").exists());
+
+        // 4. Rejects digest mismatch (both invalid hex and corrupted CAS blob on disk), leaving no temp files.
+        let invalid_digest_err = bridge
+            .materialize_output_object_to_file(
+                "not-a-valid-blake3-digest",
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("bad_hex.native.o"),
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            invalid_digest_err.contains("invalid DTLTO output digest"),
+            "unexpected error: {invalid_digest_err}"
+        );
+
+        let cas_path = sandbox_mgr
+            .cas
+            .blob_path(&CasBlobKey::new(&digest, false))
+            .unwrap();
+        let mut corrupt_obj = valid_obj.clone();
+        corrupt_obj[128] ^= 0xFF;
+        std::fs::remove_file(&cas_path).unwrap();
+        std::fs::write(&cas_path, &corrupt_obj).unwrap();
+        let mismatch_err = bridge
+            .materialize_output_object_to_file(
+                &digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("corrupt.native.o"),
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            mismatch_err.contains("digest mismatch"),
+            "unexpected error: {mismatch_err}"
+        );
+        assert!(!emit_dir.join("corrupt.native.o").exists());
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&emit_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp.write."))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "failed streaming write must unlink .tmp.write.* temp file"
+        );
+
+        // 5. Mid-stream CancellableReader cancellation aborts on the next 64 KiB read and unlinks temp file.
+        struct CancelAfterOneChunkReader {
+            data: std::io::Cursor<Vec<u8>>,
+            cancel: DtltoCancelToken,
+            reads: usize,
+        }
+        impl std::io::Read for CancelAfterOneChunkReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.data.read(buf)?;
+                self.reads += 1;
+                if self.reads == 1 {
+                    self.cancel.cancel();
+                }
+                Ok(n)
+            }
+        }
+        let mid_cancel = DtltoCancelToken::new();
+        let mut reader = CancellableReader {
+            inner: CancelAfterOneChunkReader {
+                data: std::io::Cursor::new(valid_obj.clone()),
+                cancel: mid_cancel.clone(),
+                reads: 0,
+            },
+            cancel: mid_cancel,
+        };
+        let mid_err = crate::worker::safe_fs::write_confined_regular_file_atomic_from_reader(
+            &emit_dir,
+            Path::new("mid_cancel.native.o"),
+            &mut reader,
+            valid_obj.len() as u64,
+            &digest,
+            0o644,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(mid_err.kind(), std::io::ErrorKind::Other);
+        assert!(
+            mid_err.to_string().contains("cancelled"),
+            "unexpected mid-stream error: {mid_err}"
+        );
+        assert!(!emit_dir.join("mid_cancel.native.o").exists());
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&emit_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp.write."))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "mid-stream cancelled write must unlink .tmp.write.* temp file"
+        );
+    }
+
+    #[tokio::test]
+    async fn dtlto_s3_leader_upload_and_peer_singleflight_pack_download() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tonic::transport::Endpoint;
+
+        let objects: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let get_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let put_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let objects_srv = Arc::clone(&objects);
+        let gets_srv = Arc::clone(&get_counts);
+        let puts_srv = Arc::clone(&put_counts);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let objects_c = Arc::clone(&objects_srv);
+                let gets_c = Arc::clone(&gets_srv);
+                let puts_c = Arc::clone(&puts_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = header_text.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut content_length: Option<usize> = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().ok();
+                        }
+                    }
+                    let key = path.trim_start_matches('/').to_string();
+                    match method {
+                        "PUT" => {
+                            let Some(len) = content_length else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                                return;
+                            };
+                            while buf.len() < header_end + len {
+                                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..n]);
+                            }
+                            let body = buf[header_end..header_end + len].to_vec();
+                            objects_c.lock().unwrap().insert(key.clone(), body);
+                            *puts_c.lock().unwrap().entry(key).or_insert(0) += 1;
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                        "GET" => {
+                            *gets_c.lock().unwrap().entry(key.clone()).or_insert(0) += 1;
+                            let body_opt = objects_c.lock().unwrap().get(&key).cloned();
+                            if let Some(body) = body_opt {
+                                // Yield briefly so concurrent callers coalesce on in_flight_dtlto_packs.
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&body).await;
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let leader_dir = tempfile::tempdir().unwrap();
+        let leader_src_dir = leader_dir.path().join("src");
+        std::fs::create_dir_all(&leader_src_dir).unwrap();
+        let leader_sandbox = Arc::new(
+            SandboxManager::new(
+                leader_dir.path().join("cas"),
+                leader_dir.path().join("work"),
+                32 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+
+        let small_1 = vec![0x11u8; 64 * 1024];
+        let small_2 = vec![0x22u8; 128 * 1024];
+        let large_1 = vec![0x33u8; (crate::dtlto_pack::DTLTO_S3_PACK_MAX_MEMBER_BYTES as usize) + 4096];
+
+        let mut files = HashMap::new();
+        let mut items = Vec::new();
+        for (name, data) in [
+            ("s1.bc", &small_1),
+            ("s2.bc", &small_2),
+            ("large.bc", &large_1),
+        ] {
+            std::fs::write(leader_src_dir.join(name), data).unwrap();
+            let digest = blake3::hash(data).to_hex().to_string();
+            let raw_size = data.len() as u64;
+            files.insert(
+                digest.clone(),
+                ConfinedHostFile {
+                    root_dir: leader_src_dir.clone(),
+                    rel_path: PathBuf::from(name),
+                    size_bytes: raw_size,
+                },
+            );
+            items.push((digest, raw_size));
+        }
+
+        let planned = crate::dtlto_pack::plan_dtlto_s3_items(&items).unwrap();
+        assert_eq!(planned.len(), 2, "expected 1 pack + 1 standalone item");
+
+        let upload_plans: Vec<DtltoS3UploadPlan> = planned
+            .iter()
+            .map(|p| DtltoS3UploadPlan {
+                item_id: p.item_id.clone(),
+                is_pack: p.is_pack,
+                member_digests: p.member_digests.clone(),
+                presigned_put_url: format!("http://{addr}/s3/{}", p.item_id),
+                expires_at_unix_secs: u64::MAX,
+            })
+            .collect();
+
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let leader_cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch.clone()),
+        )));
+        upload_dtlto_s3_plans(&leader_cas_pool, &leader_sandbox, &upload_plans, &files)
+            .await
+            .expect("leader upload_dtlto_s3_plans must succeed");
+
+        let pack_plan = planned.iter().find(|p| p.is_pack).unwrap();
+        let large_plan = planned.iter().find(|p| !p.is_pack).unwrap();
+        assert_eq!(
+            put_counts.lock().unwrap().get(&format!("s3/{}", pack_plan.item_id)).copied(),
+            Some(1)
+        );
+        assert_eq!(
+            put_counts.lock().unwrap().get(&format!("s3/{}", large_plan.item_id)).copied(),
+            Some(1)
+        );
+
+        // Peer worker downloads: 8 concurrent tasks requesting the same pack + standalone item
+        // must trigger exactly 1 HTTP GET per item and pin all digests with CAS_PIN_GRACE.
+        let peer_dir = tempfile::tempdir().unwrap();
+        let peer_sandbox = Arc::new(
+            SandboxManager::new(
+                peer_dir.path().join("cas"),
+                peer_dir.path().join("work"),
+                32 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+        let peer_cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch.clone()),
+        )));
+        let download_plans = vec![
+            DtltoS3DownloadPlan {
+                item_id: pack_plan.item_id.clone(),
+                is_pack: true,
+                member_digests: Vec::new(),
+                presigned_get_url: format!("http://{addr}/s3/{}", pack_plan.item_id),
+                expires_at_unix_secs: u64::MAX,
+                raw_size: 0,
+                pack_manifest_digest: pack_plan.pack_manifest_digest.clone(),
+            },
+            DtltoS3DownloadPlan {
+                item_id: large_plan.item_id.clone(),
+                is_pack: false,
+                member_digests: large_plan.member_digests.clone(),
+                presigned_get_url: format!("http://{addr}/s3/{}", large_plan.item_id),
+                expires_at_unix_secs: u64::MAX,
+                raw_size: large_plan.total_raw_bytes,
+                pack_manifest_digest: String::new(),
+            },
+        ];
+
+        let mut peer_tasks = JoinSet::new();
+        for idx in 0..8usize {
+            let pool_c = Arc::clone(&peer_cas_pool);
+            let sandbox_c = Arc::clone(&peer_sandbox);
+            let task = ThinLtoBackendTask {
+                task_id: format!("peer-task-{idx}"),
+                batch_id: "batch-s3-1".to_string(),
+                parent_job_id: "job-s3-1".to_string(),
+                job_index: idx as u32,
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                primary_bc_name: "p.bc".to_string(),
+                primary_bc_digest: pack_plan.member_digests[0].clone(),
+                index_bc_name: "p.thinlto.bc".to_string(),
+                index_bc_digest: pack_plan.member_digests[1].clone(),
+                imports: vec![crate::proto::ThinLtoImportInput {
+                    name: "large.bc".to_string(),
+                    digest: large_plan.member_digests[0].clone(),
+                }],
+                tenant_id: String::new(),
+                min_memory_bytes: 0,
+                s3_download_plans: download_plans.clone(),
+                dwo_file_name: String::new(),
+            };
+            peer_tasks.spawn(async move {
+                pull_dtlto_task_inputs(&pool_c, &sandbox_c, &task).await
+            });
+        }
+
+        while let Some(res) = peer_tasks.join_next().await {
+            let pins = res.unwrap().expect("peer download task must succeed");
+            assert_eq!(pins.len(), 3);
+        }
+
+        assert_eq!(
+            get_counts
+                .lock()
+                .unwrap()
+                .get(&format!("s3/{}", pack_plan.item_id))
+                .copied(),
+            Some(1),
+            "8 concurrent peer downloads of the same pack must trigger exactly 1 HTTP GET"
+        );
+        assert_eq!(
+            get_counts
+                .lock()
+                .unwrap()
+                .get(&format!("s3/{}", large_plan.item_id))
+                .copied(),
+            Some(1),
+            "8 concurrent peer downloads of the same standalone blob must trigger exactly 1 HTTP GET"
+        );
+
+        for (digest, _) in &items {
+            assert_eq!(
+                peer_sandbox
+                    .cas
+                    .read_bytes(&CasBlobKey::new(digest, false))
+                    .unwrap()
+                    .len(),
+                files[digest].size_bytes as usize
+            );
+            // Respect CAS_PIN_GRACE: pins can be re-acquired with grace and stay resident.
+            let _pin = peer_sandbox
+                .cas
+                .pin(&CasBlobKey::new(digest, false), CAS_PIN_GRACE)
+                .expect("decoded member must be pinnable in CasStore");
+        }
+
+        // Verify HostGuestDtltoBridge::upload_missing_blobs fails closed when pending_s3_upload_plans
+        // exists and missing_files is empty (checking pending_s3_upload_plans BEFORE is_empty).
+        let (out_tx, _out_rx) = mpsc::channel::<WorkerToCoordinator>(4);
+        let dtlto_client =
+            DtltoServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch));
+        let pending_map: PendingS3UploadPlansMap = Arc::new(Mutex::new(HashMap::new()));
+        pending_map
+            .lock()
+            .unwrap()
+            .insert("batch-fail-closed".to_string(), upload_plans);
+        let host_bridge = GrpcDtltoHostBridge {
+            out_tx,
+            dtlto_client,
+            cas_pool: leader_cas_pool,
+            sandbox_mgr: leader_sandbox,
+            batch_mailboxes: Arc::new(Mutex::new(HashMap::new())),
+            active_rxs: Mutex::new(HashMap::new()),
+            pending_s3_upload_plans: pending_map,
+        };
+        let err = host_bridge
+            .upload_missing_blobs("batch-fail-closed", "parent-1", HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("missing ConfinedHostFile"),
+            "unexpected fail-closed error: {err}"
+        );
+
+        server_task.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dtlto_leader_materialize_transient_s3_object_streams_and_verifies() {
+        use crate::worker::executor::{DtltoCancelToken, DtltoHostBridge as _};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tonic::transport::Endpoint;
+
+        let mut valid_obj = vec![0x5Au8; 192 * 1024];
+        valid_obj[0..4].copy_from_slice(b"\x7fELF");
+        valid_obj[4] = 2; // ELFCLASS64
+        valid_obj[5] = 1; // ELFDATA2LSB
+        valid_obj[6] = 1; // EV_CURRENT
+        valid_obj[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        valid_obj[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        valid_obj[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        let valid_digest = blake3::hash(&valid_obj).to_hex().to_string();
+        let valid_zstd =
+            zstd::bulk::compress(&valid_obj, crate::worker::bitcode::BITCODE_ZSTD_LEVEL).unwrap();
+
+        let non_elf_obj = vec![0x42u8; 64 * 1024];
+        let non_elf_digest = blake3::hash(&non_elf_obj).to_hex().to_string();
+        let non_elf_zstd =
+            zstd::bulk::compress(&non_elf_obj, crate::worker::bitcode::BITCODE_ZSTD_LEVEL).unwrap();
+
+        let mut slow_obj = vec![0u8; 512 * 1024];
+        blake3::Hasher::new()
+            .update(b"dtlto-slow-test-obj")
+            .finalize_xof()
+            .fill(&mut slow_obj);
+        slow_obj[..64].copy_from_slice(&valid_obj[..64]);
+        let slow_digest = blake3::hash(&slow_obj).to_hex().to_string();
+        let slow_zstd =
+            zstd::bulk::compress(&slow_obj, crate::worker::bitcode::BITCODE_ZSTD_LEVEL).unwrap();
+        assert!(slow_zstd.len() > 64 * 1024);
+
+        let objects: Arc<HashMap<String, Vec<u8>>> = Arc::new(HashMap::from([
+            ("valid".to_string(), valid_zstd),
+            ("non_elf".to_string(), non_elf_zstd),
+            ("slow".to_string(), slow_zstd),
+        ]));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let objects_srv = Arc::clone(&objects);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let objects_c = Arc::clone(&objects_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let req_line = header_text.lines().next().unwrap_or("");
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    let key = path.trim_start_matches('/');
+                    if let Some(body) = objects_c.get(key) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        if key == "slow" {
+                            for chunk in body.chunks(1024) {
+                                if sock.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        } else {
+                            let _ = sock.write_all(body).await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let emit_dir = dir.path().join("emit");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        let sandbox_mgr = Arc::new(
+            SandboxManager::new(
+                dir.path().join("cas"),
+                dir.path().join("work"),
+                16 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch.clone()),
+        )));
+        let dtlto_client =
+            DtltoServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch));
+        let (out_tx, _out_rx) = mpsc::channel::<WorkerToCoordinator>(4);
+        let bridge = GrpcDtltoHostBridge {
+            out_tx,
+            dtlto_client,
+            cas_pool: Arc::clone(&cas_pool),
+            sandbox_mgr: Arc::clone(&sandbox_mgr),
+            batch_mailboxes: Arc::new(Mutex::new(HashMap::new())),
+            active_rxs: Mutex::new(HashMap::new()),
+            pending_s3_upload_plans: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let assert_no_tmp_files = || {
+            let leftover_tmp: Vec<_> = std::fs::read_dir(&emit_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp.write."))
+                .collect();
+            assert!(
+                leftover_tmp.is_empty(),
+                "leftover .tmp.write.* temp files found: {leftover_tmp:?}"
+            );
+        };
+
+        // 1. Streams valid Zstd-compressed ELF64 .o straight into emit_dir.
+        bridge
+            .materialize_transient_s3_object_to_file(
+                &format!("http://{addr}/valid"),
+                &valid_digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("m0.native.o"),
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .expect("valid transient S3 ELF64 streaming write must succeed");
+        assert_eq!(std::fs::read(emit_dir.join("m0.native.o")).unwrap(), valid_obj);
+        assert_no_tmp_files();
+
+        // 2. Rejects corrupt digest mismatch.
+        let wrong_digest = "0".repeat(64);
+        let digest_err = bridge
+            .materialize_transient_s3_object_to_file(
+                &format!("http://{addr}/valid"),
+                &wrong_digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("bad_digest.native.o"),
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(digest_err.contains("digest mismatch"), "unexpected: {digest_err}");
+        assert!(!emit_dir.join("bad_digest.native.o").exists());
+        assert_no_tmp_files();
+
+        // 3. Rejects non-ELF object payload.
+        let non_elf_err = bridge
+            .materialize_transient_s3_object_to_file(
+                &format!("http://{addr}/non_elf"),
+                &non_elf_digest,
+                non_elf_obj.len() as u64,
+                &emit_dir,
+                Path::new("non_elf.native.o"),
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(non_elf_err.contains("not a valid object"), "unexpected: {non_elf_err}");
+        assert!(!emit_dir.join("non_elf.native.o").exists());
+        assert_no_tmp_files();
+
+        // 4. Rejects pre-cancelled token.
+        let pre_cancel = DtltoCancelToken::new();
+        pre_cancel.cancel();
+        let cancel_err = bridge
+            .materialize_transient_s3_object_to_file(
+                &format!("http://{addr}/valid"),
+                &valid_digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("pre_cancel.native.o"),
+                "x86_64-unknown-linux-gnu",
+                pre_cancel,
+            )
+            .await
+            .unwrap_err();
+        assert!(cancel_err.contains("cancelled"), "unexpected: {cancel_err}");
+        assert!(!emit_dir.join("pre_cancel.native.o").exists());
+        assert_no_tmp_files();
+
+        // 5. Mid-stream cancellation awaits blocking task & leaves zero .tmp.write.* files.
+        let mid_cancel = DtltoCancelToken::new();
+        let mid_cancel_trig = mid_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            mid_cancel_trig.cancel();
+        });
+        let mid_err = bridge
+            .materialize_transient_s3_object_to_file(
+                &format!("http://{addr}/slow"),
+                &slow_digest,
+                slow_obj.len() as u64,
+                &emit_dir,
+                Path::new("mid_cancel.native.o"),
+                "x86_64-unknown-linux-gnu",
+                mid_cancel,
+            )
+            .await
+            .unwrap_err();
+        assert!(mid_err.contains("cancelled"), "unexpected: {mid_err}");
+        assert!(!emit_dir.join("mid_cancel.native.o").exists());
+        assert_no_tmp_files();
+
+        // 5b. Direct-to-CAS materialization (transient S3 + CAS-backed) verifies & pins into CAS.
+        let s3_cas_dir = tempfile::tempdir().unwrap();
+        let s3_sandbox = Arc::new(
+            SandboxManager::new(
+                s3_cas_dir.path().join("cas"),
+                s3_cas_dir.path().join("work"),
+                16 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+        let lazy_ch2 = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_pool2 = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch2.clone()),
+        )));
+        let dtlto_client2 =
+            DtltoServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch2));
+        let (out_tx2, _out_rx2) = mpsc::channel::<WorkerToCoordinator>(4);
+        let cas_bridge = GrpcDtltoHostBridge {
+            out_tx: out_tx2,
+            dtlto_client: dtlto_client2,
+            cas_pool: cas_pool2,
+            sandbox_mgr: Arc::clone(&s3_sandbox),
+            batch_mailboxes: Arc::new(Mutex::new(HashMap::new())),
+            active_rxs: Mutex::new(HashMap::new()),
+            pending_s3_upload_plans: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let pin_s3 = cas_bridge
+            .materialize_transient_s3_object_to_cas(
+                &format!("http://{addr}/valid"),
+                &valid_digest,
+                valid_obj.len() as u64,
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .expect("transient S3 direct-to-CAS must succeed");
+        assert!(s3_sandbox.cas.is_pinned(&valid_digest));
+        let pin_cas = cas_bridge
+            .materialize_output_object_to_cas(
+                &valid_digest,
+                valid_obj.len() as u64,
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .expect("CAS-backed direct-to-CAS must succeed");
+        assert_eq!(pin_cas.key().digest, valid_digest);
+        drop(pin_s3);
+        assert!(s3_sandbox.cas.is_pinned(&valid_digest));
+        drop(pin_cas);
+        assert!(!s3_sandbox.cas.is_pinned(&valid_digest));
+        assert!(
+            cas_bridge
+                .materialize_transient_s3_object_to_cas(
+                    &format!("http://{addr}/non_elf"),
+                    &non_elf_digest,
+                    non_elf_obj.len() as u64,
+                    "x86_64-unknown-linux-gnu",
+                    DtltoCancelToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .contains("not a valid object")
+        );
+        assert!(
+            std::fs::read_dir(s3_sandbox.cas.temp_dir())
+                .unwrap()
+                .next()
+                .is_none(),
+            "CAS temp dir must be empty after direct-to-CAS operations"
+        );
+
+        // 6. KVM resolve_dtlto_job_result fetches transient_obj_presigned_get_url.
+        let resolved = resolve_dtlto_job_result(
+            &cas_pool,
+            &sandbox_mgr,
+            ThinLtoJobResult {
+                batch_id: "b-kvm".to_string(),
+                parent_job_id: "j-kvm".to_string(),
+                job_index: 0,
+                compile_locally: false,
+                obj_digest: valid_digest.clone(),
+                obj_raw_size: valid_obj.len() as u64,
+                obj_zstd_inline: Vec::new(),
+                error: String::new(),
+                from_cache: false,
+                transient_obj_presigned_get_url: format!("http://{addr}/valid"),
+                dwo_digest: String::new(),
+                dwo_raw_size: 0,
+            },
+        )
+        .await
+        .expect("KVM resolve_dtlto_job_result transient S3 fetch must succeed");
+        assert_eq!(resolved.obj_bytes, valid_obj);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dtlto_channel_reader_fuses_eof_and_reqwest_errors_omit_presigned_url() {
+        use std::io::Read as _;
+
+        // 1. ChannelReader fuses EOF on Some(None) so repeated reads return Ok(0), not UnexpectedEof.
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>(4);
+        tx.send(Some(b"hello".to_vec())).await.unwrap();
+        tx.send(None).await.unwrap();
+        drop(tx);
+
+        let eof_res = tokio::task::spawn_blocking(move || {
+            let mut reader = ChannelReader::new(rx);
+            let mut buf = [0u8; 16];
+            let n1 = reader.read(&mut buf).unwrap();
+            let n2 = reader.read(&mut buf).unwrap();
+            let n3 = reader.read(&mut buf).unwrap();
+            (n1, buf[..n1].to_vec(), n2, n3)
+        })
+        .await
+        .unwrap();
+        assert_eq!(eof_res.0, 5);
+        assert_eq!(eof_res.1, b"hello");
+        assert_eq!(eof_res.2, 0);
+        assert_eq!(eof_res.3, 0);
+
+        // 2. stream_presigned_get_to_blocking and put_presigned_with_retry strip SigV4 query creds.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let secret_url_str = format!(
+            "http://{closed_addr}/cas/obj.zst?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=super-secret-sig-12345"
+        );
+        let secret_url = validate_presigned_url(&secret_url_str).unwrap();
+        let http = reqwest::Client::new();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let get_err = stream_presigned_get_to_blocking(
+            &http,
+            &secret_url_str,
+            sd_rx,
+            None,
+            |_r| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        let get_err_str = format!("{get_err:#}");
+        assert!(
+            !get_err_str.contains("super-secret-sig-12345")
+                && !get_err_str.contains("X-Amz-Signature"),
+            "GET error leaked presigned URL credentials: {get_err_str}"
+        );
+
+        let put_err = put_presigned_with_retry(
+            &http,
+            &secret_url,
+            PresignedPutSource::Bytes(tonic::codegen::Bytes::from_static(b"payload")),
+            "test PUT",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !put_err.contains("super-secret-sig-12345") && !put_err.contains("X-Amz-Signature"),
+            "PUT error leaked presigned URL credentials: {put_err}"
+        );
+
+        // 3. stream_presigned_get_to_blocking stream error (truncated body) also strips SigV4 creds.
+        use tokio::io::AsyncWriteExt as _;
+        let trunc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_addr = trunc_listener.local_addr().unwrap();
+        let trunc_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = trunc_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")
+                    .await;
+            }
+        });
+        let trunc_url_str = format!(
+            "http://{trunc_addr}/cas/obj.zst?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=super-secret-sig-12345"
+        );
+        let (_sd_tx2, sd_rx2) = watch::channel(false);
+        let stream_err = stream_presigned_get_to_blocking(
+            &http,
+            &trunc_url_str,
+            sd_rx2,
+            None,
+            |mut r| {
+                let mut v = Vec::new();
+                r.read_to_end(&mut v)?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        let stream_err_str = format!("{stream_err:#}");
+        assert!(
+            !stream_err_str.contains("super-secret-sig-12345")
+                && !stream_err_str.contains("X-Amz-Signature"),
+            "GET stream error leaked presigned URL credentials: {stream_err_str}"
+        );
+        trunc_srv.abort();
+    }
+
+    fn make_prng_bytes(len: usize, mut state: u64) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut i = 0usize;
+        while i < len {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            let take = (len - i).min(8);
+            out[i..i + take].copy_from_slice(&bytes[..take]);
+            i += take;
+        }
+        out
+    }
+
+    struct DeltaTestPresignedServers {
+        cas_client: CasServiceClient<CoordinatorChannel>,
+        http_addr: std::net::SocketAddr,
+        s3_objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        delta_s3_puts: Arc<Mutex<HashMap<String, (usize, Vec<u8>)>>>,
+        http_task: tokio::task::JoinHandle<()>,
+        grpc_task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn spawn_delta_test_presigned_servers() -> DeltaTestPresignedServers {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            ConfirmPresignedUploadsResponse, FindMissingBlobsRequest, FindMissingBlobsResponse,
+            PresignedBlobUrl, RequestPresignedUploadUrlsResponse, UploadBlobResponse,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let s3_objects: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let delta_s3_puts: Arc<Mutex<HashMap<String, (usize, Vec<u8>)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let s3_objects_c = Arc::clone(&s3_objects);
+        let delta_s3_puts_c = Arc::clone(&delta_s3_puts);
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let s3_objects = Arc::clone(&s3_objects_c);
+                let delta_s3_puts = Arc::clone(&delta_s3_puts_c);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = header_text.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut content_length: Option<usize> = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().ok();
+                        }
+                    }
+                    let Some(content_length) = content_length else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    while buf.len() < header_end + content_length {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_length].to_vec();
+                    if method == "PUT"
+                        && let Some(digest) = path.strip_prefix("/put/")
+                        && !digest.is_empty()
+                    {
+                        s3_objects.lock().unwrap().insert(digest.to_string(), body);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if method == "PUT"
+                        && let Some(digest) = path.strip_prefix("/delta/")
+                        && !digest.is_empty()
+                    {
+                        delta_s3_puts
+                            .lock()
+                            .unwrap()
+                            .insert(digest.to_string(), (content_length, body));
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        #[derive(Clone)]
+        struct DeltaPresignedMockCas {
+            http_addr: std::net::SocketAddr,
+            s3_objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for DeltaPresignedMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut total = 0u64;
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest;
+                    }
+                    total += chunk.raw_len as u64;
+                }
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: total,
+                }))
+            }
+
+            type UploadBlobLiveStream =
+                tokio_stream::wrappers::ReceiverStream<Result<UploadBlobLiveAck, tonic::Status>>;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<crate::proto::BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<GetPresignedDownloadUrlsRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                request: tonic::Request<RequestPresignedUploadUrlsRequest>,
+            ) -> Result<tonic::Response<RequestPresignedUploadUrlsResponse>, tonic::Status>
+            {
+                let mut upload_urls = Vec::new();
+                for item in request.into_inner().items {
+                    upload_urls.push(PresignedBlobUrl {
+                        url: format!("http://{}/put/{}", self.http_addr, item.digest),
+                        digest: item.digest,
+                        raw_size_bytes: item.raw_size_bytes,
+                        expires_at_unix_secs: current_unix_secs() + 300,
+                    });
+                }
+                Ok(tonic::Response::new(RequestPresignedUploadUrlsResponse {
+                    upload_urls,
+                    already_present_digests: Vec::new(),
+                    tier_threshold_bytes: 0,
+                }))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                request: tonic::Request<ConfirmPresignedUploadsRequest>,
+            ) -> Result<tonic::Response<ConfirmPresignedUploadsResponse>, tonic::Status>
+            {
+                let s3 = self.s3_objects.lock().unwrap();
+                let mut confirmed_digests = Vec::new();
+                let mut missing_digests = Vec::new();
+                for item in request.into_inner().items {
+                    if s3.contains_key(&item.digest) {
+                        confirmed_digests.push(item.digest);
+                    } else {
+                        missing_digests.push(item.digest);
+                    }
+                }
+                Ok(tonic::Response::new(ConfirmPresignedUploadsResponse {
+                    confirmed_digests,
+                    missing_digests,
+                }))
+            }
+        }
+
+        let mock_cas = DeltaPresignedMockCas {
+            http_addr,
+            s3_objects: Arc::clone(&s3_objects),
+        };
+        let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_addr = grpc_listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(grpc_listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let ch = Endpoint::from_shared(format!("http://{grpc_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch))
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        DeltaTestPresignedServers {
+            cas_client,
+            http_addr,
+            s3_objects,
+            delta_s3_puts,
+            http_task,
+            grpc_task,
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_delta_worker_inline_delta_overlapped_with_upload_and_pin_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_base_cache =
+            crate::worker::delta_base_cache::DeltaBaseCache::open(&cas_dir, 20 * 1024 * 1024)
+                .unwrap();
+        assert!(delta_base_cache.is_enabled());
+
+        let base_size = crate::proto::MIN_BINARY_DELTA_BYTES as usize;
+        let base_bytes = make_prng_bytes(base_size, 0x1122_3344_5566_7788);
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+        let base_path = dir.path().join("base_bin");
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        let initial_pin = delta_base_cache
+            .ingest_and_pin("", &base_digest, &base_path, base_size as u64)
+            .unwrap()
+            .expect("base should ingest");
+        drop(initial_pin);
+
+        let mut target_bytes = base_bytes;
+        let patch = make_prng_bytes(4096, 0xdead_beef_cafe_babe);
+        target_bytes[1024 * 1024..1024 * 1024 + patch.len()].copy_from_slice(&patch);
+        let target_digest = blake3::hash(&target_bytes).to_hex().to_string();
+        let target_path = dir.path().join("target_bin");
+        std::fs::write(&target_path, &target_bytes).unwrap();
+
+        let servers = spawn_delta_test_presigned_servers().await;
+        let cas_pool = Arc::new(WorkerCasPool::from_single(servers.cas_client));
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas,
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-inline".to_string(),
+                tenant_id: String::new(),
+                delta_base_digest: Some(base_digest.clone()),
+                delta_base_cache: Arc::clone(&delta_base_cache),
+                worker_client: None,
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+
+        uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: target_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/app_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: target_path,
+                    size_bytes: target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        assert!(servers.s3_objects.lock().unwrap().contains_key(&target_digest));
+        let delivery = uploader
+            .take_binary_delta()
+            .expect("expected inline BinaryDeltaDelivery");
+        assert!(uploader.take_binary_delta().is_none());
+        assert_eq!(delivery.target_digest, target_digest);
+        assert_eq!(delivery.base_digest, base_digest);
+        assert!(delivery.delta_size <= crate::proto::MAX_INLINE_DELTA_BYTES as u64);
+
+        let inline_bytes = match delivery.payload {
+            Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(bytes)) => bytes,
+            other => panic!("expected InlineBytes payload, got {other:?}"),
+        };
+        assert!(inline_bytes.starts_with(crate::binary_delta::DELTA_MAGIC));
+        assert_eq!(inline_bytes.len() as u64, delivery.delta_size);
+        assert_eq!(
+            blake3::hash(&inline_bytes).to_hex().to_string(),
+            delivery.delta_digest
+        );
+
+        let reconstructed_path = dir.path().join("reconstructed_bin");
+        crate::binary_delta::decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            crate::binary_delta::DeltaSource::Bytes(&inline_bytes),
+            &crate::binary_delta::DeltaDecodeOptions::default(),
+            &reconstructed_path,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&reconstructed_path).unwrap(), target_bytes);
+
+        let stats = delta_base_cache.stats();
+        assert_eq!(stats.pinned_entries, 0);
+        assert_eq!(stats.entry_count, 1);
+        assert_eq!(stats.total_bytes, base_size as u64);
+        assert!(
+            delta_base_cache.pin("", &target_digest).unwrap().is_some(),
+            "new target must be retained in DeltaBaseCache"
+        );
+        assert!(
+            delta_base_cache.pin("", &base_digest).unwrap().is_none(),
+            "old base must be evicted when base_pin drops before target_pin under 20 MiB cap"
+        );
+
+        servers.http_task.abort();
+        servers.grpc_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_worker_transient_s3_delta_upload_and_unimplemented_fallback() {
+        use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct MockDeltaWorkerService {
+            http_addr: std::net::SocketAddr,
+            unimplemented: Arc<AtomicBool>,
+            recorded_requests: Arc<Mutex<Vec<(String, String, u64)>>>,
+        }
+
+        #[tonic::async_trait]
+        impl WorkerService for MockDeltaWorkerService {
+            type WorkerSessionStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::CoordinatorToWorker, tonic::Status>,
+            >;
+
+            async fn worker_session(
+                &self,
+                _request: tonic::Request<tonic::Streaming<WorkerToCoordinator>>,
+            ) -> Result<tonic::Response<Self::WorkerSessionStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn request_binary_delta_upload_url(
+                &self,
+                request: tonic::Request<crate::proto::RequestBinaryDeltaUploadUrlRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestBinaryDeltaUploadUrlResponse>,
+                tonic::Status,
+            > {
+                let req = request.into_inner();
+                self.recorded_requests.lock().unwrap().push((
+                    req.job_id,
+                    req.delta_digest.clone(),
+                    req.delta_size,
+                ));
+                if self.unimplemented.load(Ordering::Relaxed) {
+                    return Err(tonic::Status::unimplemented("delta presign unsupported"));
+                }
+                Ok(tonic::Response::new(
+                    crate::proto::RequestBinaryDeltaUploadUrlResponse {
+                        presigned_put_url: format!(
+                            "http://{}/delta/{}",
+                            self.http_addr, req.delta_digest
+                        ),
+                        expires_at_unix_secs: current_unix_secs() + 300,
+                    },
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_base_cache =
+            crate::worker::delta_base_cache::DeltaBaseCache::open(&cas_dir, 64 * 1024 * 1024)
+                .unwrap();
+
+        let base_size = 24 * 1024 * 1024usize;
+        let base_bytes = make_prng_bytes(base_size, 0x2233_4455_6677_8899);
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+        let base_path = dir.path().join("base_24m");
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        drop(
+            delta_base_cache
+                .ingest_and_pin("tenant-a", &base_digest, &base_path, base_size as u64)
+                .unwrap()
+                .expect("base should ingest"),
+        );
+
+        let mut target_bytes = base_bytes;
+        let patch = make_prng_bytes(4 * 1024 * 1024 + 512 * 1024, 0xabcd_ef01_2345_6789);
+        target_bytes[1024 * 1024..1024 * 1024 + patch.len()].copy_from_slice(&patch);
+        let target_digest = blake3::hash(&target_bytes).to_hex().to_string();
+        let target_path = dir.path().join("target_24m");
+        std::fs::write(&target_path, &target_bytes).unwrap();
+
+        let servers = spawn_delta_test_presigned_servers().await;
+        let unimplemented = Arc::new(AtomicBool::new(false));
+        let recorded_requests = Arc::new(Mutex::new(Vec::new()));
+        let mock_ws = MockDeltaWorkerService {
+            http_addr: servers.http_addr,
+            unimplemented: Arc::clone(&unimplemented),
+            recorded_requests: Arc::clone(&recorded_requests),
+        };
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_incoming = TcpIncoming::from(ws_listener).with_nodelay(Some(true));
+        let ws_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(WorkerServiceServer::new(mock_ws))
+                .serve_with_incoming(ws_incoming)
+                .await;
+        });
+        let ws_ch = Endpoint::from_shared(format!("http://{ws_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let worker_client = WorkerServiceClient::new(crate::transport::wrap_unauthenticated_channel(
+            ws_ch,
+        ))
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let cas_pool = Arc::new(WorkerCasPool::from_single(servers.cas_client));
+
+        // (a) Transient S3 delta upload succeeds.
+        let uploader = GrpcOutputUploader {
+            cas_pool: Arc::clone(&cas_pool),
+            cas: Arc::clone(&cas),
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-transient".to_string(),
+                tenant_id: "tenant-a".to_string(),
+                delta_base_digest: Some(base_digest.clone()),
+                delta_base_cache: Arc::clone(&delta_base_cache),
+                worker_client: Some(worker_client.clone()),
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+        uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: target_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/big_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: target_path.clone(),
+                    size_bytes: target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        let delivery = uploader
+            .take_binary_delta()
+            .expect("expected transient BinaryDeltaDelivery");
+        assert!(delivery.delta_size > crate::proto::MAX_INLINE_DELTA_BYTES as u64);
+        assert!(delivery.delta_size <= static_binary_delta_budget(base_size as u64));
+        assert!(matches!(
+            delivery.payload,
+            Some(crate::proto::binary_delta_delivery::Payload::TransientUploaded(true))
+        ));
+
+        let reqs = recorded_requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0],
+            (
+                "job-transient".to_string(),
+                delivery.delta_digest.clone(),
+                delivery.delta_size,
+            )
+        );
+        let puts = servers.delta_s3_puts.lock().unwrap();
+        let (put_content_len, put_body) = puts
+            .get(&delivery.delta_digest)
+            .expect("expected S3 PUT for transient delta");
+        assert_eq!(*put_content_len as u64, delivery.delta_size);
+        assert_eq!(put_body.len() as u64, delivery.delta_size);
+        assert_eq!(
+            blake3::hash(put_body).to_hex().to_string(),
+            delivery.delta_digest
+        );
+        let reconstructed_path = dir.path().join("reconstructed_24m");
+        crate::binary_delta::decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            crate::binary_delta::DeltaSource::Bytes(put_body),
+            &crate::binary_delta::DeltaDecodeOptions::default(),
+            &reconstructed_path,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&reconstructed_path).unwrap(), target_bytes);
+        drop(puts);
+
+        // (b) Status::Unimplemented flips binary_delta_presign_supported = false without failing upload.
+        unimplemented.store(true, Ordering::Relaxed);
+        let uploader_unimpl = GrpcOutputUploader {
+            cas_pool: Arc::clone(&cas_pool),
+            cas,
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-transient-unimpl".to_string(),
+                tenant_id: "tenant-a".to_string(),
+                delta_base_digest: Some(base_digest),
+                delta_base_cache,
+                worker_client: Some(worker_client),
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+        uploader_unimpl
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: target_digest,
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/big_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: target_path,
+                    size_bytes: target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+        assert!(!cas_pool.binary_delta_presign_supported.load(Ordering::Relaxed));
+        let cas_delivery = uploader_unimpl
+            .take_binary_delta()
+            .expect("Unimplemented presign should fall back to CAS binary delta delivery");
+        assert!(matches!(
+            cas_delivery.payload,
+            Some(crate::proto::binary_delta_delivery::Payload::CasBlobDigest(ref d))
+                if d == &cas_delivery.delta_digest
+        ));
+
+        ws_task.abort();
+        servers.http_task.abort();
+        servers.grpc_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_worker_skips_non_linked_binary_and_ratio_gate_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_base_cache =
+            crate::worker::delta_base_cache::DeltaBaseCache::open(&cas_dir, 32 * 1024 * 1024)
+                .unwrap();
+
+        let size = crate::proto::MIN_BINARY_DELTA_BYTES as usize;
+        let base_bytes = make_prng_bytes(size, 0x3344_5566_7788_99aa);
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+        let base_path = dir.path().join("base_16m");
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        drop(
+            delta_base_cache
+                .ingest_and_pin("", &base_digest, &base_path, size as u64)
+                .unwrap()
+                .expect("base should ingest"),
+        );
+
+        let servers = spawn_delta_test_presigned_servers().await;
+        let cas_pool = Arc::new(WorkerCasPool::from_single(servers.cas_client));
+
+        // 1. Non-linked-binary (.rlib / is_linked_binary = false) >= 16 MiB is neither inserted
+        //    into DeltaBaseCache nor delta-encoded.
+        let mut rlib_bytes = base_bytes;
+        rlib_bytes[0..64].fill(0x5A);
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        let rlib_path = dir.path().join("libfoo.rlib");
+        std::fs::write(&rlib_path, &rlib_bytes).unwrap();
+
+        let uploader_rlib = GrpcOutputUploader {
+            cas_pool: Arc::clone(&cas_pool),
+            cas: Arc::clone(&cas),
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-rlib".to_string(),
+                tenant_id: String::new(),
+                delta_base_digest: Some(base_digest.clone()),
+                delta_base_cache: Arc::clone(&delta_base_cache),
+                worker_client: None,
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+        uploader_rlib
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: rlib_digest.clone(),
+                is_executable: false,
+                is_linked_binary: false,
+                rel_path: "deps/libfoo.rlib".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: rlib_path,
+                    size_bytes: rlib_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+        assert!(servers.s3_objects.lock().unwrap().contains_key(&rlib_digest));
+        assert!(uploader_rlib.take_binary_delta().is_none());
+        assert!(
+            delta_base_cache.pin("", &rlib_digest).unwrap().is_none(),
+            "non-linked-binary output must not be inserted into DeltaBaseCache"
+        );
+
+        // 2. Unrelated incompressible 16 MiB linked binary aborts delta cleanly while upload succeeds.
+        let random_target_bytes = make_prng_bytes(size, 0xfedc_ba98_7654_3210);
+        let random_target_digest = blake3::hash(&random_target_bytes).to_hex().to_string();
+        let random_target_path = dir.path().join("unrelated_bin");
+        std::fs::write(&random_target_path, &random_target_bytes).unwrap();
+
+        let uploader_abort = GrpcOutputUploader {
+            cas_pool,
+            cas,
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-abort".to_string(),
+                tenant_id: String::new(),
+                delta_base_digest: Some(base_digest),
+                delta_base_cache,
+                worker_client: None,
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+        uploader_abort
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: random_target_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/unrelated_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: random_target_path,
+                    size_bytes: random_target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+        assert!(
+            servers
+                .s3_objects
+                .lock()
+                .unwrap()
+                .contains_key(&random_target_digest)
+        );
+        assert!(uploader_abort.take_binary_delta().is_none());
+
+        // 3. passes_binary_delta_delivery_gate checks with Some(full_zstd) and None.
+        let target_16m = crate::proto::MIN_BINARY_DELTA_BYTES;
+        let budget_16m = static_binary_delta_budget(target_16m);
+        assert_eq!(budget_16m, target_16m / 4);
+        assert!(!passes_binary_delta_delivery_gate(0, target_16m, None));
+        assert!(passes_binary_delta_delivery_gate(budget_16m, target_16m, None));
+        assert!(!passes_binary_delta_delivery_gate(
+            budget_16m + 1,
+            target_16m,
+            None
+        ));
+        assert!(passes_binary_delta_delivery_gate(
+            budget_16m,
+            target_16m,
+            Some(budget_16m * 2)
+        ));
+        assert!(!passes_binary_delta_delivery_gate(
+            budget_16m,
+            target_16m,
+            Some(budget_16m * 2 - 2)
+        ));
+        let target_4g = 4 * 1024 * 1024 * 1024u64;
+        assert_eq!(
+            static_binary_delta_budget(target_4g),
+            crate::proto::MAX_DELTA_PAYLOAD_BYTES
+        );
+        assert!(passes_binary_delta_delivery_gate(
+            crate::proto::MAX_DELTA_PAYLOAD_BYTES,
+            target_4g,
+            None
+        ));
+        assert!(!passes_binary_delta_delivery_gate(
+            crate::proto::MAX_DELTA_PAYLOAD_BYTES + 1,
+            target_4g,
+            None
+        ));
+
+        servers.http_task.abort();
+        servers.grpc_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_worker_live_upload_rename_does_not_race_delta_encode() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging").join(UPLOAD_STAGING_DIR_NAME);
+        let cas_dir = dir.path().join("local-cas");
+        let local_cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_base_cache =
+            crate::worker::delta_base_cache::DeltaBaseCache::open(&cas_dir, 32 * 1024 * 1024)
+                .unwrap();
+
+        let size = crate::proto::MIN_BINARY_DELTA_BYTES as usize;
+        let base_bytes = make_prng_bytes(size, 0x5566_7788_99aa_bbcc);
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+        let base_path = dir.path().join("base_live");
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        drop(
+            delta_base_cache
+                .ingest_and_pin("", &base_digest, &base_path, size as u64)
+                .unwrap()
+                .expect("base should ingest"),
+        );
+
+        let mut target_bytes = base_bytes;
+        let patch = make_prng_bytes(8192, 0x1357_2468_ace0_bdf1);
+        target_bytes[2 * 1024 * 1024..2 * 1024 * 1024 + patch.len()].copy_from_slice(&patch);
+        let target_digest = blake3::hash(&target_bytes).to_hex().to_string();
+        let src_path = dir.path().join("live_linked_bin");
+        std::fs::write(&src_path, &target_bytes).unwrap();
+
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let mock_cas = MockLiveCas::new(MockLiveUploadMode::AcceptWithCommitGate(gate_rx));
+        let (client, server_task) = spawn_mock_live_cas(mock_cas.clone()).await;
+
+        let cas_pool = Arc::new(WorkerCasPool::from_single(client));
+        let supervisor = Arc::new(BackgroundUploadSupervisor::new(staging_dir));
+        supervisor.set_force_rename(true);
+
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas: Arc::clone(&local_cas),
+            bg_uploads: Some(Arc::clone(&supervisor)),
+            allow_overlapped_upload: true,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: Some(Arc::clone(&local_cas)),
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-live-rename".to_string(),
+                tenant_id: String::new(),
+                delta_base_digest: Some(base_digest.clone()),
+                delta_base_cache: Arc::clone(&delta_base_cache),
+                worker_client: None,
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+
+        uploader
+            .upload_blob_entries_live(vec![OutputUploadEntry {
+                digest: target_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/live_linked_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: src_path.clone(),
+                    size_bytes: target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        assert!(
+            !src_path.exists(),
+            "force_rename must move src_path away into staging"
+        );
+        assert_eq!(
+            local_cas
+                .read_bytes(&CasBlobKey::new(&target_digest, true))
+                .unwrap(),
+            target_bytes
+        );
+
+        let delivery = uploader
+            .take_binary_delta()
+            .expect("expected inline delta without rename/chmod race");
+        let inline_bytes = match delivery.payload {
+            Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(bytes)) => bytes,
+            other => panic!("expected InlineBytes payload, got {other:?}"),
+        };
+        let reconstructed_path = dir.path().join("reconstructed_live");
+        crate::binary_delta::decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            crate::binary_delta::DeltaSource::Bytes(&inline_bytes),
+            &crate::binary_delta::DeltaDecodeOptions::default(),
+            &reconstructed_path,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&reconstructed_path).unwrap(), target_bytes);
+
+        gate_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while supervisor.staged_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background live upload did not drain in time");
+        assert_eq!(mock_cas.live_uploads.lock().unwrap().len(), 1);
+
+        supervisor.shutdown().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_output_uploader_pins_large_rlib_for_proactive_prewarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let rlib_cache =
+            crate::worker::rlib_unpack::RlibUnpackCache::open(&cas_dir, 32 * 1024 * 1024).unwrap();
+        let prewarmer =
+            crate::worker::rlib_unpack::ProactiveRlibPrewarmer::new_with_workers(rlib_cache, 0);
+
+        let (_gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let mock_cas = MockLiveCas::new(MockLiveUploadMode::AcceptWithCommitGate(gate_rx));
+        let (client, server_task) = spawn_mock_live_cas(mock_cas).await;
+        let cas_pool = Arc::new(WorkerCasPool::from_single(client));
+
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas: Arc::clone(&cas),
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: Some(ProactiveRlibUploadContext {
+                extract_embedded_llvmbc: true,
+                llvm_major: 23,
+                local_clang_bin: None,
+                min_bytes: 16,
+                prewarmer: Arc::clone(&prewarmer),
+                split_publisher: None,
+            }),
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let big_rlib_bytes = vec![0xAAu8; 32];
+        let big_rlib_digest = blake3::hash(&big_rlib_bytes).to_hex().to_string();
+        let big_rlib_path = dir.path().join("libbig.rlib");
+        std::fs::write(&big_rlib_path, &big_rlib_bytes).unwrap();
+
+        let small_rlib_bytes = vec![0xBBu8; 8];
+        let small_rlib_digest = blake3::hash(&small_rlib_bytes).to_hex().to_string();
+        let small_rlib_path = dir.path().join("libsmall.rlib");
+        std::fs::write(&small_rlib_path, &small_rlib_bytes).unwrap();
+
+        let rmeta_bytes = vec![0xCCu8; 32];
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+        let rmeta_path = dir.path().join("libbig.rmeta");
+        std::fs::write(&rmeta_path, &rmeta_bytes).unwrap();
+
+        let linked_bytes = vec![0xDDu8; 32];
+        let linked_digest = blake3::hash(&linked_bytes).to_hex().to_string();
+        let linked_path = dir.path().join("linked.rlib");
+        std::fs::write(&linked_path, &linked_bytes).unwrap();
+
+        uploader
+            .upload_blob_entries(vec![
+                OutputUploadEntry {
+                    digest: big_rlib_digest.clone(),
+                    is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: "deps/libbig.rlib".to_string(),
+                    payload: OutputUploadPayload::File {
+                        path: big_rlib_path,
+                        size_bytes: big_rlib_bytes.len() as u64,
+                    },
+                },
+                OutputUploadEntry {
+                    digest: small_rlib_digest.clone(),
+                    is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: "deps/libsmall.rlib".to_string(),
+                    payload: OutputUploadPayload::File {
+                        path: small_rlib_path,
+                        size_bytes: small_rlib_bytes.len() as u64,
+                    },
+                },
+                OutputUploadEntry {
+                    digest: rmeta_digest.clone(),
+                    is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: "deps/libbig.rmeta".to_string(),
+                    payload: OutputUploadPayload::File {
+                        path: rmeta_path,
+                        size_bytes: rmeta_bytes.len() as u64,
+                    },
+                },
+                OutputUploadEntry {
+                    digest: linked_digest.clone(),
+                    is_executable: true,
+                    is_linked_binary: true,
+                    rel_path: "deps/linked.rlib".to_string(),
+                    payload: OutputUploadPayload::File {
+                        path: linked_path,
+                        size_bytes: linked_bytes.len() as u64,
+                    },
+                },
+            ])
+            .await
+            .unwrap();
+
+        let (ctx, pinned) = uploader
+            .take_produced_rlibs_for_prewarm()
+            .expect("expected large non-linked .rlib to be pinned for proactive prewarm");
+        assert!(ctx.extract_embedded_llvmbc);
+        assert_eq!(ctx.llvm_major, 23);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].2, big_rlib_digest);
+        assert!(pinned[0].1.is_file());
+        assert_eq!(
+            cas.read_bytes(&CasBlobKey::new(&big_rlib_digest, false))
+                .unwrap(),
+            big_rlib_bytes
+        );
+        assert!(cas.read_bytes(&CasBlobKey::new(&small_rlib_digest, false)).is_err());
+        assert!(cas.read_bytes(&CasBlobKey::new(&rmeta_digest, false)).is_err());
+        assert!(cas.read_bytes(&CasBlobKey::new(&linked_digest, true)).is_err());
+        assert!(
+            uploader.take_produced_rlibs_for_prewarm().is_none(),
+            "second take_produced_rlibs_for_prewarm call must be drained"
+        );
+
+        drop(pinned);
+        prewarmer.shutdown();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_worker_uses_recorded_subtree_cvs_and_emits_v3_on_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            128 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_base_cache =
+            crate::worker::delta_base_cache::DeltaBaseCache::open(&cas_dir, 128 * 1024 * 1024)
+                .unwrap();
+        assert!(delta_base_cache.is_enabled());
+
+        let base_size = 34 * 1024 * 1024;
+        let base_bytes = make_prng_bytes(base_size, 0x55aa_1122_3344_7788);
+        let base_path = dir.path().join("base_34m");
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        let base_file = std::fs::File::open(&base_path).unwrap();
+        let (base_hash, base_cvs) = crate::binary_delta::hash_file_parallel_pread_with_subtrees(
+            &base_file,
+            base_size as u64,
+            4,
+        )
+        .unwrap();
+        let base_digest = base_hash.to_hex().to_string();
+        assert_eq!(base_cvs.len(), 3);
+
+        let servers = spawn_delta_test_presigned_servers().await;
+        let cas_pool = Arc::new(WorkerCasPool::from_single(servers.cas_client));
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas,
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-subtrees-v3".to_string(),
+                tenant_id: String::new(),
+                delta_base_digest: Some(base_digest.clone()),
+                delta_base_cache: Arc::clone(&delta_base_cache),
+                worker_client: None,
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+
+        uploader.record_large_output_subtree_cvs(&base_digest, Arc::from(base_cvs));
+        let initial_pin = delta_base_cache
+            .ingest_and_pin("", &base_digest, &base_path, base_size as u64)
+            .unwrap()
+            .expect("base should ingest");
+        assert!(initial_pin.subtree_cvs().is_some());
+        drop(initial_pin);
+
+        // 1. In-place 1-line edit in stripe 1 -> SHDCBD02 using cached subtree CVs.
+        let mut target_bytes = base_bytes.clone();
+        let patch = make_prng_bytes(4096, 0xfeed_face_cafe_beef);
+        target_bytes[17 * 1024 * 1024..17 * 1024 * 1024 + patch.len()].copy_from_slice(&patch);
+        let target_path = dir.path().join("target_34m");
+        std::fs::write(&target_path, &target_bytes).unwrap();
+        let target_file = std::fs::File::open(&target_path).unwrap();
+        let (target_hash, target_cvs) =
+            crate::binary_delta::hash_file_parallel_pread_with_subtrees(
+                &target_file,
+                target_bytes.len() as u64,
+                4,
+            )
+            .unwrap();
+        let target_digest = target_hash.to_hex().to_string();
+        assert_eq!(target_cvs.len(), 3);
+
+        uploader.record_large_output_subtree_cvs(&target_digest, Arc::from(target_cvs));
+        uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: target_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/app_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: target_path,
+                    size_bytes: target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        let target_pin = delta_base_cache
+            .pin("", &target_digest)
+            .unwrap()
+            .expect("target should be cached in DeltaBaseCache");
+        assert!(target_pin.subtree_cvs().is_some());
+        drop(target_pin);
+
+        let delivery_v2 = uploader
+            .take_binary_delta()
+            .expect("expected inline BinaryDeltaDelivery for in-place edit");
+        let inline_v2 = match delivery_v2.payload {
+            Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(bytes)) => bytes,
+            other => panic!("expected InlineBytes payload, got {other:?}"),
+        };
+        assert!(inline_v2.starts_with(crate::binary_delta::DELTA_MAGIC_V2));
+
+        let reconstructed_v2 = dir.path().join("reconstructed_v2");
+        crate::binary_delta::decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            crate::binary_delta::DeltaSource::Bytes(&inline_v2),
+            &crate::binary_delta::DeltaDecodeOptions::default(),
+            &reconstructed_v2,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&reconstructed_v2).unwrap(), target_bytes);
+
+        // 2. Shifted target (+8 KiB inserted at offset 100 KiB of base) -> SHDCBD03.
+        let insert_off = 100 * 1024;
+        let insert_bytes = make_prng_bytes(8 * 1024, 0x9988_7766_5544_3322);
+        let mut shifted_bytes = Vec::with_capacity(base_bytes.len() + insert_bytes.len());
+        shifted_bytes.extend_from_slice(&base_bytes[..insert_off]);
+        shifted_bytes.extend_from_slice(&insert_bytes);
+        shifted_bytes.extend_from_slice(&base_bytes[insert_off..]);
+        let shifted_path = dir.path().join("shifted_target");
+        std::fs::write(&shifted_path, &shifted_bytes).unwrap();
+        let shifted_file = std::fs::File::open(&shifted_path).unwrap();
+        let (shifted_hash, shifted_cvs) =
+            crate::binary_delta::hash_file_parallel_pread_with_subtrees(
+                &shifted_file,
+                shifted_bytes.len() as u64,
+                4,
+            )
+            .unwrap();
+        let shifted_digest = shifted_hash.to_hex().to_string();
+
+        uploader.record_large_output_subtree_cvs(&shifted_digest, Arc::from(shifted_cvs));
+        uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: shifted_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/app_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: shifted_path,
+                    size_bytes: shifted_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        let delivery_v3 = uploader
+            .take_binary_delta()
+            .expect("expected inline BinaryDeltaDelivery for shifted edit");
+        let inline_v3 = match delivery_v3.payload {
+            Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(bytes)) => bytes,
+            other => panic!("expected InlineBytes payload, got {other:?}"),
+        };
+        assert!(inline_v3.starts_with(crate::binary_delta::DELTA_MAGIC_V3));
+
+        let reconstructed_v3 = dir.path().join("reconstructed_v3");
+        crate::binary_delta::decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &shifted_digest,
+            shifted_bytes.len() as u64,
+            crate::binary_delta::DeltaSource::Bytes(&inline_v3),
+            &crate::binary_delta::DeltaDecodeOptions::default(),
+            &reconstructed_v3,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&reconstructed_v3).unwrap(), shifted_bytes);
+
+        servers.http_task.abort();
+        servers.grpc_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bg_upload_supervisor_spawn_task_on_after_shutdown_drops_future_without_spawning() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = BackgroundUploadSupervisor::new(dir.path().join("staging"));
+        supervisor.shutdown().await;
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let executed = Arc::new(AtomicBool::new(false));
+        let drop_guard = DropFlag(Arc::clone(&dropped));
+        let executed_c = Arc::clone(&executed);
+        let spawned = supervisor.spawn_task_on(&tokio::runtime::Handle::current(), async move {
+            let _g = drop_guard;
+            executed_c.store(true, Ordering::SeqCst);
+        });
+
+        assert!(!spawned, "spawn_task_on must return false after shutdown");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "future and captured guard must be dropped immediately when rejected"
+        );
+        tokio::task::yield_now().await;
+        assert!(
+            !executed.load(Ordering::SeqCst),
+            "rejected future must not execute"
+        );
+    }
+
+    struct SharedCasTestCoord {
+        _dir: tempfile::TempDir,
+        state: Arc<crate::coordinator::state::CoordinatorState>,
+        channel: Channel,
+        shutdown_tx: Option<oneshot::Sender<()>>,
+        server_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl SharedCasTestCoord {
+        async fn spawn(mutate: impl FnOnce(&mut Config)) -> Self {
+            use crate::coordinator::service::serve_coordinator_on_listener_with_shutdown;
+            use crate::coordinator::state::CoordinatorState;
+            use tokio::net::TcpListener;
+
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = Config {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..Config::default()
+            };
+            cfg.coordinator.multi_tenant = false;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            mutate(&mut cfg);
+
+            let state = CoordinatorState::open(&cfg).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_state = Arc::clone(&state);
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+            let server_task = tokio::spawn(async move {
+                let _ = serve_coordinator_on_listener_with_shutdown(
+                    listener,
+                    server_state,
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                )
+                .await;
+            });
+
+            let channel = Endpoint::from_shared(format!("http://{addr}"))
+                .unwrap()
+                .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+                .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+                .tcp_nodelay(true)
+                .connect()
+                .await
+                .unwrap();
+
+            Self {
+                _dir: dir,
+                state,
+                channel,
+                shutdown_tx: Some(shutdown_tx),
+                server_task,
+            }
+        }
+
+        fn stage_placeholder_rlib_blob(&self, label: &str) -> String {
+            self.state
+                .cas
+                .put_bytes(
+                    None,
+                    false,
+                    format!("placeholder-128mib-rlib-{label}").as_bytes(),
+                    Duration::from_secs(60),
+                )
+                .unwrap()
+        }
+
+        async fn register_dtlto_leader_and_start_link_job(
+            &self,
+            worker_id: &str,
+            speed_score: f64,
+            rlib_digest: &str,
+        ) -> (
+            String,
+            mpsc::Sender<WorkerToCoordinator>,
+            tonic::Streaming<crate::proto::CoordinatorToWorker>,
+            tonic::Streaming<crate::proto::ExecuteEvent>,
+        ) {
+            use crate::proto::execution_service_client::ExecutionServiceClient;
+            use crate::proto::{DriverKind, LinkMode, PROTOCOL_VERSION, RustdocMergeMode, ThinLtoMode};
+
+            let mut wc = WorkerServiceClient::new(crate::transport::wrap_unauthenticated_channel(
+                self.channel.clone(),
+            ))
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let (tx, rx) = mpsc::channel(32);
+            let tc = ToolchainInfo {
+                rustc_release: "1.85.0".to_string(),
+                commit_hash: "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string(),
+                commit_date: "2025-02-17".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "22.0".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_leader: true,
+            };
+            tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: worker_id.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: true,
+                    supports_binary_delta: false,
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    tenant_pool: "default".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+
+            let mut w_rx = wc
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                w_rx.message().await.unwrap().unwrap().msg,
+                Some(coordinator_to_worker::Msg::Registered(_))
+            ));
+
+            let sysroot_digest = self
+                .state
+                .cas
+                .put_bytes(
+                    None,
+                    false,
+                    b"test-sysroot-tree-bundle",
+                    Duration::from_secs(60),
+                )
+                .unwrap();
+            let mut exec = ExecutionServiceClient::new(
+                crate::transport::wrap_unauthenticated_channel(self.channel.clone()),
+            )
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let link_stream = exec
+                .execute(ExecuteRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    rustc_release: "1.85.0".to_string(),
+                    rustc_commit_hash: "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string(),
+                    rustc_commit_date: "2025-02-17".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    llvm_version: "22.0".to_string(),
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "my_bin".to_string(),
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "src/main.rs".to_string(),
+                    ],
+                    normalized_env: Vec::new(),
+                    input_manifest: vec![
+                        InputFile {
+                            canonical_path: "deps/libhuge.rlib".to_string(),
+                            kind: InputKind::Regular as i32,
+                            digest: rlib_digest.to_string(),
+                            is_executable: false,
+                            symlink_target: String::new(),
+                        },
+                        InputFile {
+                            canonical_path: "sysroot".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            digest: sysroot_digest,
+                            is_executable: false,
+                            symlink_target: String::new(),
+                        },
+                    ],
+                    no_cache: true,
+                    client_glibc: None,
+                    local_idle_slots: 0,
+                    rustup_toolchain_hint: None,
+                    local_speed_score: 0.0,
+                    inline_inputs: Vec::new(),
+                    estimated_duration_ms: 0,
+                    allow_cgu_sharding: false,
+                    crates_io_hints: Vec::new(),
+                    omit_output_blobs: false,
+                    session_id: String::new(),
+                    prefer_remote_queue: false,
+                    link_mode: LinkMode::ClientVirtualSysroot as i32,
+                    min_worker_glibc: None,
+                    max_worker_glibc: None,
+                    source_bytes: 0,
+                    is_workspace_crate: false,
+                    parallel_frontend_threads: 0,
+                    driver_kind: DriverKind::Rustc as i32,
+                    rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
+                    real_ws_manifest_root: String::new(),
+                    thinlto_mode: ThinLtoMode::ScopedRlibDtlto as i32,
+                    delta_base_digest: String::new(),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+
+            let link_job_id = match tokio::time::timeout(Duration::from_secs(3), w_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg
+            {
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+                other => panic!("expected AssignJob for {worker_id}, got {other:?}"),
+            };
+
+            (link_job_id, tx, w_rx, link_stream)
+        }
+
+        async fn wait_for_split_manifest(
+            &self,
+            cache_key: &str,
+            timeout: Duration,
+        ) -> crate::proto::RlibSplitManifestProto {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    if let Some(m) = self
+                        .state
+                        .action_cache
+                        .get_rlib_split_manifest(crate::action_cache::LEGACY_NAMESPACE, cache_key)
+                        .unwrap()
+                    {
+                        return m;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("timed out waiting for rlib_split_cache manifest")
+        }
+
+        async fn shutdown(mut self) {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.server_task).await;
+        }
+    }
+
+    struct SharedCasMockS3 {
+        addr: std::net::SocketAddr,
+        requests: Arc<Mutex<Vec<(String, String)>>>,
+        fail_get_substr: Arc<Mutex<Option<String>>>,
+        hold_get: Arc<AtomicBool>,
+        get_seen_rx: watch::Receiver<bool>,
+        release_get_tx: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl SharedCasMockS3 {
+        async fn spawn() -> Self {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            use tokio::net::TcpListener;
+
+            let objects: Arc<Mutex<HashMap<String, Vec<u8>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+            let fail_get_substr: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let hold_get = Arc::new(AtomicBool::new(false));
+            let (get_seen_tx, get_seen_rx) = watch::channel(false);
+            let (release_get_tx, release_get_rx) = watch::channel(false);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let objects_srv = Arc::clone(&objects);
+            let requests_srv = Arc::clone(&requests);
+            let fail_get_srv = Arc::clone(&fail_get_substr);
+            let hold_get_srv = Arc::clone(&hold_get);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let objects_c = Arc::clone(&objects_srv);
+                    let requests_c = Arc::clone(&requests_srv);
+                    let fail_get_c = Arc::clone(&fail_get_srv);
+                    let hold_get_c = Arc::clone(&hold_get_srv);
+                    let get_seen_tx_c = get_seen_tx.clone();
+                    let mut release_get_rx_c = release_get_rx.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 8192];
+                        let header_end = loop {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let raw_path = parts.next().unwrap_or("");
+                        let key_path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+                        let content_length = header_str
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        requests_c
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), key_path.clone()));
+
+                        match method.as_str() {
+                            "PUT" => {
+                                while buf.len() < header_end + content_length {
+                                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    buf.extend_from_slice(&tmp[..n]);
+                                }
+                                let body = buf[header_end..header_end + content_length].to_vec();
+                                objects_c.lock().unwrap().insert(key_path, body);
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                            "HEAD" => {
+                                let len_opt =
+                                    objects_c.lock().unwrap().get(&key_path).map(Vec::len);
+                                if let Some(len) = len_opt {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let _ = sock
+                                        .write_all(
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                }
+                            }
+                            "GET" => {
+                                if hold_get_c.load(Ordering::SeqCst) {
+                                    let _ = get_seen_tx_c.send(true);
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(15),
+                                        release_get_rx_c.wait_for(|&v| v),
+                                    )
+                                    .await;
+                                }
+                                let should_fail = fail_get_c
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .is_some_and(|sub| key_path.contains(sub));
+                                if should_fail {
+                                    let _ = sock
+                                        .write_all(
+                                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                    return;
+                                }
+                                let data_opt = objects_c.lock().unwrap().get(&key_path).cloned();
+                                if let Some(data) = data_opt {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        data.len()
+                                    );
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                    let _ = sock.write_all(&data).await;
+                                } else {
+                                    let _ = sock
+                                        .write_all(
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                }
+                            }
+                            "DELETE" => {
+                                objects_c.lock().unwrap().remove(&key_path);
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                            _ => {
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            Self {
+                addr,
+                requests,
+                fail_get_substr,
+                hold_get,
+                get_seen_rx,
+                release_get_tx,
+                task,
+            }
+        }
+
+        fn apply_s3_config(&self, cfg: &mut Config) {
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{}", self.addr));
+            cfg.coordinator.s3_prefix = "cas".to_string();
+            cfg.coordinator.s3_tier_threshold_bytes = 1;
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        }
+
+        fn count_method(&self, method: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == method)
+                .count()
+        }
+    }
+
+    impl Drop for SharedCasMockS3 {
+        fn drop(&mut self) {
+            let _ = self.release_get_tx.send(true);
+            self.task.abort();
+        }
+    }
+
+    struct SharedCasSplitFixture {
+        _dir: tempfile::TempDir,
+        rlib_path: PathBuf,
+        tools_ok: crate::worker::clang::LlvmSplitTools,
+        tools_forbidden: crate::worker::clang::LlvmSplitTools,
+        split_ok_log: PathBuf,
+        forbidden_marker: PathBuf,
+    }
+
+    impl SharedCasSplitFixture {
+        fn new() -> Self {
+            use std::io::{Seek, SeekFrom, Write};
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let rlib_path = dir.path().join("libhuge.rlib");
+
+            // Build sparse 128 MiB .rlib fixture (< 64 KiB real disk blocks):
+            // member 0 = 128 MiB raw BC\xc0\xde, member 1 = 32B raw BC\xc0\xde, member 2 = 64B ELF64.
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&rlib_path)
+                    .unwrap();
+                f.write_all(b"!<arch>\n").unwrap();
+
+                let write_ar_hdr = |file: &mut std::fs::File, name: &str, len: u64| {
+                    let mut hdr = [b' '; 60];
+                    let nb = name.as_bytes();
+                    hdr[..nb.len()].copy_from_slice(nb);
+                    let len_str = format!("{len}");
+                    hdr[48..48 + len_str.len()].copy_from_slice(len_str.as_bytes());
+                    hdr[58..60].copy_from_slice(b"`\n");
+                    file.write_all(&hdr).unwrap();
+                };
+
+                let giant_len =
+                    crate::worker::rlib_unpack::LARGE_BITCODE_SPLIT_THRESHOLD_BYTES;
+                write_ar_hdr(&mut f, "giant.rcgu.o/", giant_len);
+                let giant_start = f.stream_position().unwrap();
+                f.write_all(&crate::worker::bitcode::LLVM_BITCODE_MAGIC)
+                    .unwrap();
+                let after_giant = giant_start + giant_len;
+                f.set_len(after_giant).unwrap();
+                f.seek(SeekFrom::Start(after_giant)).unwrap();
+
+                let mut small_bc = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+                small_bc.extend_from_slice(&[b'S'; 28]); // 32 bytes total
+                write_ar_hdr(&mut f, "small.rcgu.o/", small_bc.len() as u64);
+                f.write_all(&small_bc).unwrap();
+
+                let mut native_elf = vec![0u8; 64];
+                native_elf[0..4].copy_from_slice(b"\x7fELF");
+                native_elf[4] = 2;
+                native_elf[5] = 1;
+                native_elf[6] = 1;
+                native_elf[16..18].copy_from_slice(&1u16.to_le_bytes());
+                native_elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+                write_ar_hdr(&mut f, "native.o/", native_elf.len() as u64);
+                f.write_all(&native_elf).unwrap();
+                f.flush().unwrap();
+            }
+
+            let write_script = |path: &Path, body: &str| {
+                let tmp = path
+                    .parent()
+                    .unwrap()
+                    .join(format!(".tmp.{}", Uuid::new_v4()));
+                {
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp)
+                        .unwrap();
+                    f.write_all(body.as_bytes()).unwrap();
+                    f.flush().unwrap();
+                }
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::rename(&tmp, path).unwrap();
+            };
+
+            let tools_ok_dir = dir.path().join("tools_ok");
+            std::fs::create_dir_all(&tools_ok_dir).unwrap();
+            let split_ok_log = dir.path().join("split_ok.log");
+            let split_ok_bin = tools_ok_dir.join("llvm-split-22");
+            write_script(
+                &split_ok_bin,
+                &format!(
+                    r#"#!/bin/sh
+echo ran >> "{}"
+j=0; prefix=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in -j=*) j="${{1#-j=}}" ;; -o) shift; prefix="$1" ;; esac
+  shift
+done
+i=0
+while [ "$i" -lt "$j" ]; do
+  printf 'BC\300\336shared-cas-split-slice-%s' "$i" > "${{prefix}}${{i}}"
+  i=$((i + 1))
+done
+"#,
+                    split_ok_log.display()
+                ),
+            );
+            let opt_ok_bin = tools_ok_dir.join("opt-22");
+            write_script(
+                &opt_ok_bin,
+                r#"#!/bin/sh
+out=""; in=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in --thinlto-bc|-passes=*) ;; -o) shift; out="$1" ;; *) in="$1" ;; esac
+  shift
+done
+cat "$in" > "$out"
+"#,
+            );
+
+            let tools_bad_dir = dir.path().join("tools_forbidden");
+            std::fs::create_dir_all(&tools_bad_dir).unwrap();
+            let forbidden_marker = dir.path().join("forbidden_split.marker");
+            let split_bad_bin = tools_bad_dir.join("llvm-split-22");
+            write_script(
+                &split_bad_bin,
+                &format!(
+                    "#!/bin/sh\necho forbidden >> \"{}\"\nexit 1\n",
+                    forbidden_marker.display()
+                ),
+            );
+            let opt_bad_bin = tools_bad_dir.join("opt-22");
+            write_script(&opt_bad_bin, "#!/bin/sh\nexit 1\n");
+
+            Self {
+                _dir: dir,
+                rlib_path,
+                tools_ok: crate::worker::clang::LlvmSplitTools {
+                    llvm_major: 22,
+                    llvm_split_bin: split_ok_bin,
+                    opt_bin: opt_ok_bin,
+                    libllvm_path: None,
+                    fused_split_bin: None,
+                },
+                tools_forbidden: crate::worker::clang::LlvmSplitTools {
+                    llvm_major: 22,
+                    llvm_split_bin: split_bad_bin,
+                    opt_bin: opt_bad_bin,
+                    libllvm_path: None,
+                    fused_split_bin: None,
+                },
+                split_ok_log,
+                forbidden_marker,
+            }
+        }
+    }
+
+    struct SharedCasWorkerCtx {
+        _dir: tempfile::TempDir,
+        cache: Arc<crate::worker::rlib_unpack::RlibUnpackCache>,
+        cas: Arc<CasStore>,
+        cas_tmp_dir: PathBuf,
+        cas_pool: Arc<WorkerCasPool>,
+        dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+        bg_uploads: Arc<BackgroundUploadSupervisor>,
+        roots: crate::worker::rlib_unpack::HostStagePathRoots,
+        stage_dir: PathBuf,
+    }
+
+    impl SharedCasWorkerCtx {
+        fn new(ch: Channel, fixture_rlib: &Path) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cas_dir = dir.path().join("cas");
+            let cas_tmp_dir = dir.path().join("cas_tmp");
+            let job_dir = dir.path().join("job");
+            let rustc_sysroot = dir.path().join("rustc_sysroot");
+            let stage_dir = dir.path().join("dtlto_stage");
+            std::fs::create_dir_all(&cas_tmp_dir).unwrap();
+            std::fs::create_dir_all(&rustc_sysroot).unwrap();
+            for sub in ["deps", "native", "sysroot", "src", "out", "emit", "tmp", "ws_extra"] {
+                std::fs::create_dir_all(job_dir.join(sub)).unwrap();
+            }
+            let rlib_dst = job_dir.join("deps/libhuge.rlib");
+            if std::fs::hard_link(fixture_rlib, &rlib_dst).is_err() {
+                std::fs::copy(fixture_rlib, &rlib_dst).unwrap();
+            }
+
+            let cache = crate::worker::rlib_unpack::RlibUnpackCache::open(
+                &dir.path().join("unpack"),
+                512 * 1024 * 1024,
+            )
+            .unwrap();
+            let cas =
+                CasStore::open(cas_dir, crate::cas::CasKeyMode::DigestAndExec, 64 * 1024 * 1024)
+                    .unwrap();
+            let wrapped_cas = CasServiceClient::new(
+                crate::transport::wrap_unauthenticated_channel(ch.clone()),
+            )
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let cas_pool = Arc::new(WorkerCasPool::from_single(wrapped_cas));
+            let dtlto_client =
+                DtltoServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch))
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                    .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let bg_uploads =
+                Arc::new(BackgroundUploadSupervisor::new(dir.path().join("bg_stage")));
+            let roots = crate::worker::rlib_unpack::HostStagePathRoots {
+                job_dir,
+                rustc_sysroot,
+                canonical_ws_rel_dir: None,
+                real_manifest_dir_mount: None,
+                real_out_dir_mount: None,
+            };
+
+            Self {
+                _dir: dir,
+                cache,
+                cas,
+                cas_tmp_dir,
+                cas_pool,
+                dtlto_client,
+                bg_uploads,
+                roots,
+                stage_dir,
+            }
+        }
+
+        fn publisher(
+            &self,
+            job_id: &str,
+        ) -> Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher> {
+            Arc::new(SessionRlibSplitPublisher {
+                job_id: job_id.to_string(),
+                dtlto_client: self.dtlto_client.clone(),
+                cas_pool: Arc::clone(&self.cas_pool),
+                cas_tmp_dir: self.cas_tmp_dir.clone(),
+                bg_uploads: Arc::clone(&self.bg_uploads),
+                rt_handle: tokio::runtime::Handle::current(),
+            })
+        }
+
+        fn fetcher(
+            &self,
+            link_job_id: &str,
+        ) -> Arc<dyn crate::worker::rlib_unpack::RlibSplitRemoteFetcher> {
+            Arc::new(SessionRlibSplitFetcher {
+                link_job_id: link_job_id.to_string(),
+                dtlto_client: self.dtlto_client.clone(),
+                cas_pool: Arc::clone(&self.cas_pool),
+                rt_handle: tokio::runtime::Handle::current(),
+            })
+        }
+
+        async fn stage_rlib_blocking(
+            &self,
+            rlib_digest: &str,
+            tools: crate::worker::clang::LlvmSplitTools,
+            fetcher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitRemoteFetcher>>,
+            publisher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>>,
+            cancel: Arc<AtomicBool>,
+        ) -> Result<
+            crate::worker::rlib_unpack::HostStageOutcome,
+            crate::worker::rlib_unpack::UnpackRlibsError,
+        > {
+            let lld_args = vec![format!("{CANONICAL_PREFIX}/deps/libhuge.rlib")];
+            let sandbox_cwd = format!("{CANONICAL_PREFIX}/emit");
+            let stage_dir = self.stage_dir.clone();
+            let roots = self.roots.clone();
+            let input_rlib_digests = HashMap::from([(
+                format!("{CANONICAL_PREFIX}/deps/libhuge.rlib"),
+                rlib_digest.to_string(),
+            )]);
+            let cache = Arc::clone(&self.cache);
+
+            tokio::task::spawn_blocking(move || {
+                crate::worker::rlib_unpack::stage_dtlto_inputs_with_cache_and_remote(
+                    &lld_args,
+                    &sandbox_cwd,
+                    &stage_dir,
+                    crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+                    crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                    false,
+                    &roots,
+                    &input_rlib_digests,
+                    &cache,
+                    &cancel,
+                    Some(&tools),
+                    fetcher.as_ref(),
+                    publisher.as_ref(),
+                )
+            })
+            .await
+            .expect("spawn_blocking stage_dtlto_inputs_with_cache_and_remote panicked")
+        }
+    }
+
+    fn shared_cas_split_key(rlib_digest: &str) -> crate::worker::rlib_unpack::RlibUnpackCacheKey {
+        crate::worker::rlib_unpack::RlibUnpackCacheKey {
+            rlib_digest: rlib_digest.to_string(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 22,
+            split_uniquified: false,
+        }
+    }
+
+    fn shared_cas_cache_key(rlib_digest: &str) -> String {
+        crate::dtlto_validate::compute_rlib_split_cache_key(
+            crate::action_cache::LEGACY_NAMESPACE,
+            rlib_digest,
+            false,
+            22,
+            false,
+            crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_cas_split_two_worker_grpc_e2e_worker_b_skips_llvm_split() {
+        let fixture = SharedCasSplitFixture::new();
+        let coord = SharedCasTestCoord::spawn(|_| {}).await;
+        let rlib_digest = coord.stage_placeholder_rlib_blob("grpc-e2e");
+        let key = shared_cas_split_key(&rlib_digest);
+        let cache_key = shared_cas_cache_key(&rlib_digest);
+
+        let worker_a = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let compile_job_id = "compile-grpc-e2e".to_string();
+        coord
+            .state
+            .record_rlib_split_publish_grant(&compile_job_id, &rlib_digest, None, "");
+
+        let prewarmer_a =
+            crate::worker::rlib_unpack::ProactiveRlibPrewarmer::new(Arc::clone(&worker_a.cache));
+        let (_, dummy_cas_pin) = worker_a
+            .cas
+            .put_bytes_and_pin(None, false, b"pin-placeholder", Duration::ZERO)
+            .unwrap();
+        assert!(
+            prewarmer_a.try_enqueue(crate::worker::rlib_unpack::ProactiveRlibUnpackJob {
+                rlib_path: fixture.rlib_path.clone(),
+                key: key.clone(),
+                max_rlib_extract_bytes: crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                split_tools: Some(fixture.tools_ok.clone()),
+                split_publisher: Some(worker_a.publisher(&compile_job_id)),
+                _cas_pin: dummy_cas_pin,
+            })
+        );
+
+        let remote_manifest = coord
+            .wait_for_split_manifest(&cache_key, Duration::from_secs(10))
+            .await;
+        assert_eq!(remote_manifest.members.len(), 1);
+        assert_eq!(
+            remote_manifest.members[0].slices.len(),
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS
+        );
+        assert!(
+            worker_a
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+        );
+        prewarmer_a.shutdown();
+
+        let (link_job_id, _wb_tx, _wb_rx, _link_stream) = coord
+            .register_dtlto_leader_and_start_link_job("worker-b-grpc", 200.0, &rlib_digest)
+            .await;
+        let worker_b = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = worker_b
+            .stage_rlib_blocking(
+                &rlib_digest,
+                fixture.tools_forbidden.clone(),
+                Some(worker_b.fetcher(&link_job_id)),
+                None,
+                cancel,
+            )
+            .await
+            .expect("Worker B must stage from remote split cache without invoking llvm-split");
+
+        assert!(
+            !fixture.forbidden_marker.exists(),
+            "Worker B must NEVER invoke llvm-split on a shared-CAS hit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fixture.split_ok_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcome.outcome.staged_bitcode_count,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS + 1
+        );
+        assert_eq!(outcome.outcome.staged_native_count, 1);
+
+        let (_dir_a, manifest_a, pin_a) = worker_a.cache.get_and_pin(&key).unwrap().unwrap();
+        let (_dir_b, manifest_b, pin_b) = worker_b.cache.get_and_pin(&key).unwrap().unwrap();
+        assert_eq!(manifest_b.split_members, manifest_a.split_members);
+        let member_key = |m: &crate::worker::rlib_unpack::CachedRlibMember| match m {
+            crate::worker::rlib_unpack::CachedRlibMember::Bitcode {
+                file_name,
+                digest,
+                size_bytes,
+            } => (true, file_name.clone(), digest.clone(), *size_bytes),
+            crate::worker::rlib_unpack::CachedRlibMember::Native {
+                file_name,
+                digest,
+                size_bytes,
+            } => (false, file_name.clone(), digest.clone(), *size_bytes),
+        };
+        let members_a: Vec<_> = manifest_a.members.iter().map(member_key).collect();
+        let members_b: Vec<_> = manifest_b.members.iter().map(member_key).collect();
+        assert_eq!(members_b, members_a);
+
+        drop(outcome);
+        drop(pin_a);
+        drop(pin_b);
+        worker_a.bg_uploads.shutdown().await;
+        worker_b.bg_uploads.shutdown().await;
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_cas_split_two_worker_s3_presigned_and_grpc_fallback_e2e() {
+        let fixture = SharedCasSplitFixture::new();
+        let mock_s3 = SharedCasMockS3::spawn().await;
+        let coord = SharedCasTestCoord::spawn(|cfg| mock_s3.apply_s3_config(cfg)).await;
+        let rlib_digest = coord.stage_placeholder_rlib_blob("s3-e2e");
+        let key = shared_cas_split_key(&rlib_digest);
+        let cache_key = shared_cas_cache_key(&rlib_digest);
+
+        let worker_a = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let compile_job_id = "compile-s3-e2e".to_string();
+        coord
+            .state
+            .record_rlib_split_publish_grant(&compile_job_id, &rlib_digest, None, "");
+
+        let prewarmer_a =
+            crate::worker::rlib_unpack::ProactiveRlibPrewarmer::new(Arc::clone(&worker_a.cache));
+        let (_, dummy_cas_pin) = worker_a
+            .cas
+            .put_bytes_and_pin(None, false, b"pin-placeholder", Duration::ZERO)
+            .unwrap();
+        assert!(
+            prewarmer_a.try_enqueue(crate::worker::rlib_unpack::ProactiveRlibUnpackJob {
+                rlib_path: fixture.rlib_path.clone(),
+                key: key.clone(),
+                max_rlib_extract_bytes: crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                split_tools: Some(fixture.tools_ok.clone()),
+                split_publisher: Some(worker_a.publisher(&compile_job_id)),
+                _cas_pin: dummy_cas_pin,
+            })
+        );
+
+        let _ = coord
+            .wait_for_split_manifest(&cache_key, Duration::from_secs(10))
+            .await;
+        assert!(
+            worker_a
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+        );
+        prewarmer_a.shutdown();
+        assert_eq!(
+            mock_s3.count_method("PUT"),
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            mock_s3.count_method("HEAD"),
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS
+        );
+
+        // Worker B fetches all 8 slices via S3 presigned GET with zero llvm-split calls.
+        let (link_job_id_b, _wb_tx, _wb_rx, _link_stream_b) = coord
+            .register_dtlto_leader_and_start_link_job("worker-b-s3", 200.0, &rlib_digest)
+            .await;
+        let worker_b = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let outcome_b = worker_b
+            .stage_rlib_blocking(
+                &rlib_digest,
+                fixture.tools_forbidden.clone(),
+                Some(worker_b.fetcher(&link_job_id_b)),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Worker B must fetch via S3 presigned GET without llvm-split");
+        assert!(!fixture.forbidden_marker.exists());
+        assert_eq!(
+            mock_s3.count_method("GET"),
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            outcome_b.outcome.staged_bitcode_count,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS + 1
+        );
+        assert_eq!(outcome_b.outcome.staged_native_count, 1);
+
+        // Inject HTTP 500 on one slice in mock S3 AND upload that slice to Coordinator local CAS.
+        // Worker C must fall back cleanly to gRPC DownloadBlob for that slice and still skip llvm-split.
+        let (dir_a, manifest_a, pin_a) = worker_a.cache.get_and_pin(&key).unwrap().unwrap();
+        let failing_slice = &manifest_a.split_members[0].slices[0];
+        let failing_bytes = std::fs::read(dir_a.join(&failing_slice.file_name)).unwrap();
+        coord
+            .state
+            .cas
+            .put_bytes(None, false, &failing_bytes, Duration::from_secs(60))
+            .unwrap();
+        *mock_s3.fail_get_substr.lock().unwrap() = Some(failing_slice.digest.clone());
+        drop(pin_a);
+
+        let (link_job_id_c, _wc_tx, _wc_rx, _link_stream_c) = coord
+            .register_dtlto_leader_and_start_link_job("worker-c-fallback", 400.0, &rlib_digest)
+            .await;
+        let worker_c = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let outcome_c = worker_c
+            .stage_rlib_blocking(
+                &rlib_digest,
+                fixture.tools_forbidden.clone(),
+                Some(worker_c.fetcher(&link_job_id_c)),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Worker C must fall back to gRPC DownloadBlob when S3 GET returns 500");
+
+        assert!(!fixture.forbidden_marker.exists());
+        assert_eq!(
+            outcome_c.outcome.staged_bitcode_count,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS + 1
+        );
+        assert_eq!(outcome_c.outcome.staged_native_count, 1);
+        assert_eq!(
+            mock_s3.count_method("GET"),
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS * 2
+        );
+
+        drop(outcome_b);
+        drop(outcome_c);
+        worker_a.bg_uploads.shutdown().await;
+        worker_b.bg_uploads.shutdown().await;
+        worker_c.bg_uploads.shutdown().await;
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_cas_split_fail_open_and_link_miss_publish_e2e() {
+        let fixture = SharedCasSplitFixture::new();
+        let coord = SharedCasTestCoord::spawn(|_| {}).await;
+        let rlib_digest = coord.stage_placeholder_rlib_blob("link-miss-e2e");
+        let cache_key = shared_cas_cache_key(&rlib_digest);
+
+        let (link_job_id_b, _wb_tx, _wb_rx, _link_stream_b) = coord
+            .register_dtlto_leader_and_start_link_job("worker-b-miss", 200.0, &rlib_digest)
+            .await;
+        let worker_b = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+
+        // Hold foreground link guard so DeferredPauseGate pauses background link-miss publish.
+        let fg_guard = worker_b.bg_uploads.acquire_foreground_link_guard();
+        let outcome_b = worker_b
+            .stage_rlib_blocking(
+                &rlib_digest,
+                fixture.tools_ok.clone(),
+                Some(worker_b.fetcher(&link_job_id_b)),
+                Some(worker_b.publisher(&link_job_id_b)),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Worker B must fail open to local split on remote miss");
+
+        assert_eq!(
+            std::fs::read_to_string(&fixture.split_ok_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcome_b.outcome.staged_bitcode_count,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS + 1
+        );
+        assert_eq!(outcome_b.outcome.staged_native_count, 1);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_rlib_split_manifest(crate::action_cache::LEGACY_NAMESPACE, &cache_key)
+                .unwrap()
+                .is_none(),
+            "rlib_split_cache must stay empty while DeferredPauseGate foreground guard is held"
+        );
+        assert!(
+            !worker_b
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_millis(50))
+                .await,
+            "background link-miss publish must remain paused while foreground link guard is held"
+        );
+
+        drop(fg_guard);
+        let _ = coord
+            .wait_for_split_manifest(&cache_key, Duration::from_secs(10))
+            .await;
+        assert!(
+            worker_b
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+        );
+
+        // Worker C hits Worker B's published split with zero llvm-split invocations.
+        let (link_job_id_c, _wc_tx, _wc_rx, _link_stream_c) = coord
+            .register_dtlto_leader_and_start_link_job("worker-c-hit", 400.0, &rlib_digest)
+            .await;
+        let worker_c = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let outcome_c = worker_c
+            .stage_rlib_blocking(
+                &rlib_digest,
+                fixture.tools_forbidden.clone(),
+                Some(worker_c.fetcher(&link_job_id_c)),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Worker C must hit Worker B's link-miss published split");
+
+        assert!(!fixture.forbidden_marker.exists());
+        assert_eq!(
+            outcome_c.outcome.staged_bitcode_count,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS + 1
+        );
+        assert_eq!(outcome_c.outcome.staged_native_count, 1);
+
+        drop(outcome_b);
+        drop(outcome_c);
+        worker_b.bg_uploads.shutdown().await;
+        worker_c.bg_uploads.shutdown().await;
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_cas_split_publisher_grant_race_retry_succeeds() {
+        let fixture = SharedCasSplitFixture::new();
+        let coord = SharedCasTestCoord::spawn(|_| {}).await;
+        let rlib_digest = coord.stage_placeholder_rlib_blob("grant-race");
+        let key = shared_cas_split_key(&rlib_digest);
+        let cache_key = shared_cas_cache_key(&rlib_digest);
+
+        let worker_a = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let cache_c = Arc::clone(&worker_a.cache);
+        let rlib_path_c = fixture.rlib_path.clone();
+        let key_c = key.clone();
+        let tools_c = fixture.tools_ok.clone();
+        let (entry_dir, manifest, pin, cache_hit) = tokio::task::spawn_blocking(move || {
+            let cancel = AtomicBool::new(false);
+            cache_c.get_or_unpack_and_pin_with_split(
+                &rlib_path_c,
+                &key_c,
+                crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                Some(&tools_c),
+                &cancel,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!cache_hit);
+
+        let compile_job_id = "compile-grant-race".to_string();
+        let publisher = worker_a.publisher(&compile_job_id);
+        publisher.publish_split(key, entry_dir, manifest, pin);
+
+        // Grant is recorded 25ms AFTER publish_split started; attempt 0 sees "no valid publish grant"
+        // and the backoff retry succeeds.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        coord
+            .state
+            .record_rlib_split_publish_grant(&compile_job_id, &rlib_digest, None, "");
+
+        assert!(
+            worker_a
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+        );
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_rlib_split_manifest(crate::action_cache::LEGACY_NAMESPACE, &cache_key)
+                .unwrap()
+                .is_some(),
+            "grant-race retry must populate rlib_split_cache"
+        );
+
+        worker_a.bg_uploads.shutdown().await;
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_cas_split_fetcher_cancel_aborts_in_flight_download() {
+        let fixture = SharedCasSplitFixture::new();
+        let mut mock_s3 = SharedCasMockS3::spawn().await;
+        let coord = SharedCasTestCoord::spawn(|cfg| mock_s3.apply_s3_config(cfg)).await;
+        let rlib_digest = coord.stage_placeholder_rlib_blob("cancel-e2e");
+        let key = shared_cas_split_key(&rlib_digest);
+        let cache_key = shared_cas_cache_key(&rlib_digest);
+
+        let worker_a = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let compile_job_id = "compile-cancel-e2e".to_string();
+        coord
+            .state
+            .record_rlib_split_publish_grant(&compile_job_id, &rlib_digest, None, "");
+
+        let prewarmer_a =
+            crate::worker::rlib_unpack::ProactiveRlibPrewarmer::new(Arc::clone(&worker_a.cache));
+        let (_, dummy_cas_pin) = worker_a
+            .cas
+            .put_bytes_and_pin(None, false, b"pin-placeholder", Duration::ZERO)
+            .unwrap();
+        assert!(
+            prewarmer_a.try_enqueue(crate::worker::rlib_unpack::ProactiveRlibUnpackJob {
+                rlib_path: fixture.rlib_path.clone(),
+                key,
+                max_rlib_extract_bytes: crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                split_tools: Some(fixture.tools_ok.clone()),
+                split_publisher: Some(worker_a.publisher(&compile_job_id)),
+                _cas_pin: dummy_cas_pin,
+            })
+        );
+        let _ = coord
+            .wait_for_split_manifest(&cache_key, Duration::from_secs(10))
+            .await;
+        assert!(
+            worker_a
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+        );
+        prewarmer_a.shutdown();
+
+        // Hold S3 GET open so Worker B blocks in-flight inside download_split_slices.
+        mock_s3.hold_get.store(true, Ordering::SeqCst);
+        let (link_job_id_b, _wb_tx, _wb_rx, _link_stream_b) = coord
+            .register_dtlto_leader_and_start_link_job("worker-b-cancel", 200.0, &rlib_digest)
+            .await;
+        let worker_b = Arc::new(SharedCasWorkerCtx::new(
+            coord.channel.clone(),
+            &fixture.rlib_path,
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let worker_b_c = Arc::clone(&worker_b);
+        let fetcher_b = worker_b.fetcher(&link_job_id_b);
+        let tools_forbidden = fixture.tools_forbidden.clone();
+        let rlib_digest_c = rlib_digest.clone();
+        let cancel_c = Arc::clone(&cancel);
+        let stage_task = tokio::spawn(async move {
+            worker_b_c
+                .stage_rlib_blocking(&rlib_digest_c, tools_forbidden, Some(fetcher_b), None, cancel_c)
+                .await
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            mock_s3.get_seen_rx.wait_for(|&seen| seen),
+        )
+        .await
+        .expect("mock S3 did not receive GET in time")
+        .unwrap();
+
+        let cancel_started = Instant::now();
+        cancel.store(true, Ordering::Release);
+
+        let res = tokio::time::timeout(Duration::from_secs(2), stage_task)
+            .await
+            .expect("stage_dtlto_inputs_with_cache_and_remote did not abort within 2s on cancel")
+            .unwrap();
+        assert!(cancel_started.elapsed() < Duration::from_secs(2));
+        match res {
+            Err(crate::worker::rlib_unpack::UnpackRlibsError::Fallback(msg)) => {
+                assert!(
+                    msg.contains("cancelled"),
+                    "expected cancellation fallback message, got: {msg}"
+                );
+            }
+            other => panic!("expected cancelled Fallback error, got {other:?}"),
+        }
+        assert!(!fixture.forbidden_marker.exists());
+
+        let _ = mock_s3.release_get_tx.send(true);
+        worker_a.bg_uploads.shutdown().await;
+        worker_b.bg_uploads.shutdown().await;
+        coord.shutdown().await;
     }
 }

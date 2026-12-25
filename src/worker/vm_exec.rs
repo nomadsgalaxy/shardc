@@ -1,22 +1,26 @@
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::cas::{CasBlobKey, CasStore, PinGuard};
 use crate::client::sysroot::{
     SysrootFlavor, parse_sysroot_metadata_bytes, validate_sysroot_flavor_matches_target,
 };
 use crate::guest_proto::{
-    GuestRustDriver, RunBitcodeCguJobRequest, RunClangJobRequest, RunRustcJobRequest,
+    GuestRustDriver, RunBitcodeCguJobRequest, RunClangJobRequest, RunDtltoBackendJobRequest,
+    RunRustcJobRequest,
 };
 use crate::proto::{BitcodeShardSpec, EnvVar, GlibcVersion, InputFile, InputKind, LinkMode};
 use crate::tree_bundle::{MAX_TREE_BUNDLE_EXTRACT_BYTES, TreeEntryKind, decode_tree_bundle};
-use crate::worker::bwrap::ClangCompileOutcome;
+use crate::worker::bwrap::{BwrapDtltoError, BwrapDtltoOutput, ClangCompileOutcome};
 use crate::worker::executor::{
     ExecutionOutcome, OutputUploader, PipelinedMetadataEmit, SlotControlMsg,
 };
-use crate::worker::guest_client::{HostGuestSlotBridge, RunRustcGuestHooks, StageInputsError};
+use crate::worker::guest_client::{
+    HostGuestDtltoBridge, HostGuestSlotBridge, RunRustcGuestHooks, StageInputsError,
+};
 use crate::worker::guest_verify::{
     GuestProtocolViolation, HostRustcVerifySpec, VerifiedBitcodeObject,
 };
@@ -26,6 +30,7 @@ use crate::worker::vmm_launcher_proto::VmCgroupStatus;
 struct KvmSlotBridgeState {
     active: bool,
     held_slots: u32,
+    epoch: u64,
 }
 
 /// Bridges guest jobserver slot releases and `rust-lld` link-time boost requests to both the
@@ -34,6 +39,8 @@ pub struct KvmSlotBridge {
     lease: Arc<VmJobLease>,
     slot_control_tx: mpsc::UnboundedSender<SlotControlMsg>,
     state: Mutex<KvmSlotBridgeState>,
+    transition_lock: tokio::sync::Mutex<()>,
+    closed_tx: watch::Sender<bool>,
 }
 
 impl KvmSlotBridge {
@@ -42,28 +49,34 @@ impl KvmSlotBridge {
         slot_control_tx: mpsc::UnboundedSender<SlotControlMsg>,
     ) -> Arc<Self> {
         let held_slots = lease.current_cpu_slots();
+        let (closed_tx, _closed_rx) = watch::channel(false);
         Arc::new(Self {
             lease,
             slot_control_tx,
             state: Mutex::new(KvmSlotBridgeState {
                 active: true,
                 held_slots,
+                epoch: 0,
             }),
+            transition_lock: tokio::sync::Mutex::new(()),
+            closed_tx,
         })
     }
 
-    /// Marks the bridge inactive so any late detached slot callbacks become no-ops.
-    /// Must be called before `lease.finish().await`.
+    /// Marks the bridge inactive so any late detached slot callbacks become no-ops and unblocks
+    /// any pending slot control RPCs immediately. Must be called before `lease.finish().await`.
     pub fn close(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.active = false;
+        let _ = self.closed_tx.send(true);
     }
 }
 
 #[async_trait::async_trait]
 impl HostGuestSlotBridge for KvmSlotBridge {
     async fn on_slots_released(&self, _job_id: &str, released_slots: u32) {
-        let actual = {
+        let _transition = self.transition_lock.lock().await;
+        let (actual, expected_epoch) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.active || released_slots == 0 {
                 return;
@@ -73,13 +86,21 @@ impl HostGuestSlotBridge for KvmSlotBridge {
                 return;
             }
             st.held_slots -= actual;
-            actual
+            (actual, st.epoch)
         };
+        let same_epoch = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active && st.epoch == expected_epoch
+        };
+        if !same_epoch {
+            return;
+        }
         self.lease.release_cpu_slots(actual).await;
         let _ = self.slot_control_tx.send(SlotControlMsg::Release(actual));
     }
 
     async fn request_link_boost(&self, _job_id: &str, desired_extra_slots: u32) -> u32 {
+        let _transition = self.transition_lock.lock().await;
         {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.active || desired_extra_slots == 0 {
@@ -94,7 +115,7 @@ impl HostGuestSlotBridge for KvmSlotBridge {
             return 0;
         }
 
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
         if self
             .slot_control_tx
             .send(SlotControlMsg::RequestBoost {
@@ -106,9 +127,22 @@ impl HostGuestSlotBridge for KvmSlotBridge {
             return 0;
         }
 
-        let granted = match reply_rx.await {
-            Ok(g) if g > 0 => g,
-            _ => return 0,
+        let mut closed_rx = self.closed_tx.subscribe();
+        let granted = tokio::select! {
+            biased;
+            _ = closed_rx.wait_for(|&c| c) => {
+                reply_rx.close();
+                if let Ok(g) = reply_rx.try_recv()
+                    && g > 0
+                {
+                    let _ = self.slot_control_tx.send(SlotControlMsg::Release(g));
+                }
+                return 0;
+            }
+            res = &mut reply_rx => match res {
+                Ok(g) if g > 0 => g,
+                _ => return 0,
+            }
         };
 
         {
@@ -140,6 +174,143 @@ impl HostGuestSlotBridge for KvmSlotBridge {
         }
 
         granted
+    }
+
+    async fn on_park_dtlto(&self, _job_id: &str) -> bool {
+        let _transition = self.transition_lock.lock().await;
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.active {
+                return false;
+            }
+        }
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        if self
+            .slot_control_tx
+            .send(SlotControlMsg::ParkDtlto { reply_tx })
+            .is_err()
+        {
+            return false;
+        }
+        let mut closed_rx = self.closed_tx.subscribe();
+        let parked_ok = tokio::select! {
+            biased;
+            _ = closed_rx.wait_for(|&c| c) => {
+                reply_rx.close();
+                let _ = reply_rx.try_recv();
+                return false;
+            }
+            res = &mut reply_rx => matches!(res, Ok(true)),
+        };
+        if !parked_ok {
+            return false;
+        }
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.active {
+                return false;
+            }
+        }
+        self.lease.park_cpu_slots().await;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active {
+            st.held_slots = 0;
+            st.epoch = st.epoch.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn on_resume_dtlto(&self, _job_id: &str, desired_extra_slots: u32) -> u32 {
+        let _transition = self.transition_lock.lock().await;
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.active {
+                return 0;
+            }
+        }
+        let desired_extra = desired_extra_slots.min(self.lease.vm_vcpus().saturating_sub(1));
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        if self
+            .slot_control_tx
+            .send(SlotControlMsg::ResumeDtlto {
+                desired_extra,
+                reply_tx,
+            })
+            .is_err()
+        {
+            return 0;
+        }
+        let mut closed_rx = self.closed_tx.subscribe();
+        let granted = tokio::select! {
+            biased;
+            _ = closed_rx.wait_for(|&c| c) => {
+                reply_rx.close();
+                if let Ok(g) = reply_rx.try_recv()
+                    && g > 0
+                {
+                    let _ = self.slot_control_tx.send(SlotControlMsg::Release(g));
+                }
+                return 0;
+            }
+            res = &mut reply_rx => match res {
+                Ok(g) if g > 0 => g,
+                _ => return 0,
+            }
+        };
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.active {
+                let _ = self.slot_control_tx.send(SlotControlMsg::Release(granted));
+                return 0;
+            }
+        }
+        let vm_granted = self.lease.resume_cpu_slots(granted).await;
+        if vm_granted == 0 {
+            let active = self.state.lock().unwrap_or_else(|e| e.into_inner()).active;
+            if active {
+                // Re-park via SlotControlMsg::ParkDtlto so resident_permit and Coordinator
+                // state are released cleanly instead of leaking via Release(granted).
+                let (park_tx, mut park_rx) = oneshot::channel();
+                if self
+                    .slot_control_tx
+                    .send(SlotControlMsg::ParkDtlto { reply_tx: park_tx })
+                    .is_ok()
+                {
+                    let mut closed_rx = self.closed_tx.subscribe();
+                    tokio::select! {
+                        biased;
+                        _ = closed_rx.wait_for(|&c| c) => {
+                            park_rx.close();
+                            let _ = park_rx.try_recv();
+                        }
+                        _ = &mut park_rx => {}
+                    }
+                }
+            }
+            return 0;
+        }
+        if vm_granted < granted {
+            let _ = self
+                .slot_control_tx
+                .send(SlotControlMsg::Release(granted - vm_granted));
+        }
+        let still_active = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active {
+                st.held_slots = vm_granted;
+                st.epoch = st.epoch.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if !still_active {
+            self.lease.park_cpu_slots().await;
+            return 0;
+        }
+        vm_granted
     }
 }
 
@@ -201,7 +372,7 @@ fn read_client_sysroot_metadata_bytes(
             .read_bytes(&CasBlobKey::new(&entry.digest, entry.is_executable))
             .map_err(|e| {
                 format!(
-                    "failed reading Darwin sysroot/metadata.json blob {} from host CAS: {e}",
+                    "failed reading split sysroot/metadata.json blob {} from host CAS: {e}",
                     entry.digest
                 )
             });
@@ -285,6 +456,10 @@ pub struct KvmRustcJobParams {
     pub slot_control_tx: Option<mpsc::UnboundedSender<SlotControlMsg>>,
     pub timeout: Duration,
     pub real_ws_manifest_root: String,
+    pub thinlto_mode: i32,
+    pub dtlto_enabled: bool,
+    pub dtlto_llvm_major: u32,
+    pub dtlto_bridge: Option<Arc<dyn HostGuestDtltoBridge>>,
 }
 
 pub struct KvmClangJobParams {
@@ -472,6 +647,9 @@ pub async fn execute_rustc_job_in_vm(
         bitcode_shard_spec: params.bitcode_shard_spec,
         min_memory_bytes: params.min_memory_bytes,
         real_ws_manifest_root: params.real_ws_manifest_root,
+        thinlto_mode: params.thinlto_mode,
+        dtlto_enabled: params.dtlto_enabled,
+        dtlto_llvm_major: params.dtlto_llvm_major,
     };
 
     let bridge = params
@@ -488,6 +666,7 @@ pub async fn execute_rustc_job_in_vm(
         slot_bridge: bridge
             .as_ref()
             .map(|b| Arc::clone(b) as Arc<dyn HostGuestSlotBridge>),
+        dtlto_bridge: params.dtlto_bridge,
     };
 
     let res = lease
@@ -646,6 +825,135 @@ pub async fn execute_bitcode_cgu_in_vm(
                 &v,
                 cgroup,
             ))
+        }
+    }
+}
+
+pub struct KvmDtltoBackendJobParams {
+    pub task: crate::proto::ThinLtoBackendTask,
+    pub tenant_id: String,
+    pub host_cas: Arc<CasStore>,
+    pub input_pins: Vec<PinGuard>,
+    pub timeout: Duration,
+}
+
+pub async fn execute_dtlto_backend_in_vm(
+    pool: &Arc<MicroVmPool>,
+    mut params: KvmDtltoBackendJobParams,
+    cancel: oneshot::Receiver<()>,
+) -> Result<BwrapDtltoOutput, BwrapDtltoError> {
+    let mut cancel_opt = Some(cancel);
+    let lease = tokio::select! {
+        biased;
+        _ = wait_cancel(&mut cancel_opt) => {
+            drop(std::mem::take(&mut params.input_pins));
+            return Err(BwrapDtltoError::Cancelled);
+        }
+        res = pool.acquire_lease(&params.tenant_id, None, 1) => match res {
+            Ok(lease) => lease,
+            Err(e) => {
+                drop(std::mem::take(&mut params.input_pins));
+                return Err(BwrapDtltoError::Failed(
+                    e.context("failed acquiring microVM lease for DTLTO backend"),
+                ));
+            }
+        }
+    };
+
+    let mut unique_digests = BTreeSet::new();
+    unique_digests.insert(params.task.primary_bc_digest.clone());
+    unique_digests.insert(params.task.index_bc_digest.clone());
+    for imp in &params.task.imports {
+        unique_digests.insert(imp.digest.clone());
+    }
+    let manifest: Vec<InputFile> = unique_digests
+        .into_iter()
+        .map(|digest| InputFile {
+            canonical_path: String::new(),
+            digest,
+            is_executable: false,
+            kind: InputKind::Regular as i32,
+            symlink_target: String::new(),
+        })
+        .collect();
+
+    let data_client = lease.data_client();
+    let stage_res = tokio::select! {
+        biased;
+        _ = wait_cancel(&mut cancel_opt) => {
+            drop(std::mem::take(&mut params.input_pins));
+            lease.finish().await;
+            return Err(BwrapDtltoError::Cancelled);
+        }
+        res = data_client.stage_missing_inputs(&manifest, &params.host_cas, params.timeout) => res,
+    };
+    drop(std::mem::take(&mut params.input_pins));
+
+    match stage_res {
+        Ok(_stats) => {}
+        Err(StageInputsError::HostCas(e)) => {
+            lease.finish().await;
+            return Err(BwrapDtltoError::Failed(
+                e.context("host CAS staging error for DTLTO backend"),
+            ));
+        }
+        Err(StageInputsError::Guest(v)) => {
+            let cgroup = lease.mark_tainted_and_probe_oom().await;
+            lease.finish().await;
+            let oom_killed = cgroup.as_ref().is_some_and(|st| st.oom_killed);
+            let msg = format_guest_violation("DTLTO input staging", &v, cgroup);
+            if oom_killed {
+                return Err(BwrapDtltoError::OomKilled {
+                    limit_bytes: 0,
+                    stderr: msg,
+                });
+            }
+            return Err(BwrapDtltoError::Failed(anyhow::anyhow!("{msg}")));
+        }
+    }
+
+    let req = RunDtltoBackendJobRequest {
+        task_id: params.task.task_id,
+        batch_id: params.task.batch_id,
+        parent_job_id: params.task.parent_job_id,
+        llvm_major: params.task.llvm_major,
+        target_triple: params.task.target_triple,
+        common_backend_args: params.task.common_backend_args,
+        primary_bc_name: params.task.primary_bc_name,
+        primary_bc_digest: params.task.primary_bc_digest,
+        index_bc_name: params.task.index_bc_name,
+        index_bc_digest: params.task.index_bc_digest,
+        imports: params.task.imports,
+        min_memory_bytes: params.task.min_memory_bytes,
+        timeout_secs: params.timeout.as_secs().max(1),
+    };
+
+    let res = data_client
+        .run_dtlto_backend_job(
+            req,
+            params.timeout,
+            cancel_opt.unwrap_or_else(|| oneshot::channel().1),
+        )
+        .await;
+
+    match res {
+        Ok(outcome) => {
+            lease.finish().await;
+            outcome
+        }
+        Err(violation) => {
+            let cgroup = lease.mark_tainted_and_probe_oom().await;
+            lease.finish().await;
+            let oom_killed = cgroup.as_ref().is_some_and(|st| st.oom_killed);
+            let msg = format_guest_violation("DTLTO backend execution", &violation, cgroup);
+            if oom_killed {
+                Err(BwrapDtltoError::OomKilled {
+                    limit_bytes: 0,
+                    stderr: msg,
+                })
+            } else {
+                Err(BwrapDtltoError::Failed(anyhow::anyhow!("{msg}")))
+            }
         }
     }
 }
@@ -821,6 +1129,12 @@ mod tests {
                     supports_darwin_lld: false,
                     supports_real_ws_manifest: false,
                     supports_self_contained_linking: false,
+                    supports_msvc_lld: false,
+                    supports_ws_extra_files: false,
+                    dtlto_clang_backends: Vec::new(),
+                    supports_dtlto_leader: false,
+                    supports_dtlto_peer: false,
+                    supports_dtlto_split_debuginfo: false,
                 },
                 vcpu_count: 4,
                 mem_size_mib: 2048,
@@ -1037,6 +1351,8 @@ mod tests {
             arch: None,
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let linux_meta_bytes = serde_json::to_vec(&linux_meta).unwrap();
         let mut entries = vec![TreeEntry {
@@ -1120,6 +1436,8 @@ mod tests {
             arch: Some("arm64".to_string()),
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let darwin_meta_bytes = serde_json::to_vec(&darwin_meta).unwrap();
         let darwin_digest = cas
@@ -1148,6 +1466,52 @@ mod tests {
         assert!(darwin_spec.client_sysroot_glibc.is_none());
         assert!(darwin_spec.expects_darwin_dsym);
         assert!(!darwin_spec.enforce_os_dt_needed);
+
+        // 4. WindowsMsvc split sysroot/metadata.json.
+        let msvc_meta = SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::WindowsMsvc,
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some("10.0.26100.0".to_string()),
+            min_macos_version: None,
+            arch: Some("x64".to_string()),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+            msvc_version: Some("14.42.34433".to_string()),
+            sdk_lib_dirs: vec!["sdk/msvc/lib/x64".to_string()],
+        };
+        let msvc_meta_bytes = serde_json::to_vec(&msvc_meta).unwrap();
+        let msvc_digest = cas
+            .put_bytes(None, false, &msvc_meta_bytes, Duration::from_secs(60))
+            .unwrap();
+        let msvc_manifest = vec![InputFile {
+            canonical_path: "sysroot/metadata.json".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: msvc_digest,
+            symlink_target: String::new(),
+        }];
+        let msvc_spec = build_host_rustc_verify_spec_from_cas(
+            LinkMode::ClientVirtualSysroot,
+            "x86_64-pc-windows-msvc",
+            &[
+                "-Csplit-debuginfo=packed".to_string(),
+                "-Cdebuginfo=2".to_string(),
+            ],
+            &msvc_manifest,
+            &cas,
+            None,
+        )
+        .unwrap();
+        assert_eq!(msvc_spec.link_mode, LinkMode::ClientVirtualSysroot);
+        assert_eq!(msvc_spec.target_triple, "x86_64-pc-windows-msvc");
+        assert!(msvc_spec.client_sysroot_glibc.is_none());
+        assert!(!msvc_spec.expects_darwin_dsym);
+        assert!(!msvc_spec.enforce_os_dt_needed);
 
         // Missing sysroot metadata in manifest -> Err.
         assert!(
@@ -1278,6 +1642,10 @@ mod tests {
                 slot_control_tx: None,
                 timeout: Duration::from_secs(5),
                 real_ws_manifest_root: String::new(),
+                thinlto_mode: 0,
+                dtlto_enabled: false,
+                dtlto_llvm_major: 0,
+                dtlto_bridge: None,
             },
             cancel_rx,
         )
@@ -1317,6 +1685,10 @@ mod tests {
                 slot_control_tx: None,
                 timeout: Duration::from_secs(5),
                 real_ws_manifest_root: String::new(),
+                thinlto_mode: 0,
+                dtlto_enabled: false,
+                dtlto_llvm_major: 0,
+                dtlto_bridge: None,
             },
             rx_r,
         )
@@ -1344,6 +1716,7 @@ mod tests {
                     session_id: String::new(),
                     local_idle_slots: 0,
                     prefer_remote_queue: false,
+                    msvc_compat_version: String::new(),
                 },
                 preprocessed_bytes: Vec::new(),
                 max_object_bytes: 1024,
@@ -1384,5 +1757,72 @@ mod tests {
         .unwrap_err();
         assert!(err_b.contains("cancelled"));
         assert_eq!(pool.stats_snapshot().total_restores, 0);
+    }
+
+    #[tokio::test]
+    async fn kvm_slot_bridge_close_unblocks_pending_calls_and_reparks_on_zero_vm_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (pool, backend) = make_test_pool(tmp.path(), 4);
+
+        // 1. close() unblocks an in-flight on_resume_dtlto immediately and drops reply_rx so
+        //    reply_tx.is_closed() becomes true without hanging.
+        let lease = pool.acquire_lease("tenant-a", None, 2).await.unwrap();
+        assert_eq!(lease.park_cpu_slots().await, 2);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let bridge = KvmSlotBridge::new(Arc::clone(&lease), tx);
+
+        let bridge_c = Arc::clone(&bridge);
+        let resume_task = tokio::spawn(async move { bridge_c.on_resume_dtlto("job-1", 2).await });
+
+        let reply_tx = match tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("must receive ResumeDtlto")
+        {
+            Some(SlotControlMsg::ResumeDtlto { reply_tx, .. }) => reply_tx,
+            other => panic!("expected ResumeDtlto, got {other:?}"),
+        };
+
+        bridge.close();
+        let resumed = tokio::time::timeout(Duration::from_secs(1), resume_task)
+            .await
+            .expect("close() must unblock on_resume_dtlto immediately")
+            .unwrap();
+        assert_eq!(resumed, 0);
+        assert!(
+            reply_tx.is_closed(),
+            "closing KvmSlotBridge must drop reply_rx so reply_tx.closed() fires"
+        );
+        lease.finish().await;
+
+        // 2. When vm_granted == 0 (e.g. sync_vm_cpu_max fails while resuming), on_resume_dtlto
+        //    re-parks via SlotControlMsg::ParkDtlto instead of sending Release(granted).
+        let lease2 = pool.acquire_lease("tenant-b", None, 2).await.unwrap();
+        let vm2 = backend.vm_by_id(lease2.vm_id());
+        assert_eq!(lease2.park_cpu_slots().await, 2);
+        vm2.set_fail_cpu_max(true);
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let bridge2 = KvmSlotBridge::new(Arc::clone(&lease2), tx2);
+        let handler2 = tokio::spawn(async move {
+            match rx2.recv().await {
+                Some(SlotControlMsg::ResumeDtlto { reply_tx, .. }) => {
+                    let _ = reply_tx.send(3);
+                }
+                other => panic!("expected ResumeDtlto, got {other:?}"),
+            }
+            match rx2.recv().await {
+                Some(SlotControlMsg::ParkDtlto { reply_tx }) => {
+                    let _ = reply_tx.send(true);
+                }
+                other => panic!("expected ParkDtlto re-park on vm_granted==0, got {other:?}"),
+            }
+        });
+
+        let resumed2 = bridge2.on_resume_dtlto("job-2", 2).await;
+        assert_eq!(resumed2, 0);
+        handler2.await.unwrap();
+        bridge2.close();
+        lease2.finish().await;
+        pool.shutdown_all().await;
     }
 }

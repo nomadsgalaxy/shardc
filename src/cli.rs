@@ -1,7 +1,15 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+
+pub const CARGO_LOCATE_BIN_NAME: &str = "shardc-cargo-locate";
+pub const GUEST_INIT_BIN_NAME: &str = "shardc-guest-init";
+pub const LOCAL_DTLTO_CC_BIN_NAME: &str = "shardc-local-dtlto-cc";
+pub const LOCAL_DTLTO_LD_BIN_NAME: &str = "ld.lld";
+pub const INTERNAL_BITCODE_COMPILE_SUBCOMMAND: &str = "__internal-bitcode-compile";
+pub const INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND: &str = "__internal-dtlto-distributor";
+pub const INTERNAL_GUEST_INIT_SUBCOMMAND: &str = "__internal-guest-init";
+pub const INTERNAL_GUEST_WORKER_SUBCOMMAND: &str = "__internal-guest-worker";
 
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -26,6 +34,15 @@ pub enum Invocation {
     InternalBitcodeCompile {
         args: Vec<String>,
     },
+    InternalDtltoDistributor {
+        args: Vec<String>,
+    },
+    LocalDtltoCc {
+        args: Vec<String>,
+    },
+    LocalDtltoLd {
+        args: Vec<String>,
+    },
     GuestInit {
         args: Vec<String>,
     },
@@ -34,6 +51,7 @@ pub enum Invocation {
     },
     CcWrapper {
         is_cxx: bool,
+        is_msvc: bool,
         args: Vec<String>,
     },
     CargoShim {
@@ -46,12 +64,29 @@ pub enum Invocation {
 pub struct Cli {
     #[arg(long, global = false)]
     pub config: Option<PathBuf>,
+    #[arg(long, global = false, conflicts_with = "config")]
+    pub no_config: bool,
     #[arg(long, global = false)]
     pub no_cache: bool,
     #[arg(long, global = false, conflicts_with = "no_thin_target")]
     pub thin_target: bool,
     #[arg(long, global = false, conflicts_with = "thin_target")]
     pub no_thin_target: bool,
+    /// Control which crates emit ThinLTO bitcode (`workspace-libs` = workspace libraries + allowlisted crates only [default], `full-libs` = all third-party + workspace libs keep ThinLTO bitcode while `bin` crates with `-C linker-plugin-lto` compile native `.o` and link via DTLTO, `full` = all crates including `bin` CGUs, `workspace` = workspace + allowlisted crates only, `allowlist` = allowlisted crates only).
+    #[arg(long, value_enum, global = false)]
+    pub thinlto_scope: Option<crate::config::ThinLtoScope>,
+    /// Control where the ThinLTO DTLTO leader runs (`remote` = remote worker, `local` = local Linux workstation, `auto` = local when eligible).
+    #[arg(long, value_enum, global = false)]
+    pub thinlto_leader: Option<crate::config::ThinLtoLeaderMode>,
+    /// Additional crate name to keep ThinLTO enabled on when `--thinlto-scope` is `workspace`, `workspace-libs`, or `allowlist` (repeatable or comma-separated).
+    #[arg(long = "thinlto-crate", global = false)]
+    pub thinlto_crates: Vec<String>,
+    /// Override `-C codegen-units=N` on ThinLTO-enabled `lib`/`rlib` crates (`auto` = lift explicit `<32` to `32` [default], `off`/`0`/`none` = disable, `2..=256` = force floor `N` even when absent).
+    #[arg(long, global = false, value_name = "N|auto|off")]
+    pub thinlto_codegen_units: Option<crate::config::ThinLtoCodegenUnits>,
+    /// Control transparent Linux `-C split-debuginfo=unpacked` activation on debuginfo builds (`auto` = enabled unless `--thinlto-leader local|auto` link, `unpacked` = force, `off` = disable).
+    #[arg(long, value_enum, global = false)]
+    pub split_debuginfo: Option<crate::config::SplitDebuginfoMode>,
     #[arg(long, global = false)]
     pub tls_ca_cert: Option<PathBuf>,
     #[arg(long, global = false)]
@@ -696,78 +731,99 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "help",
 ];
 
-fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+fn extract_argv_basename(arg: &str) -> Option<&str> {
+    arg.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
 }
 
 pub fn parse_invocation(
     raw_args: &[String],
     wrapper_mode_env: bool,
 ) -> Result<Invocation, clap::Error> {
+    if raw_args.get(1).map(String::as_str) == Some(INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND) {
+        return Ok(Invocation::InternalDtltoDistributor {
+            args: raw_args[2..].to_vec(),
+        });
+    }
     let argv0_name = raw_args
         .first()
-        .and_then(|a| Path::new(a).file_name())
-        .and_then(|n| n.to_str());
-    if argv0_name == Some("shardc-rustdoc") {
+        .and_then(|a| extract_argv_basename(a))
+        .map(|n| crate::platform::strip_exe_suffix(n).to_ascii_lowercase());
+    if argv0_name.as_deref() == Some("shardc-rustdoc") {
         return Ok(Invocation::Rustdoc {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some("shardc-lld-driver") {
+    if argv0_name.as_deref() == Some("shardc-lld-driver") {
         return Ok(Invocation::LldDriver {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some(crate::doctest::DOCTEST_CAPTURE_BIN_NAME) {
+    if argv0_name.as_deref() == Some(LOCAL_DTLTO_CC_BIN_NAME) {
+        return Ok(Invocation::LocalDtltoCc {
+            args: raw_args[1..].to_vec(),
+        });
+    }
+    if argv0_name.as_deref() == Some(LOCAL_DTLTO_LD_BIN_NAME) {
+        return Ok(Invocation::LocalDtltoLd {
+            args: raw_args[1..].to_vec(),
+        });
+    }
+    if argv0_name.as_deref() == Some(crate::doctest::DOCTEST_CAPTURE_BIN_NAME) {
         return Ok(Invocation::DoctestCapture {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some(crate::worker::cargo_locate::CARGO_LOCATE_BIN_NAME) {
+    if argv0_name.as_deref() == Some(CARGO_LOCATE_BIN_NAME) {
         return Ok(Invocation::CargoLocate {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some(crate::guest::GUEST_INIT_BIN_NAME) {
+    if argv0_name.as_deref() == Some(GUEST_INIT_BIN_NAME) {
         return Ok(Invocation::GuestInit {
             args: raw_args[1..].to_vec(),
         });
     }
-    if matches!(argv0_name, Some("shardc-cc" | "cc")) {
+    if matches!(argv0_name.as_deref(), Some("shardc-cc" | "cc")) {
         return Ok(Invocation::CcWrapper {
             is_cxx: false,
+            is_msvc: false,
             args: raw_args[1..].to_vec(),
         });
     }
-    if matches!(argv0_name, Some("shardc-cxx" | "c++")) {
+    if matches!(argv0_name.as_deref(), Some("shardc-cxx" | "c++")) {
         return Ok(Invocation::CcWrapper {
             is_cxx: true,
+            is_msvc: false,
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some("cargo") {
+    if matches!(argv0_name.as_deref(), Some("cl" | "clang-cl")) {
+        return Ok(Invocation::CcWrapper {
+            is_cxx: false,
+            is_msvc: true,
+            args: raw_args[1..].to_vec(),
+        });
+    }
+    if argv0_name.as_deref() == Some("cargo") {
         return Ok(Invocation::CargoShim {
             args: raw_args[1..].to_vec(),
         });
     }
 
-    if raw_args.get(1).map(String::as_str)
-        == Some(crate::worker::bitcode::INTERNAL_BITCODE_COMPILE_SUBCOMMAND)
-    {
+    if raw_args.get(1).map(String::as_str) == Some(INTERNAL_BITCODE_COMPILE_SUBCOMMAND) {
         return Ok(Invocation::InternalBitcodeCompile {
             args: raw_args[2..].to_vec(),
         });
     }
-    if raw_args.get(1).map(String::as_str) == Some(crate::guest::INTERNAL_GUEST_INIT_SUBCOMMAND) {
+    if raw_args.get(1).map(String::as_str) == Some(INTERNAL_GUEST_INIT_SUBCOMMAND) {
         return Ok(Invocation::GuestInit {
             args: raw_args[2..].to_vec(),
         });
     }
-    if raw_args.get(1).map(String::as_str)
-        == Some(crate::guest::INTERNAL_GUEST_WORKER_SUBCOMMAND)
-    {
+    if raw_args.get(1).map(String::as_str) == Some(INTERNAL_GUEST_WORKER_SUBCOMMAND) {
         return Ok(Invocation::InternalGuestWorker {
             args: raw_args[2..].to_vec(),
         });
@@ -784,11 +840,10 @@ pub fn parse_invocation(
         let arg1 = &raw_args[1];
         if !arg1.starts_with('-') && !KNOWN_SUBCOMMANDS.contains(&arg1.as_str()) {
             let p = Path::new(arg1);
-            let is_known_driver = matches!(
-                p.file_name().and_then(|n| n.to_str()),
-                Some("rustc" | "clippy-driver" | "miri")
-            );
-            if is_known_driver || is_executable_file(p) {
+            let is_known_driver = extract_argv_basename(arg1)
+                .map(|n| crate::platform::strip_exe_suffix(n).to_ascii_lowercase())
+                .is_some_and(|n| matches!(n.as_str(), "rustc" | "clippy-driver" | "miri"));
+            if is_known_driver || crate::platform::is_executable_file(p) {
                 return Ok(Invocation::Wrapper {
                     rustc_path: p.to_path_buf(),
                     args: raw_args[2..].to_vec(),
@@ -828,6 +883,9 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -852,6 +910,9 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -867,9 +928,7 @@ mod tests {
             let mut f = std::fs::File::create(&exe).unwrap();
             writeln!(f, "#!/bin/sh\nexit 0").unwrap();
         }
-        let mut perms = std::fs::metadata(&exe).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&exe, perms).unwrap();
+        crate::platform::set_unix_mode(&exe, 0o755).unwrap();
 
         let exe_str = exe.to_string_lossy().to_string();
         let inv3 = parse_invocation(
@@ -888,6 +947,9 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -935,6 +997,9 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -959,6 +1024,9 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -978,6 +1046,9 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -999,6 +1070,9 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1041,6 +1115,9 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1281,6 +1358,9 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1311,6 +1391,9 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1471,11 +1554,44 @@ mod tests {
             )
             .unwrap();
             match inv {
-                Invocation::CcWrapper { is_cxx, args } => {
+                Invocation::CcWrapper {
+                    is_cxx,
+                    is_msvc,
+                    args,
+                } => {
                     assert_eq!(is_cxx, expected_cxx, "argv0={argv0}");
+                    assert!(!is_msvc, "argv0={argv0}");
                     assert_eq!(args, vec!["-c", "foo.c", "-o", "foo.o"]);
                 }
                 other => panic!("expected Invocation::CcWrapper for {argv0}, got {other:?}"),
+            }
+        }
+
+        for argv0 in [
+            "cl",
+            "cl.exe",
+            "CL.EXE",
+            r"C:\shardc\bin\cc-wrap\cl.exe",
+            "clang-cl",
+            "clang-cl.exe",
+            r"C:\shardc\bin\cc-wrap\clang-cl.exe",
+        ] {
+            let inv = parse_invocation(
+                &args(&[argv0, "/nologo", "/c", "foo.c", "/Fo:foo.obj"]),
+                false,
+            )
+            .unwrap();
+            match inv {
+                Invocation::CcWrapper {
+                    is_cxx,
+                    is_msvc,
+                    args,
+                } => {
+                    assert!(!is_cxx, "argv0={argv0}");
+                    assert!(is_msvc, "argv0={argv0}");
+                    assert_eq!(args, vec!["/nologo", "/c", "foo.c", "/Fo:foo.obj"]);
+                }
+                other => panic!("expected MSVC CcWrapper for {argv0}, got {other:?}"),
             }
         }
     }
@@ -3426,6 +3542,374 @@ mod tests {
                 );
             }
             other => panic!("expected Invocation::CargoLocate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_no_config_flag_and_rejects_conflict_with_config() {
+        let inv = parse_invocation(&args(&["shardc", "--no-config", "status"]), false).unwrap();
+        match inv {
+            Invocation::Command(cli) => {
+                assert!(cli.no_config);
+                assert_eq!(cli.config, None);
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let err = parse_invocation(
+            &args(&["shardc", "--no-config", "--config", "/tmp/a.toml", "status"]),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn parse_invocation_handles_windows_exe_argv0_and_driver_names() {
+        let inv_cargo = parse_invocation(
+            &args(&[r"C:\Users\u\.shardc\shims\CARGO.EXE", "build", "--release"]),
+            false,
+        )
+        .unwrap();
+        match inv_cargo {
+            Invocation::CargoShim { args } => {
+                assert_eq!(args, vec!["build", "--release"]);
+            }
+            other => panic!("expected CargoShim, got {other:?}"),
+        }
+
+        let inv_rustc = parse_invocation(
+            &args(&["shardc.exe", r"C:\rust\bin\rustc.exe", "--version"]),
+            false,
+        )
+        .unwrap();
+        match inv_rustc {
+            Invocation::Wrapper { rustc_path, args } => {
+                assert_eq!(rustc_path, PathBuf::from(r"C:\rust\bin\rustc.exe"));
+                assert_eq!(args, vec!["--version"]);
+            }
+            other => panic!("expected Wrapper, got {other:?}"),
+        }
+
+        let inv_rustdoc =
+            parse_invocation(&args(&[r"C:\shardc\bin\shardc-rustdoc.exe", "--version"]), false)
+                .unwrap();
+        match inv_rustdoc {
+            Invocation::Rustdoc { args } => {
+                assert_eq!(args, vec!["--version"]);
+            }
+            other => panic!("expected Rustdoc, got {other:?}"),
+        }
+
+        let inv_cc =
+            parse_invocation(&args(&[r"C:\shardc\bin\cc-wrap\shardc-cc.exe", "-c", "a.c"]), false)
+                .unwrap();
+        match inv_cc {
+            Invocation::CcWrapper {
+                is_cxx,
+                is_msvc,
+                args,
+            } => {
+                assert!(!is_cxx);
+                assert!(!is_msvc);
+                assert_eq!(args, vec!["-c", "a.c"]);
+            }
+            other => panic!("expected CcWrapper, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn internal_dtlto_distributor_takes_precedence_over_lld_driver_argv0() {
+        let inv_lld_argv0 = parse_invocation(
+            &args(&[
+                "shardc-lld-driver",
+                INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND,
+                "foo.json",
+            ]),
+            true,
+        )
+        .unwrap();
+        match inv_lld_argv0 {
+            Invocation::InternalDtltoDistributor { args } => {
+                assert_eq!(args, vec!["foo.json"]);
+            }
+            other => panic!("expected InternalDtltoDistributor, got {other:?}"),
+        }
+
+        let inv_canonical_argv0 = parse_invocation(
+            &args(&[
+                "/__shardc__/bin/shardc",
+                INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND,
+                "foo.json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv_canonical_argv0 {
+            Invocation::InternalDtltoDistributor { args } => {
+                assert_eq!(args, vec!["foo.json"]);
+            }
+            other => panic!("expected InternalDtltoDistributor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_thinlto_scope_and_crates_before_cargo_preserving_passthrough() {
+        let inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "--thinlto-scope",
+                "workspace",
+                "--thinlto-crate",
+                "arrow-arith",
+                "--thinlto-crate",
+                "tonic,hyper",
+                "cargo",
+                "build",
+                "--release",
+                "--help",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => {
+                assert_eq!(
+                    cli.thinlto_scope,
+                    Some(crate::config::ThinLtoScope::Workspace)
+                );
+                assert_eq!(
+                    cli.thinlto_crates,
+                    vec!["arrow-arith".to_string(), "tonic,hyper".to_string()]
+                );
+                match cli.command {
+                    Command::Cargo { args } => {
+                        assert_eq!(args, vec!["build", "--release", "--help"]);
+                    }
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        for (flag, expected_scope) in [
+            ("full-libs", crate::config::ThinLtoScope::FullLibs),
+            ("full_libs", crate::config::ThinLtoScope::FullLibs),
+            ("full", crate::config::ThinLtoScope::Full),
+            ("workspace-libs", crate::config::ThinLtoScope::WorkspaceLibs),
+            ("workspace_libs", crate::config::ThinLtoScope::WorkspaceLibs),
+            ("allowlist", crate::config::ThinLtoScope::Allowlist),
+        ] {
+            let inv = parse_invocation(
+                &args(&[
+                    "shardc",
+                    "--thinlto-scope",
+                    flag,
+                    "cargo",
+                    "build",
+                    "--release",
+                ]),
+                false,
+            )
+            .unwrap();
+            match inv {
+                Invocation::Command(cli) => {
+                    assert_eq!(cli.thinlto_scope, Some(expected_scope));
+                    match cli.command {
+                        Command::Cargo { args } => {
+                            assert_eq!(args, vec!["build", "--release"]);
+                        }
+                        other => panic!("expected Command::Cargo, got {other:?}"),
+                    }
+                }
+                other => panic!("expected Invocation::Command, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cli_parses_thinlto_leader_before_cargo_preserving_passthrough() {
+        let inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "--thinlto-leader",
+                "auto",
+                "cargo",
+                "build",
+                "--",
+                "--release",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => {
+                assert_eq!(
+                    cli.thinlto_leader,
+                    Some(crate::config::ThinLtoLeaderMode::Auto)
+                );
+                match cli.command {
+                    Command::Cargo { args } => {
+                        assert_eq!(args, vec!["build", "--", "--release"]);
+                    }
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_thinlto_codegen_units_and_rejects_out_of_range() {
+        for (raw, expected) in [
+            ("auto", crate::config::ThinLtoCodegenUnits::Auto),
+            ("off", crate::config::ThinLtoCodegenUnits::Off),
+            ("none", crate::config::ThinLtoCodegenUnits::Off),
+            ("0", crate::config::ThinLtoCodegenUnits::Off),
+            ("64", crate::config::ThinLtoCodegenUnits::Fixed(64)),
+        ] {
+            let inv = parse_invocation(
+                &args(&[
+                    "shardc",
+                    "--thinlto-codegen-units",
+                    raw,
+                    "cargo",
+                    "build",
+                    "--release",
+                ]),
+                false,
+            )
+            .unwrap();
+            match inv {
+                Invocation::Command(cli) => {
+                    assert_eq!(cli.thinlto_codegen_units, Some(expected));
+                    match cli.command {
+                        Command::Cargo { args } => {
+                            assert_eq!(args, vec!["build", "--release"]);
+                        }
+                        other => panic!("expected Command::Cargo, got {other:?}"),
+                    }
+                }
+                other => panic!("expected Invocation::Command, got {other:?}"),
+            }
+        }
+
+        for bad in ["1", "257", "bogus"] {
+            assert!(
+                parse_invocation(
+                    &args(&[
+                        "shardc",
+                        "--thinlto-codegen-units",
+                        bad,
+                        "cargo",
+                        "build",
+                        "--release",
+                    ]),
+                    false,
+                )
+                .is_err(),
+                "expected --thinlto-codegen-units {bad} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_invocation_recognizes_local_dtlto_cc_and_ld_shims() {
+        let inv_cc = parse_invocation(
+            &args(&[
+                "/tmp/s-dtlto/shim/shardc-local-dtlto-cc",
+                "-m64",
+                "main.o",
+                "-o",
+                "app",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv_cc {
+            Invocation::LocalDtltoCc { args } => {
+                assert_eq!(args, vec!["-m64", "main.o", "-o", "app"]);
+            }
+            other => panic!("expected LocalDtltoCc, got {other:?}"),
+        }
+
+        let inv_ld = parse_invocation(
+            &args(&["/tmp/s-dtlto/shim/ld.lld", "-flavor", "gnu", "main.o"]),
+            true,
+        )
+        .unwrap();
+        match inv_ld {
+            Invocation::LocalDtltoLd { args } => {
+                assert_eq!(args, vec!["-flavor", "gnu", "main.o"]);
+            }
+            other => panic!("expected LocalDtltoLd, got {other:?}"),
+        }
+
+        // `__internal-dtlto-distributor` subcommand still takes precedence over `ld.lld` argv[0].
+        let inv_dist = parse_invocation(
+            &args(&[
+                "/tmp/s-dtlto/shim/ld.lld",
+                INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND,
+                "dist-file.json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv_dist {
+            Invocation::InternalDtltoDistributor { args } => {
+                assert_eq!(args, vec!["dist-file.json"]);
+            }
+            other => panic!("expected InternalDtltoDistributor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_split_debuginfo_before_cargo_preserving_passthrough() {
+        let inv_default =
+            parse_invocation(&args(&["shardc", "cargo", "build"]), false).unwrap();
+        match inv_default {
+            Invocation::Command(cli) => {
+                assert_eq!(cli.split_debuginfo, None);
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let inv_off = parse_invocation(
+            &args(&["shardc", "--split-debuginfo=off", "cargo", "build"]),
+            false,
+        )
+        .unwrap();
+        match inv_off {
+            Invocation::Command(cli) => {
+                assert_eq!(
+                    cli.split_debuginfo,
+                    Some(crate::config::SplitDebuginfoMode::Off)
+                );
+                match cli.command {
+                    Command::Cargo { args } => assert_eq!(args, vec!["build"]),
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let inv_unpacked = parse_invocation(
+            &args(&["shardc", "--split-debuginfo", "unpacked", "cargo", "build"]),
+            false,
+        )
+        .unwrap();
+        match inv_unpacked {
+            Invocation::Command(cli) => {
+                assert_eq!(
+                    cli.split_debuginfo,
+                    Some(crate::config::SplitDebuginfoMode::Unpacked)
+                );
+                match cli.command {
+                    Command::Cargo { args } => assert_eq!(args, vec!["build"]),
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
         }
     }
 }

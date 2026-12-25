@@ -1,15 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use tempfile::NamedTempFile;
-use tokio::net::UnixStream;
 use walkdir::WalkDir;
 
 use crate::client::cache::{DepFileInfo, inspect_dep_file_uncached};
@@ -22,7 +21,8 @@ use crate::client::daemon::{
 use crate::client::shadow::ShadowFileLock;
 use crate::config::Config;
 use crate::stub::{
-    MAX_EXEC_STUB_BYTES, StubArtifactKind, StubMetadata, read_exec_stub_file, read_stub_file,
+    MAX_EXEC_STUB_BYTES, MAX_PE_EXEC_STUB_BYTES, StubArtifactKind, StubMetadata,
+    read_exec_stub_file, read_stub_file,
 };
 
 /// Distinguishes the local compiler/driver invocation being prepared for hydration.
@@ -668,7 +668,7 @@ impl LocalInvocationOverlay {
                         .set_times(std::fs::FileTimes::new().set_modified(mtime))?;
                 }
                 tmp.as_file().set_permissions(meta.permissions())?;
-                tmp.persist(&d_path).map_err(|e| e.error)?;
+                tmp.into_temp_path().persist(&d_path).map_err(|e| e.error)?;
             }
         }
 
@@ -720,7 +720,7 @@ enum OverlayRebuildOutcome {
 }
 
 fn local_invocation_kind_for_rustc_path(rustc_path: &Path) -> LocalInvocationKind {
-    if rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver") {
+    if crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver") {
         LocalInvocationKind::ClippyDriver
     } else {
         LocalInvocationKind::Rustc
@@ -885,9 +885,7 @@ pub(crate) fn shadow_taint_lock_key(record: &ShadowTaintRecord, path_fallback: &
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
+    crate::platform::exit_code_from_status(&status)
 }
 
 fn is_two_arg_local_flag(arg: &str) -> bool {
@@ -1477,7 +1475,10 @@ pub async fn plan_local_hydration(
                                 dag_store.load_rmeta_pair(&entry.digest).ok().flatten();
                             (rmeta_pair, None, entry.filename.clone())
                         }
-                        ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => {
+                        ArtifactKind::So
+                        | ArtifactKind::Dylib
+                        | ArtifactKind::Dll
+                        | ArtifactKind::Other => {
                             (None, None, entry.filename.clone())
                         }
                     }
@@ -1801,6 +1802,7 @@ fn atomic_copy_preserving_mtime(src: &Path, dest: &Path) -> anyhow::Result<()> {
     let mut src_file = std::fs::File::open(src)?;
     let mut tmp = NamedTempFile::new_in(dest_parent)?;
     std::io::copy(&mut src_file, &mut tmp)?;
+    drop(src_file);
     tmp.as_file_mut().flush()?;
     #[cfg(unix)]
     tmp.as_file()
@@ -1809,7 +1811,12 @@ fn atomic_copy_preserving_mtime(src: &Path, dest: &Path) -> anyhow::Result<()> {
         tmp.as_file()
             .set_times(std::fs::FileTimes::new().set_modified(mt))?;
     }
-    tmp.persist(dest).map_err(|e| e.error)?;
+    tmp.into_temp_path().persist(dest).map_err(|e| {
+        anyhow::Error::new(e.error).context(format!(
+            "failed to persist copied artifact to {}",
+            dest.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -2491,8 +2498,12 @@ async fn rebuild_shadow_tainted_closure_for_parsed(
                 false,
             );
             let mut cmd = tokio::process::Command::new(&program);
-            cmd.args(&staged_args)
-                .current_dir(&node.record.cwd)
+            let _driver_args_guard = crate::client::wrap_common::apply_local_driver_args(
+                &mut cmd,
+                &program,
+                &staged_args,
+            )?;
+            cmd.current_dir(&node.record.cwd)
                 .env_clear()
                 .envs(&env_map)
                 .env_remove("SHARDC_AUTH_TOKEN")
@@ -2505,7 +2516,9 @@ async fn rebuild_shadow_tainted_closure_for_parsed(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            if let Some(ref p) = permit {
+            if let Some(ref p) = permit
+                && !p.fifo_path().as_os_str().is_empty()
+            {
                 cmd.env(
                     "CARGO_MAKEFLAGS",
                     format!("--jobserver-auth=fifo:{}", p.fifo_path().display()),
@@ -2519,8 +2532,7 @@ async fn rebuild_shadow_tainted_closure_for_parsed(
                     node.record.crate_name
                 )
             })?;
-            #[cfg(unix)]
-            if output.status.signal().is_some() {
+            if crate::platform::exit_status_signal_killed(&output.status) {
                 any_signal_killed = true;
             }
             if !output.status.success() {
@@ -2718,14 +2730,25 @@ fn compact_args_if_oversized(
     scratch_dir: &Path,
     rsp_filename: &str,
 ) -> anyhow::Result<Vec<String>> {
+    #[cfg(windows)]
+    const MAX_INLINE_ARG_BYTES: usize = 16 * 1024;
+    #[cfg(not(windows))]
     const MAX_INLINE_ARG_BYTES: usize = 64 * 1024;
     let start_idx = invocation_parse_start_idx(kind, &rewritten_args);
     let tail = &rewritten_args[start_idx..];
-    let total_bytes: usize = tail.iter().map(String::len).sum();
-    if total_bytes > MAX_INLINE_ARG_BYTES && !tail.iter().any(|s| s.contains('\n') || s.contains('\r'))
+    let total_bytes: usize = tail.iter().map(|s| s.len() + 3).sum();
+    if total_bytes <= MAX_INLINE_ARG_BYTES {
+        return Ok(rewritten_args);
+    }
+
+    if kind != LocalInvocationKind::ClippyDriver
+        && !tail
+            .iter()
+            .any(|s| s.is_empty() || s.starts_with('@') || s.contains('\n') || s.contains('\r'))
     {
         let rsp_path = scratch_dir.join(rsp_filename);
-        let mut contents = String::with_capacity(total_bytes + tail.len());
+        let raw_bytes: usize = tail.iter().map(|s| s.len() + 1).sum();
+        let mut contents = String::with_capacity(raw_bytes);
         for arg in tail {
             contents.push_str(arg);
             contents.push('\n');
@@ -2734,10 +2757,74 @@ fn compact_args_if_oversized(
         let mut compacted = Vec::with_capacity(start_idx + 1);
         compacted.extend(rewritten_args[..start_idx].iter().cloned());
         compacted.push(format!("@{}", rsp_path.display()));
-        Ok(compacted)
-    } else {
-        Ok(rewritten_args)
+        return Ok(compacted);
     }
+
+    // Chunked compaction: preserves `clippy-driver` raw-argv control flags (which
+    // `clippy-driver` inspects before `rustc_driver` expands `@rsp`), plus any
+    // nested `@rsp`, empty, or multiline arguments inline in exact order.
+    let is_clippy = kind == LocalInvocationKind::ClippyDriver;
+    let mut compacted = Vec::with_capacity(start_idx + 8);
+    compacted.extend(rewritten_args[..start_idx].iter().cloned());
+    let mut chunk: Vec<&str> = Vec::new();
+    let mut chunk_idx: usize = 0;
+
+    let flush_chunk = |chunk: &mut Vec<&str>,
+                       compacted: &mut Vec<String>,
+                       chunk_idx: &mut usize|
+     -> anyhow::Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk_est: usize = chunk.iter().map(|s| s.len() + 3).sum();
+        if chunk_est <= 256 {
+            for item in chunk.drain(..) {
+                compacted.push(item.to_string());
+            }
+            return Ok(());
+        }
+        let fname = if *chunk_idx == 0 {
+            rsp_filename.to_string()
+        } else {
+            format!("{}.{rsp_filename}", *chunk_idx)
+        };
+        *chunk_idx += 1;
+        let rsp_path = scratch_dir.join(fname);
+        let raw_bytes: usize = chunk.iter().map(|s| s.len() + 1).sum();
+        let mut contents = String::with_capacity(raw_bytes);
+        for item in chunk.drain(..) {
+            contents.push_str(item);
+            contents.push('\n');
+        }
+        std::fs::write(&rsp_path, contents)?;
+        compacted.push(format!("@{}", rsp_path.display()));
+        Ok(())
+    };
+
+    let mut i = start_idx;
+    while i < rewritten_args.len() {
+        let arg = rewritten_args[i].as_str();
+        if is_clippy {
+            let arity = crate::client::wrap_common::clippy_driver_inline_flag_arity(arg);
+            if arity > 0 {
+                flush_chunk(&mut chunk, &mut compacted, &mut chunk_idx)?;
+                let take = arity.min(rewritten_args.len() - i);
+                compacted.extend(rewritten_args[i..i + take].iter().cloned());
+                i += take;
+                continue;
+            }
+        }
+        if arg.is_empty() || arg.starts_with('@') || arg.contains('\n') || arg.contains('\r') {
+            flush_chunk(&mut chunk, &mut compacted, &mut chunk_idx)?;
+            compacted.push(rewritten_args[i].clone());
+            i += 1;
+            continue;
+        }
+        chunk.push(arg);
+        i += 1;
+    }
+    flush_chunk(&mut chunk, &mut compacted, &mut chunk_idx)?;
+    Ok(compacted)
 }
 
 fn rewrite_extern_value(
@@ -3064,8 +3151,12 @@ async fn rebuild_shadow_tainted_closure_isolated(
                 false,
             );
             let mut cmd = tokio::process::Command::new(&program);
-            cmd.args(&final_args)
-                .current_dir(&node.record.cwd)
+            let _driver_args_guard = crate::client::wrap_common::apply_local_driver_args(
+                &mut cmd,
+                &program,
+                &final_args,
+            )?;
+            cmd.current_dir(&node.record.cwd)
                 .env_clear()
                 .envs(&env_map)
                 .env_remove("SHARDC_AUTH_TOKEN")
@@ -3078,7 +3169,9 @@ async fn rebuild_shadow_tainted_closure_isolated(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            if let Some(ref p) = permit {
+            if let Some(ref p) = permit
+                && !p.fifo_path().as_os_str().is_empty()
+            {
                 cmd.env(
                     "CARGO_MAKEFLAGS",
                     format!("--jobserver-auth=fifo:{}", p.fifo_path().display()),
@@ -3092,8 +3185,7 @@ async fn rebuild_shadow_tainted_closure_isolated(
                     node.record.crate_name
                 )
             })?;
-            #[cfg(unix)]
-            if output.status.signal().is_some() {
+            if crate::platform::exit_status_signal_killed(&output.status) {
                 any_signal_killed = true;
             }
             if !output.status.success() {
@@ -3172,11 +3264,12 @@ async fn rebuild_shadow_tainted_closure_isolated(
                         let mut src_file = std::fs::File::open(&dest)?;
                         let mut tmp = NamedTempFile::new_in(alias_overlay_dir)?;
                         std::io::copy(&mut src_file, &mut tmp)?;
+                        drop(src_file);
                         tmp.as_file_mut().flush()?;
                         #[cfg(unix)]
                         tmp.as_file()
                             .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-                        tmp.persist(&alias_dest).map_err(|e| e.error)?;
+                        tmp.into_temp_path().persist(&alias_dest).map_err(|e| e.error)?;
                     }
                 }
             }
@@ -3278,11 +3371,40 @@ fn symlink_non_stub_entries(
             continue;
         }
         let link_path = overlay_dir.join(&fname);
+        #[cfg(unix)]
         if let Err(e) = std::os::unix::fs::symlink(&entry_path, &link_path) {
             if e.kind() == std::io::ErrorKind::NotFound {
                 continue;
             }
             return Err(e.into());
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = match std::fs::metadata(&entry_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            if meta.is_file() {
+                if let Err(e) = std::fs::hard_link(&entry_path, &link_path) {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        continue;
+                    }
+                    if crate::platform::is_hardlink_fallback_error(&e) {
+                        if let Err(copy_err) = std::fs::copy(&entry_path, &link_path) {
+                            if copy_err.kind() == std::io::ErrorKind::NotFound {
+                                continue;
+                            }
+                            return Err(copy_err.into());
+                        }
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -3367,14 +3489,7 @@ fn place_cas_blob_into_overlay(
 
     match std::fs::hard_link(cas_path, ov_file) {
         Ok(()) => Ok(()),
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(
-                    libc::EXDEV | libc::EMLINK | libc::EPERM | libc::EACCES | libc::EOPNOTSUPP
-                )
-            ) =>
-        {
+        Err(err) if crate::platform::is_hardlink_fallback_error(&err) => {
             crate::client::materialize::reflink_or_copy_to_dest_atomic(
                 cas_path,
                 ov_file,
@@ -3839,7 +3954,7 @@ pub fn format_missing_stubs_error(missing: &[(String, PathBuf)]) -> String {
 
 async fn connect_running_daemon(config: &Config) -> Option<DaemonClient> {
     let sock = config.resolved_daemon_socket().ok()?;
-    if UnixStream::connect(&sock).await.is_ok() {
+    if crate::client::ipc::IpcStream::connect(&sock).await.is_ok() {
         Some(DaemonClient::for_socket(sock))
     } else {
         None
@@ -3847,9 +3962,7 @@ async fn connect_running_daemon(config: &Config) -> Option<DaemonClient> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+    crate::platform::is_executable_file(path)
 }
 
 fn resolve_real_rustdoc_with_env(
@@ -3859,11 +3972,13 @@ fn resolve_real_rustdoc_with_env(
     path_env: Option<&OsStr>,
     self_exe: &Path,
 ) -> PathBuf {
-    let wrapper_symlink = config.client_bin_dir().join("shardc-rustdoc");
+    let wrapper_symlink = config
+        .client_bin_dir()
+        .join(crate::platform::exe_name("shardc-rustdoc"));
 
     if let Some(raw_val) = real_rustdoc_env.filter(|s| !s.is_empty()) {
         let raw_str = raw_val.to_string_lossy();
-        let candidate = if raw_str.contains('/') {
+        let candidate = if raw_str.contains('/') || raw_str.contains('\\') {
             lexical_normalize(&cwd.join(Path::new(raw_val)))
         } else {
             PathBuf::from(raw_val)
@@ -3884,7 +3999,7 @@ fn resolve_real_rustdoc_with_env(
             } else {
                 dir
             };
-            let candidate = lexical_normalize(&base.join("rustdoc"));
+            let candidate = lexical_normalize(&base.join(crate::platform::exe_name("rustdoc")));
             if is_executable_file(&candidate)
                 && !is_rustdoc_wrapper_path(&candidate, &wrapper_symlink, self_exe)
                 && !crate::client::cargo_cmd::is_competing_wrapper_path(&candidate)
@@ -3894,7 +4009,7 @@ fn resolve_real_rustdoc_with_env(
         }
     }
 
-    PathBuf::from("rustdoc")
+    PathBuf::from(crate::platform::exe_name("rustdoc"))
 }
 
 pub(crate) fn resolve_real_rustdoc(config: &Config, cwd: &Path) -> PathBuf {
@@ -4011,8 +4126,13 @@ pub(crate) async fn run_local_rustdoc_with_hydration(
         .as_ref()
         .map(|o| o.rewritten_args.as_slice())
         .unwrap_or(args);
-    let status = tokio::process::Command::new(&real_rustdoc)
-        .args(effective_args)
+    let mut rustdoc_cmd = tokio::process::Command::new(&real_rustdoc);
+    let _driver_args_guard = crate::client::wrap_common::apply_local_driver_args(
+        &mut rustdoc_cmd,
+        &real_rustdoc,
+        effective_args,
+    )?;
+    let status = rustdoc_cmd
         .current_dir(cwd)
         .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::inherit())
@@ -4103,7 +4223,7 @@ async fn collect_rlib_rmeta_recursively(root: PathBuf) -> Vec<PathBuf> {
     .unwrap_or_default()
 }
 
-async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
+pub(crate) async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
     tokio::task::spawn_blocking(move || {
         let root = resolve_walk_root(root);
         let mut targets = Vec::new();
@@ -4119,6 +4239,17 @@ async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
                 continue;
             };
             let file_len = meta.len();
+            let is_unix_exec_stub_candidate = file_len > 0
+                && file_len <= MAX_EXEC_STUB_BYTES as u64
+                && crate::platform::metadata_is_unix_executable(&meta);
+            let is_pe_exec_stub_candidate = file_len
+                >= (64 + crate::stub::PE_EXEC_STUB_FOOTER_LEN) as u64
+                && file_len <= MAX_PE_EXEC_STUB_BYTES as u64
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
             if file_len == crate::stub::STUB_FILE_LEN as u64 {
                 if let Ok(Some(stub)) = read_stub_file(entry.path()) {
                     targets.push(HydrateTarget {
@@ -4126,9 +4257,7 @@ async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
                         stub,
                     });
                 }
-            } else if file_len > 0
-                && file_len as usize <= MAX_EXEC_STUB_BYTES
-                && (meta.permissions().mode() & 0o111) != 0
+            } else if (is_unix_exec_stub_candidate || is_pe_exec_stub_candidate)
                 && let Ok(Some(exec_meta)) = read_exec_stub_file(entry.path())
             {
                 targets.push(HydrateTarget {
@@ -4148,6 +4277,108 @@ async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
     })
     .await
     .unwrap_or_default()
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct StaleStubSweepReport {
+    pub scanned_stubs: usize,
+    pub missing_digests: usize,
+    pub deleted_paths: Vec<PathBuf>,
+    /// `true` when the sweep completed cleanly (empty target dir, no stubs found, or Coordinator
+    /// `FindMissingCasBlobs` succeeded); `false` when skipped due to Coordinator/RPC error.
+    pub rpc_succeeded: bool,
+}
+
+/// Scans `target_root` for thin stubs (both `MRSTUB01` and exec stubs), queries the Coordinator
+/// in one batched `FindMissingCasBlobs` call via `daemon`, and deletes any evicted stubs and
+/// their paired `.rlib`/`.rmeta`/`.rcgu.o` siblings via `cleanup_stale_stubs`.
+///
+/// Fails open on any RPC error: returns `StaleStubSweepReport { scanned_stubs: targets.len(),
+/// missing_digests: 0, deleted_paths: Vec::new(), rpc_succeeded: false }` without deleting files.
+pub(crate) async fn sweep_stale_target_stubs(
+    daemon: &DaemonClient,
+    config: &Config,
+    target_root: &Path,
+) -> StaleStubSweepReport {
+    if config.client.coordinator_url.trim().is_empty() {
+        return StaleStubSweepReport {
+            rpc_succeeded: false,
+            ..Default::default()
+        };
+    }
+    if !target_root.exists() {
+        return StaleStubSweepReport {
+            rpc_succeeded: true,
+            ..Default::default()
+        };
+    }
+    let targets = discover_stubs_recursively(target_root.to_path_buf()).await;
+    if targets.is_empty() {
+        return StaleStubSweepReport {
+            rpc_succeeded: true,
+            ..Default::default()
+        };
+    }
+
+    let mut seen_digests = HashSet::with_capacity(targets.len());
+    let mut digests = Vec::with_capacity(targets.len());
+    for target in &targets {
+        if seen_digests.insert(target.stub.digest.as_str()) {
+            digests.push(target.stub.digest.clone());
+        }
+    }
+
+    let missing_digests = match daemon
+        .find_missing_cas_blobs(&config.client.coordinator_url, digests)
+        .await
+    {
+        Ok(missing) => missing,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "pre-flight stale stub sweep skipped (coordinator unavailable)"
+            );
+            return StaleStubSweepReport {
+                scanned_stubs: targets.len(),
+                missing_digests: 0,
+                deleted_paths: Vec::new(),
+                rpc_succeeded: false,
+            };
+        }
+    };
+
+    if missing_digests.is_empty() {
+        return StaleStubSweepReport {
+            scanned_stubs: targets.len(),
+            missing_digests: 0,
+            deleted_paths: Vec::new(),
+            rpc_succeeded: true,
+        };
+    }
+
+    let missing_digest_count = missing_digests.len();
+    let missing_pairs: Vec<(String, PathBuf)> = {
+        let missing_set: HashSet<&str> = missing_digests.iter().map(String::as_str).collect();
+        targets
+            .iter()
+            .filter(|t| missing_set.contains(t.stub.digest.as_str()))
+            .map(|t| (t.stub.digest.clone(), t.path.clone()))
+            .collect()
+    };
+
+    let dag_dir = config.client_dag_dir();
+    let cleanup = tokio::task::spawn_blocking(move || {
+        cleanup_stale_stubs(&missing_pairs, &DagStore::new(dag_dir))
+    })
+    .await
+    .unwrap_or_default();
+
+    StaleStubSweepReport {
+        scanned_stubs: targets.len(),
+        missing_digests: missing_digest_count,
+        deleted_paths: cleanup.deleted_paths,
+        rpc_succeeded: true,
+    }
 }
 
 /// Implements `shardc hydrate [--why [--json]] [path]`:
@@ -4311,7 +4542,7 @@ async fn run_hydrate_inner(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::client::dag::DepEntry;
@@ -6910,7 +7141,8 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
             ])
         );
 
-        // Oversized ClippyDriver invocation preserves shifted `args[0]` before `@outer_args.rsp`.
+        // Oversized ClippyDriver invocation preserves shifted `args[0]` and clippy-inspected
+        // flags (`--crate-name big_crate`) inline before `@outer_args.rsp`.
         let mut oversized_args = vec![
             "/usr/bin/rustc".to_string(),
             "--crate-name".to_string(),
@@ -6931,9 +7163,11 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
             "outer_args.rsp",
         )
         .unwrap();
-        assert_eq!(compacted.len(), 2);
+        assert_eq!(compacted.len(), 4);
         assert_eq!(compacted[0], "/usr/bin/rustc");
-        assert!(compacted[1].starts_with('@'));
+        assert_eq!(compacted[1], "--crate-name");
+        assert_eq!(compacted[2], "big_crate");
+        assert!(compacted[3].starts_with('@'));
         let expanded_compacted = expand_response_files(&compacted, cwd).unwrap();
         assert_eq!(expanded_compacted[0], "/usr/bin/rustc");
         assert_eq!(expanded_compacted[3], "-L");
@@ -7357,5 +7591,347 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;
         server_task.abort();
+    }
+
+    async fn spawn_test_daemon_for_sweep(
+        dir: &Path,
+        coord_url: String,
+    ) -> (
+        Config,
+        DaemonClient,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::client::daemon::run_daemon_with_shutdown;
+
+        let sock_path = dir.join("daemon.sock");
+        let mut config = Config {
+            data_dir: Some(dir.join("client_data")),
+            ..Config::default()
+        };
+        config.client.coordinator_url = coord_url;
+        config.client.daemon_socket = Some(sock_path.clone());
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let daemon_cfg = config.clone();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            let _ = run_daemon_with_shutdown(
+                &daemon_cfg,
+                daemon_sock,
+                Duration::from_secs(30),
+                shutdown_rx,
+            )
+            .await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let daemon = DaemonClient::for_socket(&sock_path);
+        (config, daemon, shutdown_tx, daemon_task)
+    }
+
+    #[tokio::test]
+    async fn sweep_stale_target_stubs_removes_missing_stubs_and_paired_siblings_keeps_present() {
+        use crate::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut coord_cfg = Config {
+            data_dir: Some(dir.path().join("coord_data")),
+            ..Config::default()
+        };
+        coord_cfg.coordinator.multi_tenant = false;
+        coord_cfg.coordinator.crates_io_fetch = false;
+        let state = CoordinatorState::open(&coord_cfg).unwrap();
+
+        let present_rlib_bytes = b"present-rlib-bytes".to_vec();
+        let present_rmeta_bytes = b"present-rmeta-bytes".to_vec();
+        let paired_rmeta_bytes = b"paired-rmeta-still-in-cas-bytes".to_vec();
+        state
+            .cas
+            .put_bytes(None, false, &present_rlib_bytes, Duration::from_secs(60))
+            .unwrap();
+        state
+            .cas
+            .put_bytes(None, false, &present_rmeta_bytes, Duration::from_secs(60))
+            .unwrap();
+        state
+            .cas
+            .put_bytes(None, false, &paired_rmeta_bytes, Duration::from_secs(60))
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, state).await;
+        });
+
+        let (config, daemon, shutdown_tx, daemon_task) =
+            spawn_test_daemon_for_sweep(dir.path(), coord_url).await;
+
+        let target_root = dir.path().join("target/shardc");
+        let deps_dir = target_root.join("debug/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let present_rlib = deps_dir.join("libpresent-111.rlib");
+        let present_rmeta = deps_dir.join("libpresent-111.rmeta");
+        write_stub_with_mtime(&present_rlib, &present_rlib_bytes, false, None);
+        write_stub_with_mtime(&present_rmeta, &present_rmeta_bytes, false, None);
+
+        let missing_rlib = deps_dir.join("libmissing-222.rlib");
+        let missing_rmeta = deps_dir.join("libmissing-222.rmeta");
+        let missing_rlib_stub =
+            write_stub_with_mtime(&missing_rlib, b"evicted-rlib-bytes", false, None);
+        let missing_rmeta_stub =
+            write_stub_with_mtime(&missing_rmeta, &paired_rmeta_bytes, false, None);
+
+        let dag_store = DagStore::new(config.client_dag_dir());
+        dag_store
+            .record_bidirectional_pair(
+                "libmissing-222.rlib",
+                &missing_rlib_stub.digest,
+                "libmissing-222.rmeta",
+                &missing_rmeta_stub.digest,
+            )
+            .unwrap();
+
+        let missing_rcgu = deps_dir.join("only_cgu-333.cgu0.rcgu.o");
+        write_stub_with_mtime(&missing_rcgu, b"evicted-rcgu-o-bytes", false, None);
+
+        let report = sweep_stale_target_stubs(&daemon, &config, &target_root).await;
+
+        let mut expected_deleted = vec![
+            lexical_normalize(&missing_rlib),
+            lexical_normalize(&missing_rmeta),
+            lexical_normalize(&missing_rcgu),
+        ];
+        expected_deleted.sort();
+
+        assert!(report.rpc_succeeded);
+        assert_eq!(report.scanned_stubs, 5);
+        assert_eq!(report.missing_digests, 2);
+        assert_eq!(report.deleted_paths, expected_deleted);
+
+        assert!(!missing_rlib.exists());
+        assert!(!missing_rmeta.exists());
+        assert!(!missing_rcgu.exists());
+        assert!(present_rlib.exists());
+        assert!(present_rmeta.exists());
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sweep_stale_target_stubs_fails_open_when_coordinator_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable_url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let (config, daemon, shutdown_tx, daemon_task) =
+            spawn_test_daemon_for_sweep(dir.path(), unreachable_url).await;
+
+        let target_root = dir.path().join("target/shardc");
+        let deps_dir = target_root.join("debug/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let stub_path = deps_dir.join("libstale-111.rlib");
+        write_stub_with_mtime(&stub_path, b"unreachable-coordinator-stub", false, None);
+
+        let report = sweep_stale_target_stubs(&daemon, &config, &target_root).await;
+
+        assert!(!report.rpc_succeeded);
+        assert_eq!(report.scanned_stubs, 1);
+        assert_eq!(report.missing_digests, 0);
+        assert!(report.deleted_paths.is_empty());
+        assert!(stub_path.exists());
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
+    }
+
+    #[tokio::test]
+    async fn sweep_stale_target_stubs_handles_missing_target_dir_and_empty_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: Some(dir.path().join("client_data")),
+            ..Config::default()
+        };
+        config.client.coordinator_url = "http://127.0.0.1:1".to_string();
+        let daemon = DaemonClient::for_socket(&dir.path().join("unused.sock"));
+
+        let missing_dir = dir.path().join("missing-target");
+        let missing_report = sweep_stale_target_stubs(&daemon, &config, &missing_dir).await;
+        assert_eq!(
+            missing_report,
+            StaleStubSweepReport {
+                scanned_stubs: 0,
+                missing_digests: 0,
+                deleted_paths: Vec::new(),
+                rpc_succeeded: true,
+            }
+        );
+
+        let empty_dir = dir.path().join("empty-target");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let empty_report = sweep_stale_target_stubs(&daemon, &config, &empty_dir).await;
+        assert_eq!(
+            empty_report,
+            StaleStubSweepReport {
+                scanned_stubs: 0,
+                missing_digests: 0,
+                deleted_paths: Vec::new(),
+                rpc_succeeded: true,
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod pe_stub_discovery_tests {
+    use super::*;
+    use crate::stub::{ExecStubMetadata, write_pe_exec_stub_atomic};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn discover_stubs_recursively_finds_pe_exec_stub_exe_and_ignores_regular_exe() {
+        let dir = TempDir::new().unwrap();
+        let mut dummy_trampoline = vec![0x90u8; 2048];
+        dummy_trampoline[0..2].copy_from_slice(b"MZ");
+
+        let real_bytes = b"MZ-real-windows-test-binary";
+        let digest = blake3::hash(real_bytes).to_hex().to_string();
+        let meta = ExecStubMetadata {
+            digest: digest.clone(),
+            size_bytes: real_bytes.len() as u64,
+            coordinator_url: "https://coord.example.com:9876".to_string(),
+        };
+
+        let pe_stub_path = dir.path().join("deps/my_test-1234.exe");
+        write_pe_exec_stub_atomic(
+            &pe_stub_path,
+            &dummy_trampoline,
+            &meta,
+            Some("x86_64-pc-windows-msvc"),
+        )
+        .unwrap();
+
+        let upper_pe_stub_path = dir.path().join("MY_BIN.EXE");
+        write_pe_exec_stub_atomic(&upper_pe_stub_path, &dummy_trampoline, &meta, None).unwrap();
+
+        let regular_exe_path = dir.path().join("deps/regular.exe");
+        let mut regular_pe = vec![0u8; 2048];
+        regular_pe[0..2].copy_from_slice(b"MZ");
+        std::fs::write(&regular_exe_path, &regular_pe).unwrap();
+
+        // A file with PE stub bytes but non-.exe extension should not be discovered as a PE stub.
+        let non_exe_path = dir.path().join("deps/not_an_exe.bin");
+        write_pe_exec_stub_atomic(&non_exe_path, &dummy_trampoline, &meta, None).unwrap();
+
+        let targets = discover_stubs_recursively(dir.path().to_path_buf()).await;
+        let expected_stub = StubMetadata {
+            digest,
+            size_bytes: real_bytes.len() as u64,
+            is_executable: true,
+            artifact_kind: StubArtifactKind::Other,
+            linked_glibc: None,
+        };
+        assert_eq!(
+            targets,
+            vec![
+                HydrateTarget {
+                    path: lexical_normalize(&upper_pe_stub_path),
+                    stub: expected_stub.clone(),
+                },
+                HydrateTarget {
+                    path: lexical_normalize(&pe_stub_path),
+                    stub: expected_stub,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn compact_args_if_oversized_keeps_clippy_control_flags_and_special_args_inline() {
+        let dir = TempDir::new().unwrap();
+        let big_flag1 = format!("-Ldependency={}", "a".repeat(70 * 1024));
+        let big_flag2 = format!("-Ldependency={}", "b".repeat(1024));
+
+        // 1. ClippyDriver keeps rustc argv[0], --cap-lints allow, @nested.rsp, and "" inline,
+        //    spilling separated bulky chunks into `clippy.rsp` and `1.clippy.rsp`.
+        let clippy_args = vec![
+            "rustc".to_string(),
+            "--cap-lints".to_string(),
+            "allow".to_string(),
+            big_flag1.clone(),
+            "@nested.rsp".to_string(),
+            "".to_string(),
+            big_flag2.clone(),
+            "src/lib.rs".to_string(),
+        ];
+        let compacted = compact_args_if_oversized(
+            LocalInvocationKind::ClippyDriver,
+            clippy_args,
+            dir.path(),
+            "clippy.rsp",
+        )
+        .unwrap();
+        assert_eq!(compacted.len(), 7);
+        assert_eq!(compacted[0], "rustc");
+        assert_eq!(compacted[1], "--cap-lints");
+        assert_eq!(compacted[2], "allow");
+        assert!(compacted[3].starts_with('@'));
+        assert!(compacted[3].ends_with("clippy.rsp"));
+        assert_eq!(compacted[4], "@nested.rsp");
+        assert_eq!(compacted[5], "");
+        assert!(compacted[6].starts_with('@'));
+        assert!(compacted[6].ends_with("1.clippy.rsp"));
+        assert_eq!(
+            std::fs::read_to_string(&compacted[3][1..]).unwrap(),
+            format!("{big_flag1}\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&compacted[6][1..]).unwrap(),
+            format!("{big_flag2}\nsrc/lib.rs\n")
+        );
+
+        // 2. Non-ClippyDriver (Rustc) also uses chunked compaction when @nested.rsp or multiline
+        //    args are present, keeping them inline in exact order.
+        let rustc_args = vec![
+            "--crate-name".to_string(),
+            "demo".to_string(),
+            big_flag1.clone(),
+            "@nested.rsp".to_string(),
+            "line1\nline2".to_string(),
+            big_flag2.clone(),
+        ];
+        let rustc_compacted = compact_args_if_oversized(
+            LocalInvocationKind::Rustc,
+            rustc_args,
+            dir.path(),
+            "rustc.rsp",
+        )
+        .unwrap();
+        assert_eq!(rustc_compacted.len(), 4);
+        assert!(rustc_compacted[0].starts_with('@'));
+        assert!(rustc_compacted[0].ends_with("rustc.rsp"));
+        assert_eq!(rustc_compacted[1], "@nested.rsp");
+        assert_eq!(rustc_compacted[2], "line1\nline2");
+        assert!(rustc_compacted[3].starts_with('@'));
+        assert!(rustc_compacted[3].ends_with("1.rustc.rsp"));
+        assert_eq!(
+            std::fs::read_to_string(&rustc_compacted[0][1..]).unwrap(),
+            format!("--crate-name\ndemo\n{big_flag1}\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&rustc_compacted[3][1..]).unwrap(),
+            format!("{big_flag2}\n")
+        );
     }
 }

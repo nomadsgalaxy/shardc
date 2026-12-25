@@ -995,6 +995,9 @@ fn main() {
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        dtlto_enabled: false,
+        dtlto_llvm_major: 0,
     };
     let expected_glibc = GlibcVersion {
         major: base_info.capabilities.glibc_major,
@@ -1020,6 +1023,7 @@ fn main() {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed rustc outcome, got {other:?}"),
     };
@@ -1029,7 +1033,6 @@ fn main() {
         "guest rustc stderr: {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert_eq!(result.linked_glibc, Some(expected_glibc));
     assert!(result.embeds_canonical_src_path);
 
     let exe_out = result
@@ -1039,6 +1042,16 @@ fn main() {
         .expect("expected linked b4a_e2e_bin output");
     assert!(exe_out.is_executable);
     let exe_bytes = extract_verified_output_bytes(exe_out, &inline_outputs, &uploader);
+    let expected_verneed = shardc::elf::parse_max_glibc_version(&exe_bytes)
+        .ok()
+        .flatten()
+        .map(|(major, minor)| GlibcVersion { major, minor })
+        .unwrap_or(expected_glibc);
+    assert_eq!(result.linked_glibc, Some(expected_verneed));
+    assert!(
+        (expected_verneed.major, expected_verneed.minor)
+            <= (expected_glibc.major, expected_glibc.minor)
+    );
     let exe_path = tmp.path().join("b4a_e2e_bin");
     fs::write(&exe_path, &exe_bytes).unwrap();
     fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1583,6 +1596,9 @@ fn main() {
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        dtlto_enabled: false,
+        dtlto_llvm_major: 0,
     };
     let expected_glibc = GlibcVersion {
         major: base_info.capabilities.glibc_major,
@@ -1607,6 +1623,7 @@ fn main() {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed from live KVM rustc, got {other:?}"),
     };

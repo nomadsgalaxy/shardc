@@ -14,7 +14,7 @@ use crate::client::classify::lexical_normalize;
 use crate::client::onboard::rustflags_mentions_custom_linker;
 use crate::proto::ClusterStatus;
 use crate::stub::{STUB_FILE_LEN, read_stub_file};
-use crate::worker::toolchain::parse_rustc_vv;
+use crate::toolchain::parse_rustc_vv;
 
 pub const WORKSPACE_METADATA_TIMEOUT: Duration = Duration::from_secs(3);
 pub const WORKSPACE_RUSTC_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1247,8 +1247,11 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: true,
+                    supports_msvc_lld_linking: false,
                     clippy_supported: true,
                     rustdoc_supported: true,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 }],
                 glibc_version: None,
                 speed_score: 1.0,
@@ -1263,10 +1266,13 @@ mod tests {
                 supports_ws_manifest: false,
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
+                supports_ws_extra_files: false,
                 clang: None,
                 supports_darwin_dsymutil: true,
                 supports_darwin_llvm_ar: true,
                 sandbox_mode: String::new(),
+                dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }],
             ..Default::default()
         };

@@ -7,7 +7,7 @@ license = "FSL-1.1-ALv2"
 [dependencies]
 anyhow = "1.0.105"
 async-trait = "0.1.92"
-blake3 = "1.8.9"
+blake3 = { version = "1.8.9", features = ["rayon"] }
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7.0.0"
 flate2 = "1.1.11"
@@ -31,7 +31,24 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 walkdir = "2.5.1"
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
 zstd = "0.14.5"
+
+[target.'cfg(unix)'.dependencies]
+zstd = { version = "0.14.5", features = ["zstdmt"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 tonic-prost-build = "0.14.9"

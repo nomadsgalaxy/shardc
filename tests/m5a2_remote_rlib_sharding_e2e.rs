@@ -700,6 +700,11 @@ impl MockWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
                                 | Some(coordinator_to_worker::Msg::AssignCJob(_))
                                 | Some(coordinator_to_worker::Msg::Drain(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoBackendTask(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -780,6 +785,8 @@ fn make_nightly_rlib_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 

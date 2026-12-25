@@ -404,6 +404,11 @@ impl MockWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
                                 | Some(coordinator_to_worker::Msg::AssignCJob(_))
                                 | Some(coordinator_to_worker::Msg::Drain(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoBackendTask(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -509,6 +514,9 @@ async fn send_success_completion(
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -820,6 +828,8 @@ async fn e2e_cross_host_simulated_darwin_client_executes_on_linux_worker_and_sha
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     let mut exec = coord.exec_client.clone();
@@ -901,8 +911,11 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     };
 
     let mut w_linux = MockWorkerHandle::connect(
@@ -992,6 +1005,8 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     // 1. Only Linux worker online: must return UnavailableReason, never AssignJob, never InstallToolchain.
@@ -1030,8 +1045,11 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     };
     let mut w_macos = MockWorkerHandle::connect(
         coord.channel.clone(),
@@ -1089,8 +1107,11 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     };
 
     let mut w_linux = MockWorkerHandle::connect(
@@ -1166,6 +1187,8 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();

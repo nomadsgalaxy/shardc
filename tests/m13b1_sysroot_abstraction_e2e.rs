@@ -300,8 +300,11 @@ fn toolchain_with_lld(
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -341,10 +344,14 @@ async fn register_mock_worker(
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
+            dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
+            supports_dtlto_split_debuginfo: false,
         })),
     })
     .await
@@ -450,6 +457,8 @@ fn sample_sysroot_execute_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -467,6 +476,8 @@ fn valid_darwin_metadata() -> SysrootMetadata {
         arch: Some("arm64".to_string()),
         ext_dirs: vec!["ext/0".to_string()],
         framework_dirs: vec!["ext/frameworks/0".to_string()],
+        msvc_version: None,
+        sdk_lib_dirs: Vec::new(),
     }
 }
 
@@ -484,6 +495,8 @@ fn valid_linux_metadata() -> SysrootMetadata {
         arch: None,
         ext_dirs: Vec::new(),
         framework_dirs: Vec::new(),
+        msvc_version: None,
+        sdk_lib_dirs: Vec::new(),
     }
 }
 
@@ -548,6 +561,9 @@ async fn complete_mock_job(
                 }),
                 duration_ms: 10,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

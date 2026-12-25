@@ -447,6 +447,11 @@ impl MockWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
                                 | Some(coordinator_to_worker::Msg::AssignCJob(_))
                                 | Some(coordinator_to_worker::Msg::Drain(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoBackendTask(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -518,8 +523,11 @@ fn sample_toolchain() -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -571,6 +579,8 @@ fn make_rs_request(coord: &TestCoordinator, src: &[u8], no_cache: bool) -> Execu
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -628,6 +638,9 @@ async fn send_success_completion_with_duration(
                 }),
                 duration_ms,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -978,6 +991,9 @@ async fn e2e_m4a_pipelined_metadata_arrives_before_completed_and_cancels_hedge()
                     }),
                     duration_ms: 25,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -1454,6 +1470,9 @@ async fn e2e_m4a_low_speed_worker_is_not_flagged_slow_spillover_and_keeps_pipeli
                     }),
                     duration_ms: 250,
                     inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await

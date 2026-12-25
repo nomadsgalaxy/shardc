@@ -72,6 +72,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "GITHUB_ACTIONS",
     "SHARDC_DISABLE",
     "SHARDC_NO_CACHE",
+    "SHARDC_SPLIT_DEBUGINFO",
     "SHARDC_CONFIG",
     "SHARDC_WRAPPER_MODE",
     "SHARDC_COLOCATED_WORKER",
@@ -292,6 +293,7 @@ impl IsolatedClientEnv {
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("SHARDC_COLOCATED_WORKER", "1")
+            .env("SHARDC_SPLIT_DEBUGINFO", "off")
             .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
     }
 
@@ -765,6 +767,7 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             },
             CrateSpanProto {
                 crate_name: "app".to_string(),
@@ -786,11 +789,15 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             },
         ],
         offload_category_counts: std::collections::HashMap::new(),
         fallback_reason_counts: std::collections::HashMap::new(),
         client_version: String::new(),
+        build_script_summary: None,
+        build_script_events: Vec::new(),
+        dtlto_summary: None,
     }
 }
 

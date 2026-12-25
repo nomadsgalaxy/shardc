@@ -999,6 +999,14 @@ impl WorkerService for ProxyWorkerControlService {
 
         Ok(Response::new(ReceiverStream::new(to_worker_rx)))
     }
+    async fn request_binary_delta_upload_url(
+        &self,
+        _request: tonic::Request<shardc::proto::RequestBinaryDeltaUploadUrlRequest>,
+    ) -> Result<tonic::Response<shardc::proto::RequestBinaryDeltaUploadUrlResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "binary delta upload url not yet wired",
+        ))
+    }
 }
 
 fn request_crate_name(req: &ExecuteRequest) -> Option<&str> {
@@ -1757,10 +1765,16 @@ pub fn get() -> i32 {
         .iter()
         .find(|c| c.crate_name.as_deref() == Some("stat_macro"))
         .expect("expected ExecuteEvent::Completed for stat_macro");
-    assert_eq!(
-        macro_completion.linked_glibc,
-        Some(host_glibc),
-        "stat_macro completion linked_glibc must match real host glibc, not spoofed 2.99"
+    let expected_macro_glibc = macro_completion
+        .linked_glibc
+        .expect("stat_macro completion linked_glibc must be recorded");
+    assert!(
+        expected_macro_glibc.major == host_glibc.major
+            && expected_macro_glibc.minor <= host_glibc.minor
+            && expected_macro_glibc != GlibcVersion { major: 2, minor: 99 },
+        "stat_macro completion linked_glibc must be <= real host glibc ({}.{}), not spoofed 2.99 (got {expected_macro_glibc:?})",
+        host_glibc.major,
+        host_glibc.minor
     );
 
     let thin_target_profile = ws.path().join("target/shardc/release");
@@ -1778,7 +1792,7 @@ pub fn get() -> i32 {
         let meta = assert_is_stub(p);
         assert_eq!(
             meta.linked_glibc,
-            Some((host_glibc.major, host_glibc.minor)),
+            Some((expected_macro_glibc.major, expected_macro_glibc.minor)),
             "stat_macro stub must record real host glibc, not spoofed 2.99"
         );
     }

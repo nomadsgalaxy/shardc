@@ -600,8 +600,11 @@ fn sample_toolchain(commit_hash: &str) -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -644,6 +647,8 @@ fn make_mock_exec_request(commit_hash: &str, tag_cfg: &str) -> ExecuteRequest {
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -700,6 +705,8 @@ fn make_real_rlib_execute_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -769,6 +776,9 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             }),
             inline_outputs: Vec::new(),
             duration_ms,
+            dtlto_telemetry: None,
+            dtlto_fallback: false,
+            binary_delta: None,
         })),
     }
 }

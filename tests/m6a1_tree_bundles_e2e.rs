@@ -611,8 +611,10 @@ impl LegacyWorkerHandle {
                                                     cpu_slots: 1,
                                                     slot_control_tx: None,
                                                     rustdoc_test: None,
+                                                    dtlto_config: None,
                                                     min_memory_bytes: 0,
                                                     real_ws_manifest_root: None,
+                                                    post_link_bg_tx: None,
                                                 },
                                                 cancel_rx,
                                                 uploader,
@@ -624,6 +626,8 @@ impl LegacyWorkerHandle {
                                             ExecutionOutcome::Completed {
                                                 result,
                                                 inline_outputs,
+                                                dtlto_fallback,
+                                                dtlto_telemetry,
                                             } => WorkerToCoordinator {
                                                 msg: Some(worker_to_coordinator::Msg::JobCompleted(
                                                     JobCompleted {
@@ -631,6 +635,9 @@ impl LegacyWorkerHandle {
                                                         result: Some(result),
                                                         duration_ms,
                                                         inline_outputs,
+                                                        dtlto_telemetry,
+                                                        dtlto_fallback,
+                                                        binary_delta: None,
                                                     },
                                                 )),
                                             },
@@ -680,6 +687,11 @@ impl LegacyWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
                                 | Some(coordinator_to_worker::Msg::AssignCJob(_))
                                 | Some(coordinator_to_worker::Msg::Drain(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoBackendTask(_))
+                                | Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(_))
+                                | Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,

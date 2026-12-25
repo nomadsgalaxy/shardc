@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read as _, SeekFrom, Write as _};
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crate::cas::{CasStore, encode_inline_blob};
 use crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES;
-use crate::elf::{check_native_elf_dt_needed, is_elf_bytes, parse_dt_needed};
+use crate::elf::{
+    check_native_elf_dt_needed, is_elf_bytes, parse_dt_needed, parse_max_glibc_version,
+};
 use crate::guest_proto::{
     BitcodeCguJobDone, ClangJobDone, DEFAULT_GUEST_BLOB_CHUNK_BYTES, MAX_BITCODE_EMITS_TOTAL_BYTES,
     MAX_BITCODE_IN_MEMORY_BYTES, MAX_GUEST_ERROR_REASON_BYTES, RustcBitcodeCguEmitHeader,
@@ -29,18 +31,18 @@ use crate::worker::bitcode::{
 use crate::worker::bwrap::ClangCompileOutcome;
 use crate::worker::clang::{MAX_C_OBJECT_STDIO_BYTES, is_valid_object_for_target};
 use crate::worker::executor::{
-    ExecutionOutcome, MAX_EMIT_DIR_DIRS, MAX_EMIT_DIR_FILES, MAX_EMIT_DIR_TOTAL_BYTES,
-    MAX_MISSING_NATIVE_LIBS, MAX_PIPELINED_METADATA_EVENTS, MAX_PIPELINED_RMETA_BYTES,
-    MAX_RUSTC_STDIO_BYTES, MAX_STDERR_LINE_BYTES, OutputUploadEntry, OutputUploadPayload,
-    inspect_opened_elf, is_valid_missing_native_lib_component,
-    validate_macho_arm64_executable_header,
+    ElfGlibcTracker, ExecutionOutcome, MAX_EMIT_DIR_DIRS, MAX_EMIT_DIR_FILES,
+    MAX_EMIT_DIR_TOTAL_BYTES, MAX_GUEST_PIPELINED_RMETA_BYTES, MAX_MISSING_NATIVE_LIBS,
+    MAX_PIPELINED_METADATA_EVENTS, MAX_RUSTC_STDIO_BYTES, MAX_STDERR_LINE_BYTES, OutputUploadEntry,
+    OutputUploadPayload, inspect_opened_elf, is_msvc_pe_image_candidate,
+    is_msvc_skip_leak_scan_ext, is_valid_missing_native_lib_component,
+    validate_macho_arm64_executable_header, validate_pe32plus_amd64_image_bytes,
+    validate_pe32plus_amd64_image_file,
 };
-use crate::worker::toolchain::is_darwin_target;
+use crate::worker::toolchain::{is_darwin_target, is_windows_msvc_target};
 
 const MAX_OUTPUT_REL_PATH_BYTES: usize = 4096;
 const MACHO_HEADER_64_BYTES: usize = 32;
-const MAX_RLIB_AR_MEMBERS: usize = 65_536;
-const MAX_GNU_LONG_NAMES_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Fatal violation across the untrusted-guest boundary; callers MUST hard-teardown the microVM.
 #[derive(Debug, thiserror::Error)]
@@ -161,7 +163,7 @@ struct ActiveBitcodeEmit {
 
 /// Host-side streaming receiver for raw guest output blobs and chunked stdio:
 /// - Bounds `stdout` and `stderr` independently at `MAX_RUSTC_STDIO_BYTES` (16 MiB each).
-/// - Bounds blob count at `MAX_EMIT_DIR_FILES` (4096) and cumulative bytes at
+/// - Bounds blob count at `MAX_EMIT_DIR_FILES` (16384) and cumulative bytes at
 ///   `MAX_EMIT_DIR_TOTAL_BYTES` (4 GiB).
 /// - Bounds in-memory host RAM per job at `MAX_INLINE_OUTPUT_TOTAL_BYTES` (1 MiB):
 ///   spills to a lazily created `TempDir` under `staging_dir` (default `std::env::temp_dir()`)
@@ -188,6 +190,10 @@ pub struct HostOutputBlobReceiver {
     bitcode_emits_total_bytes: u64,
     bitcode_emitted_cgus: HashSet<String>,
     active_bitcode_emit: Option<ActiveBitcodeEmit>,
+    transparent_dtlto: bool,
+    dtlto_enabled: bool,
+    active_dtlto_manifest: bool,
+    active_dtlto_blob: bool,
 }
 
 pub struct VerifiedRustcOutputs {
@@ -219,11 +225,31 @@ impl HostOutputBlobReceiver {
             bitcode_emits_total_bytes: 0,
             bitcode_emitted_cgus: HashSet::new(),
             active_bitcode_emit: None,
+            transparent_dtlto: false,
+            dtlto_enabled: false,
+            active_dtlto_manifest: false,
+            active_dtlto_blob: false,
         }
     }
 
     pub fn set_bitcode_shard(&mut self, enabled: bool) {
         self.is_bitcode_shard = enabled;
+    }
+
+    pub fn set_transparent_dtlto(&mut self, enabled: bool) {
+        self.transparent_dtlto = enabled;
+    }
+
+    pub fn set_dtlto_enabled(&mut self, enabled: bool) {
+        self.dtlto_enabled = enabled;
+    }
+
+    pub fn set_active_dtlto_manifest(&mut self, active: bool) {
+        self.active_dtlto_manifest = active;
+    }
+
+    pub fn set_active_dtlto_blob(&mut self, active: bool) {
+        self.active_dtlto_blob = active;
     }
 
     pub fn has_received_blob(&self, digest: &str) -> bool {
@@ -234,10 +260,12 @@ impl HostOutputBlobReceiver {
         self.pipelined_uploaded_confirmed.insert(digest, size_bytes);
     }
 
-    fn has_active_transfer(&self) -> bool {
+    pub fn has_active_transfer(&self) -> bool {
         self.active_blob.is_some()
             || self.active_pipelined.is_some()
             || self.active_bitcode_emit.is_some()
+            || self.active_dtlto_manifest
+            || self.active_dtlto_blob
     }
 
     pub fn push_stdio_chunk(
@@ -468,7 +496,7 @@ impl HostOutputBlobReceiver {
                             path.display()
                         ))
                     })?;
-                    // Drop the file descriptor immediately so up to 4096 spilled outputs never hit RLIMIT_NOFILE.
+                    // Drop the file descriptor immediately so up to 16384 spilled outputs never hit RLIMIT_NOFILE.
                     drop(file);
                     ReceivedBlobPayload::File {
                         path,
@@ -509,9 +537,9 @@ impl HostOutputBlobReceiver {
                 hdr.json_artifact_line.len()
             )));
         }
-        if hdr.total_size_bytes > MAX_PIPELINED_RMETA_BYTES as u64 {
+        if hdr.total_size_bytes > MAX_GUEST_PIPELINED_RMETA_BYTES as u64 {
             return Err(GuestProtocolViolation::Policy(format!(
-                "pipelined .rmeta size {} exceeds max {MAX_PIPELINED_RMETA_BYTES}",
+                "pipelined .rmeta size {} exceeds max {MAX_GUEST_PIPELINED_RMETA_BYTES}",
                 hdr.total_size_bytes
             )));
         }
@@ -862,6 +890,15 @@ impl HostOutputBlobReceiver {
                 MAX_GUEST_ERROR_REASON_BYTES
             )));
         }
+        if let Some(ref telem) = done.dtlto_telemetry
+            && telem.fallback_reason.len() > MAX_GUEST_ERROR_REASON_BYTES
+        {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "guest dtlto_telemetry fallback_reason length {} exceeds max {}",
+                telem.fallback_reason.len(),
+                MAX_GUEST_ERROR_REASON_BYTES
+            )));
+        }
 
         let outcome_kind = RustcOutcomeKind::try_from(done.outcome_kind).map_err(|_| {
             GuestProtocolViolation::Policy(format!(
@@ -916,9 +953,31 @@ impl HostOutputBlobReceiver {
             RustcOutcomeKind::Completed => {
                 if self.has_active_transfer() {
                     return Err(GuestProtocolViolation::Policy(
-                        "incomplete output/pipelined/bitcode stream at RustcJobDone".to_string(),
+                        "incomplete output/pipelined/bitcode/dtlto stream at RustcJobDone"
+                            .to_string(),
                     ));
                 }
+                let dtlto_fallback = self.transparent_dtlto && done.dtlto_fallback;
+                let dtlto_telemetry = if self.dtlto_enabled {
+                    done.dtlto_telemetry.map(|mut t| {
+                        t.fallback_reason = crate::telemetry::scrub_secrets_and_paths(
+                            &t.fallback_reason,
+                            &[],
+                            crate::telemetry::MAX_REASON_STR_BYTES,
+                        );
+                        t.prelink_miss_reason = scrub_dtlto_ascii_128(&t.prelink_miss_reason);
+                        t.jobs = 0;
+                        t.hits = 0;
+                        t.misses = 0;
+                        t.coord_head_ms = 0;
+                        t.fleet_compute_ms = 0;
+                        t.slowest_task_ms = 0;
+                        t.slowest_bc_name.clear();
+                        t
+                    })
+                } else {
+                    None
+                };
                 if done.exit_code != 0 {
                     if !done.outputs.is_empty() || !self.received_blobs.is_empty() {
                         return Err(GuestProtocolViolation::Policy(
@@ -940,6 +999,8 @@ impl HostOutputBlobReceiver {
                                 embeds_canonical_out_path: false,
                             },
                             inline_outputs: Vec::new(),
+                            dtlto_fallback,
+                            dtlto_telemetry,
                         },
                         blobs_to_upload: Vec::new(),
                         _staging_guard: None,
@@ -965,10 +1026,16 @@ impl HostOutputBlobReceiver {
 
                 let is_darwin_sysroot = spec.link_mode == LinkMode::ClientVirtualSysroot
                     && is_darwin_target(&spec.target_triple);
+                let is_msvc_sysroot = spec.link_mode == LinkMode::ClientVirtualSysroot
+                    && is_windows_msvc_target(&spec.target_triple);
                 let leak_needles = PathLeakNeedles::canonical_bwrap();
                 let mut path_leaks = CanonicalPathLeaks::default();
                 let mut saw_valid_macho_exe = false;
+                let mut saw_valid_pe_image = false;
                 let mut saw_dsym_dwarf = false;
+                let mut elf_glibc_tracker = ElfGlibcTracker::default();
+                let mut output_delta_tags: HashMap<String, (bool, String)> =
+                    HashMap::with_capacity(done.outputs.len());
 
                 for output in &done.outputs {
                     let rel_path = &output.rel_path;
@@ -983,9 +1050,13 @@ impl HostOutputBlobReceiver {
                         && !rel_path.ends_with(".rmeta")
                         && !rel_path.ends_with(".rlib")
                         && !rel_path.contains(".dSYM/");
+                    let is_pe_image_candidate =
+                        is_msvc_sysroot && is_msvc_pe_image_candidate(rel_path);
                     let should_scan_leak = !is_depfile
                         && !rel_path.ends_with(".rmeta")
+                        && !crate::stub::is_dwo_output(rel_path)
                         && !(is_darwin_sysroot && rel_path.contains(".dSYM/"))
+                        && !(is_msvc_sysroot && is_msvc_skip_leak_scan_ext(rel_path))
                         && !path_leaks.both();
 
                     let Some(blob) = self.received_blobs.get(&output.digest) else {
@@ -1014,16 +1085,22 @@ impl HostOutputBlobReceiver {
                         }
                     }
 
+                    let mut is_linked_binary = false;
                     if let Some(early_outcome) = inspect_output_binary_and_leaks(
                         rel_path,
                         blob,
                         spec,
                         is_darwin_sysroot,
+                        is_msvc_sysroot,
                         is_macho_exe_candidate,
+                        is_pe_image_candidate,
                         should_scan_leak,
                         &leak_needles,
                         &mut path_leaks,
                         &mut saw_valid_macho_exe,
+                        &mut saw_valid_pe_image,
+                        &mut elf_glibc_tracker,
+                        &mut is_linked_binary,
                     )? {
                         return Ok(VerifiedRustcOutputs {
                             outcome: early_outcome,
@@ -1031,6 +1108,15 @@ impl HostOutputBlobReceiver {
                             _staging_guard: None,
                         });
                     }
+                    output_delta_tags
+                        .entry(output.digest.clone())
+                        .and_modify(|(existing_linked, existing_rel)| {
+                            if !*existing_linked && is_linked_binary {
+                                *existing_linked = true;
+                                *existing_rel = rel_path.clone();
+                            }
+                        })
+                        .or_insert_with(|| (is_linked_binary, rel_path.clone()));
                 }
 
                 if is_darwin_sysroot && !saw_valid_macho_exe {
@@ -1038,6 +1124,18 @@ impl HostOutputBlobReceiver {
                         outcome: ExecutionOutcome::LinkFallback {
                             reason:
                                 "Darwin ClientVirtualSysroot link produced no valid ARM64 Mach-O executable"
+                                    .to_string(),
+                            missing_native_libs: Vec::new(),
+                        },
+                        blobs_to_upload: Vec::new(),
+                        _staging_guard: None,
+                    });
+                }
+                if is_msvc_sysroot && !saw_valid_pe_image {
+                    return Ok(VerifiedRustcOutputs {
+                        outcome: ExecutionOutcome::LinkFallback {
+                            reason:
+                                "Windows MSVC ClientVirtualSysroot link produced no valid PE32+ AMD64 image"
                                     .to_string(),
                             missing_native_libs: Vec::new(),
                         },
@@ -1084,15 +1182,22 @@ impl HostOutputBlobReceiver {
                                 blobs_to_upload.push(OutputUploadEntry {
                                     digest: output.digest.clone(),
                                     is_executable: blob.is_executable,
+                                    is_linked_binary: false,
+                                    rel_path: String::new(),
                                     payload: OutputUploadPayload::Bytes(data),
                                 });
                             }
                         }
                         ReceivedBlobPayload::File { path, size_bytes } => {
                             needs_staging_guard = true;
+                            let (is_linked_binary, rel_path) = output_delta_tags
+                                .remove(&output.digest)
+                                .unwrap_or((false, output.rel_path.clone()));
                             blobs_to_upload.push(OutputUploadEntry {
                                 digest: output.digest.clone(),
                                 is_executable: blob.is_executable,
+                                is_linked_binary,
+                                rel_path,
                                 payload: OutputUploadPayload::File { path, size_bytes },
                             });
                         }
@@ -1100,8 +1205,10 @@ impl HostOutputBlobReceiver {
                 }
 
                 let linked_glibc = match spec.link_mode {
-                    LinkMode::WorkerNativeLibc => spec.guest_glibc,
-                    LinkMode::ClientVirtualSysroot => spec.client_sysroot_glibc,
+                    LinkMode::WorkerNativeLibc => elf_glibc_tracker.resolve(spec.guest_glibc),
+                    LinkMode::ClientVirtualSysroot => {
+                        elf_glibc_tracker.resolve(spec.client_sysroot_glibc)
+                    }
                     LinkMode::None | LinkMode::SelfContained => None,
                 };
 
@@ -1119,6 +1226,8 @@ impl HostOutputBlobReceiver {
                             embeds_canonical_out_path: path_leaks.embeds_out,
                         },
                         inline_outputs,
+                        dtlto_fallback,
+                        dtlto_telemetry,
                     },
                     blobs_to_upload,
                     _staging_guard: if needs_staging_guard {
@@ -1269,13 +1378,20 @@ fn inspect_output_binary_and_leaks(
     blob: &ReceivedBlob,
     spec: &HostRustcVerifySpec,
     is_darwin_sysroot: bool,
+    is_msvc_sysroot: bool,
     is_macho_exe_candidate: bool,
+    is_pe_image_candidate: bool,
     should_scan_leak: bool,
     leak_needles: &PathLeakNeedles,
     path_leaks: &mut CanonicalPathLeaks,
     saw_valid_macho_exe: &mut bool,
+    saw_valid_pe_image: &mut bool,
+    elf_glibc_tracker: &mut ElfGlibcTracker,
+    is_linked_binary_out: &mut bool,
 ) -> Result<Option<ExecutionOutcome>, GuestProtocolViolation> {
+    *is_linked_binary_out = false;
     let check_elf = !is_darwin_sysroot
+        && !is_msvc_sysroot
         && matches!(
             spec.link_mode,
             LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
@@ -1292,6 +1408,14 @@ fn inspect_output_binary_and_leaks(
                     }));
                 }
                 *saw_valid_macho_exe = true;
+            } else if is_pe_image_candidate {
+                if let Err(reason) = validate_pe32plus_amd64_image_bytes(data) {
+                    return Ok(Some(ExecutionOutcome::LinkFallback {
+                        reason: format!("invalid Windows PE32+ output {rel_path}: {reason}"),
+                        missing_native_libs: Vec::new(),
+                    }));
+                }
+                *saw_valid_pe_image = true;
             } else if check_elf && is_elf_bytes(data) {
                 if spec.enforce_os_dt_needed {
                     match check_native_elf_dt_needed(data) {
@@ -1320,6 +1444,7 @@ fn inspect_output_binary_and_leaks(
                         missing_native_libs: Vec::new(),
                     }));
                 }
+                elf_glibc_tracker.record_result(&parse_max_glibc_version(data));
             }
 
             if should_scan_leak {
@@ -1327,7 +1452,14 @@ fn inspect_output_binary_and_leaks(
             }
         }
         ReceivedBlobPayload::File { path, size_bytes } => {
-            if !is_macho_exe_candidate && !check_elf && !should_scan_leak {
+            let check_linked_binary_file = spec.link_mode != LinkMode::None
+                && !crate::worker::executor::is_excluded_delta_artifact_path(rel_path);
+            if !is_macho_exe_candidate
+                && !is_pe_image_candidate
+                && !check_elf
+                && !check_linked_binary_file
+                && !should_scan_leak
+            {
                 return Ok(None);
             }
             let mut file = File::open(path).map_err(|e| {
@@ -1337,6 +1469,9 @@ fn inspect_output_binary_and_leaks(
                 ))
             })?;
 
+            let mut this_is_valid_macho_exe = false;
+            let mut this_is_valid_pe_image = false;
+            let mut this_is_elf_linked_image = false;
             if is_macho_exe_candidate {
                 let mut header = [0u8; MACHO_HEADER_64_BYTES];
                 let mut read = 0usize;
@@ -1362,12 +1497,30 @@ fn inspect_output_binary_and_leaks(
                     }));
                 }
                 *saw_valid_macho_exe = true;
-            } else if check_elf
-                && let Err(outcome) =
-                    inspect_opened_elf(&file, rel_path, path, spec.enforce_os_dt_needed)
-            {
-                return Ok(Some(outcome));
+                this_is_valid_macho_exe = true;
+            } else if is_pe_image_candidate {
+                if let Err(reason) = validate_pe32plus_amd64_image_file(&file, *size_bytes) {
+                    return Ok(Some(ExecutionOutcome::LinkFallback {
+                        reason: format!("invalid Windows PE32+ output {rel_path}: {reason}"),
+                        missing_native_libs: Vec::new(),
+                    }));
+                }
+                *saw_valid_pe_image = true;
+                this_is_valid_pe_image = true;
+            } else {
+                if check_elf {
+                    match inspect_opened_elf(&file, rel_path, path, spec.enforce_os_dt_needed) {
+                        Ok(tracker) => elf_glibc_tracker.merge(tracker),
+                        Err(outcome) => return Ok(Some(outcome)),
+                    }
+                }
+                if !is_darwin_sysroot && !is_msvc_sysroot && check_linked_binary_file {
+                    this_is_elf_linked_image =
+                        crate::elf::is_elf_linked_image_from_file(&file).unwrap_or(false);
+                }
             }
+            *is_linked_binary_out = check_linked_binary_file
+                && (this_is_valid_macho_exe || this_is_valid_pe_image || this_is_elf_linked_image);
 
             if should_scan_leak {
                 path_leaks.merge(scan_file_for_canonical_path_leaks(
@@ -1501,228 +1654,31 @@ pub fn verify_rlib_has_no_bitcode_members<R: std::io::Read + std::io::Seek>(
     total_len: u64,
     rel_path: &str,
 ) -> Result<(), GuestProtocolViolation> {
-    if total_len < 8 {
-        return Err(GuestProtocolViolation::Policy(format!(
-            "bitcode shard .rlib {rel_path:?} truncated ({total_len} < 8 bytes)"
-        )));
-    }
-    reader.seek(SeekFrom::Start(0)).map_err(|e| {
-        GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
-    })?;
-    let mut magic = [0u8; 8];
-    reader.read_exact(&mut magic).map_err(|e| {
-        GuestProtocolViolation::Policy(format!("failed reading .rlib magic in {rel_path:?}: {e}"))
-    })?;
-    if &magic == b"!<thin>\n" {
-        return Err(GuestProtocolViolation::Policy(format!(
-            "thin archive not allowed for bitcode shard .rlib {rel_path:?}"
-        )));
-    }
-    if &magic != b"!<arch>\n" {
-        return Err(GuestProtocolViolation::Policy(format!(
-            "invalid ar archive magic in bitcode shard .rlib {rel_path:?}"
-        )));
-    }
+    use crate::worker::rlib_unpack::{ArScanError, scan_ar_members};
 
-    let mut offset: u64 = 8;
-    let mut member_count: usize = 0;
-    let mut gnu_long_names: Vec<u8> = Vec::new();
-    let mut saw_gnu_long_names = false;
-
-    while offset < total_len {
-        if member_count >= MAX_RLIB_AR_MEMBERS {
-            return Err(GuestProtocolViolation::Policy(format!(
-                "bitcode shard .rlib {rel_path:?} exceeded max {MAX_RLIB_AR_MEMBERS} members"
-            )));
-        }
-        member_count += 1;
-
-        let Some(body_start) = offset.checked_add(60).filter(|&end| end <= total_len) else {
-            return Err(GuestProtocolViolation::Policy(format!(
-                "truncated ar member header in .rlib {rel_path:?} at offset {offset}"
-            )));
-        };
-        reader.seek(SeekFrom::Start(offset)).map_err(|e| {
-            GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
-        })?;
-        let mut header = [0u8; 60];
-        reader.read_exact(&mut header).map_err(|e| {
-            GuestProtocolViolation::Policy(format!(
-                "failed reading ar member header in .rlib {rel_path:?}: {e}"
-            ))
-        })?;
-        if &header[58..60] != b"`\n" {
-            return Err(GuestProtocolViolation::Policy(format!(
-                "invalid ar member trailer in .rlib {rel_path:?} at offset {offset}"
-            )));
-        }
-
-        let size_str = std::str::from_utf8(&header[48..58])
-            .map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "non-UTF8 ar member size in .rlib {rel_path:?}: {e}"
-                ))
-            })?
-            .trim();
-        let member_size: u64 = size_str.parse().map_err(|e| {
-            GuestProtocolViolation::Policy(format!(
-                "invalid ar member size {size_str:?} in .rlib {rel_path:?}: {e}"
-            ))
-        })?;
-        let Some(body_end) = body_start
-            .checked_add(member_size)
-            .filter(|&end| end <= total_len)
-        else {
-            return Err(GuestProtocolViolation::Policy(format!(
-                "ar member size {member_size} exceeds .rlib {rel_path:?} total length {total_len}"
-            )));
-        };
-        let next_offset = if (member_size & 1) == 1 && body_end < total_len {
-            body_end.checked_add(1).ok_or_else(|| {
-                GuestProtocolViolation::Policy("ar member offset overflow".to_string())
-            })?
-        } else {
-            body_end
-        };
-
-        let raw_name = std::str::from_utf8(&header[0..16])
-            .map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "non-UTF8 ar member name in .rlib {rel_path:?}: {e}"
-                ))
-            })?
-            .trim_end_matches(' ');
-
-        let (name, payload_start, payload_len) = if raw_name == "/" || raw_name == "/SYM64/" {
-            offset = next_offset;
-            continue;
-        } else if raw_name == "//" {
-            if saw_gnu_long_names {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "duplicate GNU long-name table in .rlib {rel_path:?}"
-                )));
-            }
-            if member_size > MAX_GNU_LONG_NAMES_BYTES {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "GNU long-name table size {member_size} exceeds max {MAX_GNU_LONG_NAMES_BYTES} in .rlib {rel_path:?}"
-                )));
-            }
-            gnu_long_names = vec![0u8; member_size as usize];
-            reader.seek(SeekFrom::Start(body_start)).map_err(|e| {
-                GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
-            })?;
-            reader.read_exact(&mut gnu_long_names).map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "failed reading GNU long-name table in .rlib {rel_path:?}: {e}"
-                ))
-            })?;
-            saw_gnu_long_names = true;
-            offset = next_offset;
-            continue;
-        } else if let Some(off_str) = raw_name.strip_prefix('/') {
-            let name_off: usize = off_str.parse().map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "invalid GNU long-name offset {off_str:?} in .rlib {rel_path:?}: {e}"
-                ))
-            })?;
-            let slice = gnu_long_names.get(name_off..).ok_or_else(|| {
-                GuestProtocolViolation::Policy(format!(
-                    "GNU long-name offset {name_off} out of bounds in .rlib {rel_path:?}"
-                ))
-            })?;
-            let nl_pos = slice.iter().position(|&b| b == b'\n').ok_or_else(|| {
-                GuestProtocolViolation::Policy(format!(
-                    "unterminated GNU long member name at offset {name_off} in .rlib {rel_path:?}"
-                ))
-            })?;
-            let mut name_bytes = &slice[..nl_pos];
-            if let Some(stripped) = name_bytes.strip_suffix(b"/") {
-                name_bytes = stripped;
-            }
-            if name_bytes.contains(&0) {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "embedded NUL byte in GNU long member name in .rlib {rel_path:?}"
-                )));
-            }
-            let name = std::str::from_utf8(name_bytes)
-                .map_err(|e| {
-                    GuestProtocolViolation::Policy(format!(
-                        "non-UTF8 GNU long member name in .rlib {rel_path:?}: {e}"
-                    ))
-                })?
-                .to_string();
-            (name, body_start, member_size)
-        } else if let Some(len_str) = raw_name.strip_prefix("#1/") {
-            let name_len: u64 = len_str.parse().map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "invalid BSD long-name length {len_str:?} in .rlib {rel_path:?}: {e}"
-                ))
-            })?;
-            let max_name_len = (MAX_OUTPUT_REL_PATH_BYTES as u64).min(member_size);
-            if name_len > max_name_len {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "BSD long-name length {name_len} exceeds max {max_name_len} in .rlib {rel_path:?}"
-                )));
-            }
-            let mut name_buf = vec![0u8; name_len as usize];
-            reader.seek(SeekFrom::Start(body_start)).map_err(|e| {
-                GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
-            })?;
-            reader.read_exact(&mut name_buf).map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "failed reading BSD long member name in .rlib {rel_path:?}: {e}"
-                ))
-            })?;
-            let name_raw = std::str::from_utf8(&name_buf).map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "non-UTF8 BSD long member name in .rlib {rel_path:?}: {e}"
-                ))
-            })?;
-            let trimmed = name_raw.trim_end_matches('\0');
-            if trimmed.contains('\0') {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "interior NUL byte in BSD long member name in .rlib {rel_path:?}"
-                )));
-            }
-            let payload_start = body_start.checked_add(name_len).ok_or_else(|| {
-                GuestProtocolViolation::Policy("BSD ar payload offset overflow".to_string())
-            })?;
-            (trimmed.to_string(), payload_start, member_size - name_len)
-        } else {
-            if raw_name.contains('\0') {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "NUL byte in ar member name {raw_name:?} in .rlib {rel_path:?}"
-                )));
-            }
-            (
-                raw_name.trim_end_matches('/').to_string(),
-                body_start,
-                member_size,
-            )
-        };
-
-        if name.ends_with(".rcgu.o") {
-            let is_bc = is_llvm_bitcode_reader(reader, payload_start, payload_len).map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "failed reading .rlib {rel_path:?} member {name:?}: {e}"
-                ))
-            })?;
+    scan_ar_members(reader, total_len, |r, member| {
+        if member.name.ends_with(".rcgu.o") {
+            let is_bc = is_llvm_bitcode_reader(r, member.payload_offset, member.payload_len)?;
             if is_bc {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "bitcode shard .rlib {rel_path:?} contains uncompiled LLVM bitcode member {name:?}"
+                return Err(ArScanError::InvalidFormat(format!(
+                    "bitcode shard .rlib {rel_path:?} contains uncompiled LLVM bitcode member {:?}",
+                    member.name
                 )));
             }
         }
-
-        offset = next_offset;
-    }
-
-    if offset != total_len {
-        return Err(GuestProtocolViolation::Policy(format!(
-            "bitcode shard .rlib {rel_path:?} has trailing bytes ({offset} != {total_len})"
-        )));
-    }
-    Ok(())
+        Ok(())
+    })
+    .map_err(|err| match err {
+        ArScanError::ThinArchive => GuestProtocolViolation::Policy(format!(
+            "thin archive not allowed for bitcode shard .rlib {rel_path:?}"
+        )),
+        ArScanError::InvalidFormat(msg) => {
+            GuestProtocolViolation::Policy(format!("{msg} in .rlib {rel_path:?}"))
+        }
+        ArScanError::Io(e) => GuestProtocolViolation::Policy(format!(
+            "failed reading .rlib {rel_path:?}: {e}"
+        )),
+    })
 }
 
 /// Host-side verifier for an untrusted guest's `RunBitcodeCguJob` response.
@@ -1790,6 +1746,99 @@ pub fn verify_guest_bitcode_outcome(
         obj_bytes: bytes,
         duration_ms: done.duration_ms,
     }))
+}
+
+/// Host-side verifier for an untrusted guest's `RunDtltoBackendJob` response.
+pub fn verify_guest_dtlto_backend_outcome(
+    done: &crate::guest_proto::DtltoBackendJobDone,
+    obj_bytes: Vec<u8>,
+    target_triple: &str,
+) -> Result<
+    Result<crate::worker::bwrap::BwrapDtltoOutput, crate::worker::bwrap::BwrapDtltoError>,
+    GuestProtocolViolation,
+> {
+    if done.error.len() > MAX_GUEST_ERROR_REASON_BYTES {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "dtlto backend error length {} exceeds max {MAX_GUEST_ERROR_REASON_BYTES}",
+            done.error.len()
+        )));
+    }
+    if !done.ok && (done.obj_raw_size > 0 || !done.obj_digest.is_empty() || !obj_bytes.is_empty())
+    {
+        return Err(GuestProtocolViolation::Policy(
+            "failed DtltoBackendJobDone (ok=false) must not carry an object payload".to_string(),
+        ));
+    }
+    if done.ok && done.oom_killed {
+        return Err(GuestProtocolViolation::Policy(
+            "DtltoBackendJobDone cannot have both ok=true and oom_killed=true".to_string(),
+        ));
+    }
+
+    if !done.ok {
+        if done.oom_killed {
+            return Ok(Err(crate::worker::bwrap::BwrapDtltoError::OomKilled {
+                limit_bytes: done.oom_limit_bytes,
+                stderr: done.error.clone(),
+            }));
+        }
+        if done.error == "cancelled" {
+            return Ok(Err(crate::worker::bwrap::BwrapDtltoError::Cancelled));
+        }
+        return Ok(Err(crate::worker::bwrap::BwrapDtltoError::Failed(
+            anyhow::anyhow!("{}", done.error),
+        )));
+    }
+
+    let actual_len = obj_bytes.len() as u64;
+    if actual_len == 0 || actual_len > MAX_BITCODE_OBJECT_BYTES as u64 {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "dtlto backend object size {actual_len} outside 1..={MAX_BITCODE_OBJECT_BYTES}"
+        )));
+    }
+    if actual_len != done.obj_raw_size {
+        return Err(GuestProtocolViolation::IntegrityMismatch {
+            digest: done.obj_digest.clone(),
+            detail: format!(
+                "object byte length {actual_len} does not match declared {}",
+                done.obj_raw_size
+            ),
+        });
+    }
+    CasStore::validate_digest(&done.obj_digest).map_err(|e| {
+        GuestProtocolViolation::Policy(format!("invalid dtlto backend object digest: {e}"))
+    })?;
+    let actual_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+    if actual_digest != done.obj_digest {
+        return Err(GuestProtocolViolation::IntegrityMismatch {
+            digest: done.obj_digest.clone(),
+            detail: format!("host-computed BLAKE3 {actual_digest} does not match header"),
+        });
+    }
+    if !is_valid_object_for_target(&obj_bytes, target_triple) {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "guest dtlto backend output is not a valid object file for target {target_triple:?}"
+        )));
+    }
+
+    Ok(Ok(crate::worker::bwrap::BwrapDtltoOutput {
+        obj_bytes,
+        dwo_bytes: None,
+        duration_ms: done.duration_ms,
+    }))
+}
+
+fn scrub_dtlto_ascii_128(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let scrubbed =
+        crate::telemetry::scrub_secrets_and_paths(raw, &[], crate::telemetry::MAX_REASON_STR_BYTES);
+    scrubbed
+        .chars()
+        .filter(|&c| c.is_ascii_graphic() || c == ' ')
+        .take(128)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1958,13 +2007,15 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 1,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         assert!(matches!(
             r.finish_and_verify_rustc(done, &default_rustc_spec()),
             Err(GuestProtocolViolation::Policy(_))
         ));
 
-        // 4. > 4096 outputs -> Policy
+        // 4. > 16384 outputs -> Policy
         let mut r = HostOutputBlobReceiver::new(None);
         r.begin_blob(EMPTY_BLAKE3_HEX.to_string(), false, 0)
             .unwrap();
@@ -1983,6 +2034,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 1,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         assert!(matches!(
             r.finish_and_verify_rustc(done, &default_rustc_spec()),
@@ -2009,6 +2062,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 1,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         assert!(matches!(
             r.finish_and_verify_rustc(done, &default_rustc_spec()),
@@ -2024,6 +2079,8 @@ mod tests {
             error_or_fallback_reason: "missing lib".to_string(),
             missing_native_libs: vec!["../bad".to_string()],
             duration_ms: 1,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         assert!(matches!(
             r.finish_and_verify_rustc(done, &default_rustc_spec()),
@@ -2065,6 +2122,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 12,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let verified = r
             .finish_and_verify_rustc(done, &default_rustc_spec())
@@ -2079,10 +2138,63 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => {
                 assert!(result.embeds_canonical_src_path);
                 assert!(!result.embeds_canonical_out_path);
                 assert_eq!(inline_outputs.len(), 4);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dwo_output_skips_canonical_path_leak_scan() {
+        let mut r = HostOutputBlobReceiver::new(None);
+        let small_dwo = b"DWO_LEAK:/__shardc__/src/lib.rs".to_vec();
+        let small_digest = blake3::hash(&small_dwo).to_hex().to_string();
+        r.begin_blob(small_digest.clone(), false, small_dwo.len() as u64)
+            .unwrap();
+        r.push_chunk(&small_dwo, true).unwrap();
+
+        let mut large_dwo = vec![0u8; MAX_INLINE_OUTPUT_FILE_BYTES + 64];
+        let leak_slice = b"/__shardc__/src/large.rs";
+        large_dwo[..leak_slice.len()].copy_from_slice(leak_slice);
+        let large_digest = blake3::hash(&large_dwo).to_hex().to_string();
+        r.begin_blob(large_digest.clone(), false, large_dwo.len() as u64)
+            .unwrap();
+        r.push_chunk(&large_dwo, true).unwrap();
+
+        let done = RustcJobDone {
+            outcome_kind: RustcOutcomeKind::Completed as i32,
+            exit_code: 0,
+            outputs: vec![
+                OutputFile {
+                    rel_path: "deps/demo.small.dwo".to_string(),
+                    digest: small_digest,
+                    size_bytes: small_dwo.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "deps/demo.large.dwo".to_string(),
+                    digest: large_digest,
+                    size_bytes: large_dwo.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            error_or_fallback_reason: String::new(),
+            missing_native_libs: Vec::new(),
+            duration_ms: 4,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
+        };
+        let verified = r
+            .finish_and_verify_rustc(done, &default_rustc_spec())
+            .unwrap();
+        match verified.outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert!(!result.embeds_canonical_src_path);
+                assert!(!result.embeds_canonical_out_path);
             }
             other => panic!("expected Completed, got {other:?}"),
         }
@@ -2109,6 +2221,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 5,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let spec = HostRustcVerifySpec {
             link_mode: LinkMode::WorkerNativeLibc,
@@ -2146,6 +2260,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 5,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let darwin_spec = HostRustcVerifySpec {
             link_mode: LinkMode::ClientVirtualSysroot,
@@ -2178,6 +2294,7 @@ mod tests {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
 
         // 1. > 64 KiB stderr -> Policy
@@ -2307,6 +2424,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 1,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let spec = HostRustcVerifySpec {
             link_mode: LinkMode::None,
@@ -2349,13 +2468,13 @@ mod tests {
     #[test]
     fn pipelined_metadata_verifier_enforces_rmeta_extension_size_cap_confirmation_and_non_zero_exit()
     {
-        // 1. > 64 MiB -> Policy
+        // 1. > MAX_GUEST_PIPELINED_RMETA_BYTES (64 MiB) -> Policy
         let mut r = HostOutputBlobReceiver::new(None);
         let err = r
             .begin_pipelined_metadata(RustcPipelinedMetadataHeader {
                 rel_path: "libfoo.rmeta".to_string(),
                 digest: EMPTY_BLAKE3_HEX.to_string(),
-                total_size_bytes: MAX_PIPELINED_RMETA_BYTES as u64 + 1,
+                total_size_bytes: MAX_GUEST_PIPELINED_RMETA_BYTES as u64 + 1,
                 json_artifact_line: Vec::new(),
             })
             .unwrap_err();
@@ -2479,6 +2598,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 10,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let verified = r
             .finish_and_verify_rustc(done.clone(), &default_rustc_spec())
@@ -2514,6 +2635,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 1,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &default_rustc_spec(),
             )
@@ -2546,6 +2669,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 2,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &default_rustc_spec(),
             )
@@ -2714,6 +2839,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 1,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &default_rustc_spec(),
             )
@@ -2742,6 +2869,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 1,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &default_rustc_spec(),
             )
@@ -2833,6 +2962,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 5,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let verified = r
             .finish_and_verify_rustc(done, &default_rustc_spec())
@@ -2844,5 +2975,779 @@ mod tests {
             }
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn verify_rlib_has_no_bitcode_members_handles_coff_nul_longnames_and_blocks_smuggling_and_gnu_nul()
+    {
+        let elf_obj = make_minimal_elf64_le_rel(62, b"clean");
+        let bc = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+
+        // 1. Valid COFF .rlib with \0-terminated `//` table (with and without trailing `\n` pad) -> Ok
+        for coff_longnames in [
+            b"very_long_crate_name.rcgu.o\0".as_slice(),
+            b"very_long_crate_name.rcgu.o\0\n".as_slice(),
+        ] {
+            let mut coff_rlib = b"!<arch>\n".to_vec();
+            push_ar_member(&mut coff_rlib, "/", b"\0\0\0\0");
+            push_ar_member(&mut coff_rlib, "//", coff_longnames);
+            push_ar_member(&mut coff_rlib, "/0", &elf_obj);
+            let mut cur = std::io::Cursor::new(&coff_rlib);
+            verify_rlib_has_no_bitcode_members(&mut cur, coff_rlib.len() as u64, "libcoff.rlib")
+                .unwrap();
+        }
+
+        // 2. COFF .rlib whose long-named `.rcgu.o` contains LLVM_BITCODE_MAGIC -> Policy
+        let mut coff_bc_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut coff_bc_rlib, "/", b"\0\0\0\0");
+        push_ar_member(&mut coff_bc_rlib, "//", b"very_long_crate_name.rcgu.o\0");
+        push_ar_member(&mut coff_bc_rlib, "/0", &bc);
+        let mut cur = std::io::Cursor::new(&coff_bc_rlib);
+        assert!(matches!(
+            verify_rlib_has_no_bitcode_members(
+                &mut cur,
+                coff_bc_rlib.len() as u64,
+                "libcoff_bc.rlib"
+            ),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 3. COFF .rlib with `"evil.rcgu.o/\0"` -> Policy (blocks suffix/path-separator smuggling)
+        let mut coff_smuggle = b"!<arch>\n".to_vec();
+        push_ar_member(&mut coff_smuggle, "/", b"\0\0\0\0");
+        push_ar_member(&mut coff_smuggle, "//", b"evil.rcgu.o/\0");
+        push_ar_member(&mut coff_smuggle, "/0", &elf_obj);
+        let mut cur = std::io::Cursor::new(&coff_smuggle);
+        assert!(matches!(
+            verify_rlib_has_no_bitcode_members(
+                &mut cur,
+                coff_smuggle.len() as u64,
+                "libcoff_smuggle.rlib"
+            ),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 4. GNU .rlib with embedded NUL `b"foo\0bar/\n"` -> Policy ("embedded NUL byte in GNU long member name")
+        let mut gnu_nul = b"!<arch>\n".to_vec();
+        push_ar_member(&mut gnu_nul, "/", b"\0\0\0\0");
+        push_ar_member(&mut gnu_nul, "//", b"foo\0bar/\n");
+        push_ar_member(&mut gnu_nul, "/0", &elf_obj);
+        let mut cur = std::io::Cursor::new(&gnu_nul);
+        let err = verify_rlib_has_no_bitcode_members(&mut cur, gnu_nul.len() as u64, "libgnu_nul.rlib")
+            .unwrap_err();
+        match err {
+            GuestProtocolViolation::Policy(msg) => {
+                assert!(
+                    msg.contains("embedded NUL byte in GNU long member name"),
+                    "unexpected message: {msg}"
+                );
+            }
+            other => panic!("expected Policy error, got {other:?}"),
+        }
+    }
+
+    fn make_synthetic_pe32plus_amd64(total_len: usize, sections: &[(&[u8; 8], u32, &[u8])]) -> Vec<u8> {
+        let e_lfanew: usize = 0x80;
+        let size_of_opt_header: usize = 240;
+        let sec_table_off = e_lfanew + 24 + size_of_opt_header;
+        let sec_table_len = sections.len().max(1) * 40;
+        let mut cursor = sec_table_off + sec_table_len;
+        let data_len: usize = sections.iter().map(|s| s.2.len()).sum();
+        let mut buf = vec![0u8; total_len.max(cursor + data_len)];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+        buf[e_lfanew + 4..e_lfanew + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[e_lfanew + 6..e_lfanew + 8]
+            .copy_from_slice(&(sections.len().max(1) as u16).to_le_bytes());
+        buf[e_lfanew + 20..e_lfanew + 22]
+            .copy_from_slice(&(size_of_opt_header as u16).to_le_bytes());
+        buf[e_lfanew + 22..e_lfanew + 24].copy_from_slice(&0x2022u16.to_le_bytes());
+        buf[e_lfanew + 24..e_lfanew + 26].copy_from_slice(&0x020bu16.to_le_bytes());
+        for (idx, (name, ch, data)) in sections.iter().enumerate() {
+            let sh = sec_table_off + idx * 40;
+            buf[sh..sh + 8].copy_from_slice(*name);
+            buf[sh + 16..sh + 20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            buf[sh + 20..sh + 24].copy_from_slice(&(cursor as u32).to_le_bytes());
+            buf[sh + 36..sh + 40].copy_from_slice(&ch.to_le_bytes());
+            buf[cursor..cursor + data.len()].copy_from_slice(data);
+            cursor += data.len();
+        }
+        buf
+    }
+
+    #[test]
+    fn rustc_verifier_enforces_pe32plus_amd64_and_allows_pdb_lib_exp_auxiliary_outputs() {
+        let msvc_spec = HostRustcVerifySpec {
+            link_mode: LinkMode::ClientVirtualSysroot,
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            guest_glibc: None,
+            client_sysroot_glibc: None,
+            expects_darwin_dsym: false,
+            enforce_os_dt_needed: false,
+        };
+
+        // 1. Valid inline Bytes PE32+ DLL + .pdb/.dll.lib/.dll.exp/.d auxiliary outputs
+        let ro_flags = 0x0000_0040 | 0x4000_0000;
+        let small_pe = make_synthetic_pe32plus_amd64(512, &[(b".rdata\0\0", ro_flags, b"ok\0")]);
+        let pdb_bytes = b"Microsoft C/C++ MSF 7.00 /__shardc__/src/ignored_pdb\0".to_vec();
+        let implib_bytes = b"!<arch>\n".to_vec();
+        let exp_bytes = b"export_table /__shardc__/out/ignored_exp\0".to_vec();
+        let dep_bytes = b"foo.dll:\n".to_vec();
+
+        let mut r = HostOutputBlobReceiver::new(None);
+        let mut outputs = Vec::new();
+        for (rel_path, bytes, is_exec) in [
+            ("foo.dll", &small_pe, true),
+            ("foo.pdb", &pdb_bytes, false),
+            ("foo.dll.lib", &implib_bytes, false),
+            ("foo.dll.exp", &exp_bytes, false),
+            ("foo.d", &dep_bytes, false),
+        ] {
+            let digest = blake3::hash(bytes).to_hex().to_string();
+            r.begin_blob(digest.clone(), is_exec, bytes.len() as u64)
+                .unwrap();
+            r.push_chunk(bytes, true).unwrap();
+            outputs.push(OutputFile {
+                rel_path: rel_path.to_string(),
+                digest,
+                size_bytes: bytes.len() as u64,
+                is_executable: is_exec,
+            });
+        }
+        let verified = r
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs,
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 5,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                },
+                &msvc_spec,
+            )
+            .unwrap();
+        match verified.outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.outputs.len(), 5);
+                assert!(!result.embeds_canonical_src_path);
+                assert!(!result.embeds_canonical_out_path);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 2. Spilled large File payload: first blob triggers path_leaks.both() == true,
+        //    second blob (> MAX_INLINE_OUTPUT_FILE_BYTES -> ReceivedBlobPayload::File) is invalid PE
+        //    and MUST STILL be validated (not skipped by early-return guard!).
+        let leak_pe = make_synthetic_pe32plus_amd64(
+            512,
+            &[(
+                b".rdata\0\0",
+                ro_flags,
+                b"/__shardc__/src/a.rs /__shardc__/out/b.exe\0",
+            )],
+        );
+        let invalid_large_pe = vec![b'X'; MAX_INLINE_OUTPUT_FILE_BYTES + 1024];
+        let mut r2 = HostOutputBlobReceiver::new(None);
+        let leak_digest = blake3::hash(&leak_pe).to_hex().to_string();
+        r2.begin_blob(leak_digest.clone(), true, leak_pe.len() as u64)
+            .unwrap();
+        r2.push_chunk(&leak_pe, true).unwrap();
+        let bad_digest = blake3::hash(&invalid_large_pe).to_hex().to_string();
+        r2.begin_blob(bad_digest.clone(), true, invalid_large_pe.len() as u64)
+            .unwrap();
+        for chunk in invalid_large_pe.chunks(DEFAULT_GUEST_BLOB_CHUNK_BYTES) {
+            let is_last = std::ptr::eq(
+                chunk.as_ptr().wrapping_add(chunk.len()),
+                invalid_large_pe
+                    .as_ptr()
+                    .wrapping_add(invalid_large_pe.len()),
+            );
+            r2.push_chunk(chunk, is_last).unwrap();
+        }
+        let verified_bad = r2
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "good.exe".to_string(),
+                            digest: leak_digest,
+                            size_bytes: leak_pe.len() as u64,
+                            is_executable: true,
+                        },
+                        OutputFile {
+                            rel_path: "forged_large.exe".to_string(),
+                            digest: bad_digest,
+                            size_bytes: invalid_large_pe.len() as u64,
+                            is_executable: true,
+                        },
+                    ],
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 5,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                },
+                &msvc_spec,
+            )
+            .unwrap();
+        assert!(matches!(
+            verified_bad.outcome,
+            ExecutionOutcome::LinkFallback { .. }
+        ));
+
+        // 3. Valid staged large File payload (> MAX_INLINE_OUTPUT_FILE_BYTES) succeeds even when path_leaks.both() is set
+        let valid_large_pe = make_synthetic_pe32plus_amd64(
+            MAX_INLINE_OUTPUT_FILE_BYTES + 2048,
+            &[(b".rdata\0\0", ro_flags, b"clean\0")],
+        );
+        let mut r3 = HostOutputBlobReceiver::new(None);
+        let leak_digest3 = blake3::hash(&leak_pe).to_hex().to_string();
+        r3.begin_blob(leak_digest3.clone(), true, leak_pe.len() as u64)
+            .unwrap();
+        r3.push_chunk(&leak_pe, true).unwrap();
+        let valid_large_digest = blake3::hash(&valid_large_pe).to_hex().to_string();
+        r3.begin_blob(
+            valid_large_digest.clone(),
+            true,
+            valid_large_pe.len() as u64,
+        )
+        .unwrap();
+        for chunk in valid_large_pe.chunks(DEFAULT_GUEST_BLOB_CHUNK_BYTES) {
+            let is_last = std::ptr::eq(
+                chunk.as_ptr().wrapping_add(chunk.len()),
+                valid_large_pe.as_ptr().wrapping_add(valid_large_pe.len()),
+            );
+            r3.push_chunk(chunk, is_last).unwrap();
+        }
+        let verified_large = r3
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "leak.exe".to_string(),
+                            digest: leak_digest3,
+                            size_bytes: leak_pe.len() as u64,
+                            is_executable: true,
+                        },
+                        OutputFile {
+                            rel_path: "big.exe".to_string(),
+                            digest: valid_large_digest,
+                            size_bytes: valid_large_pe.len() as u64,
+                            is_executable: true,
+                        },
+                    ],
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 5,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                },
+                &msvc_spec,
+            )
+            .unwrap();
+        match verified_large.outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert!(result.embeds_canonical_src_path);
+                assert!(result.embeds_canonical_out_path);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 4. Only auxiliary outputs (no PE image) -> LinkFallback
+        let mut r4 = HostOutputBlobReceiver::new(None);
+        let pdb_digest = blake3::hash(&pdb_bytes).to_hex().to_string();
+        r4.begin_blob(pdb_digest.clone(), false, pdb_bytes.len() as u64)
+            .unwrap();
+        r4.push_chunk(&pdb_bytes, true).unwrap();
+        let verified_missing_pe = r4
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "only.pdb".to_string(),
+                        digest: pdb_digest,
+                        size_bytes: pdb_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 2,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                },
+                &msvc_spec,
+            )
+            .unwrap();
+        assert!(matches!(
+            verified_missing_pe.outcome,
+            ExecutionOutcome::LinkFallback { .. }
+        ));
+    }
+
+    #[test]
+    fn verify_guest_dtlto_backend_outcome_handles_ok_oom_cancel_and_rejects_bad_elf() {
+        use crate::guest_proto::DtltoBackendJobDone;
+        use crate::worker::bwrap::BwrapDtltoError;
+
+        let target = "x86_64-unknown-linux-gnu";
+        let valid_elf = make_minimal_elf64_le_rel(62, b"clean\0");
+        let valid_digest = blake3::hash(&valid_elf).to_hex().to_string();
+        let valid_len = valid_elf.len() as u64;
+
+        // 1. Valid ELF succeeds
+        let ok_done = DtltoBackendJobDone {
+            ok: true,
+            obj_digest: valid_digest.clone(),
+            obj_raw_size: valid_len,
+            error: String::new(),
+            duration_ms: 42,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        };
+        let ok_out = verify_guest_dtlto_backend_outcome(&ok_done, valid_elf.clone(), target)
+            .expect("valid ELF must not violate protocol")
+            .expect("valid ELF must return Ok");
+        assert_eq!(ok_out.obj_bytes, valid_elf);
+        assert_eq!(ok_out.duration_ms, 42);
+
+        // 2. oom_killed: true returns Ok(Err(OomKilled)) without protocol violation
+        let oom_done = DtltoBackendJobDone {
+            ok: false,
+            obj_digest: String::new(),
+            obj_raw_size: 0,
+            error: "cgroup OOM kill".to_string(),
+            duration_ms: 15,
+            oom_killed: true,
+            oom_limit_bytes: 4 * 1024 * 1024 * 1024,
+        };
+        let oom_res = verify_guest_dtlto_backend_outcome(&oom_done, Vec::new(), target)
+            .expect("OOM must not trigger GuestProtocolViolation");
+        assert!(matches!(
+            oom_res,
+            Err(BwrapDtltoError::OomKilled {
+                limit_bytes,
+                ref stderr,
+            }) if limit_bytes == 4 * 1024 * 1024 * 1024 && stderr == "cgroup OOM kill"
+        ));
+
+        // 3. cancelled returns Ok(Err(Cancelled))
+        let cancel_done = DtltoBackendJobDone {
+            ok: false,
+            obj_digest: String::new(),
+            obj_raw_size: 0,
+            error: "cancelled".to_string(),
+            duration_ms: 5,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        };
+        let cancel_res = verify_guest_dtlto_backend_outcome(&cancel_done, Vec::new(), target)
+            .expect("cancel must not trigger GuestProtocolViolation");
+        assert!(matches!(cancel_res, Err(BwrapDtltoError::Cancelled)));
+
+        // 4. Digest mismatch returns Err(GuestProtocolViolation::IntegrityMismatch)
+        let bad_digest_done = DtltoBackendJobDone {
+            ok: true,
+            obj_digest: "f".repeat(64),
+            obj_raw_size: valid_len,
+            error: String::new(),
+            duration_ms: 10,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        };
+        assert!(matches!(
+            verify_guest_dtlto_backend_outcome(&bad_digest_done, valid_elf.clone(), target),
+            Err(GuestProtocolViolation::IntegrityMismatch { .. })
+        ));
+
+        // 5. Non-ELF bytes with valid digest returns Err(GuestProtocolViolation::Policy)
+        let non_elf = b"not an elf object".to_vec();
+        let non_elf_digest = blake3::hash(&non_elf).to_hex().to_string();
+        let non_elf_done = DtltoBackendJobDone {
+            ok: true,
+            obj_digest: non_elf_digest,
+            obj_raw_size: non_elf.len() as u64,
+            error: String::new(),
+            duration_ms: 10,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        };
+        assert!(matches!(
+            verify_guest_dtlto_backend_outcome(&non_elf_done, non_elf, target),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 6. !done.ok with non-empty obj_bytes or ok && oom_killed returns Policy violation
+        let bad_fail_done = DtltoBackendJobDone {
+            ok: false,
+            obj_digest: String::new(),
+            obj_raw_size: 0,
+            error: "boom".to_string(),
+            duration_ms: 1,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        };
+        assert!(matches!(
+            verify_guest_dtlto_backend_outcome(&bad_fail_done, vec![1, 2, 3], target),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+        let bad_ok_oom_done = DtltoBackendJobDone {
+            ok: true,
+            obj_digest: valid_digest,
+            obj_raw_size: valid_len,
+            error: String::new(),
+            duration_ms: 1,
+            oom_killed: true,
+            oom_limit_bytes: 1024,
+        };
+        assert!(matches!(
+            verify_guest_dtlto_backend_outcome(&bad_ok_oom_done, valid_elf, target),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 7. HostOutputBlobReceiver clamps dtlto_fallback unless transparent_dtlto=true,
+        //    scrubs/zeros dtlto_telemetry when dtlto_enabled=true, and drops dtlto_telemetry
+        //    completely when dtlto_enabled=false.
+        let mut r = HostOutputBlobReceiver::new(None);
+        r.set_dtlto_enabled(true);
+        r.set_transparent_dtlto(false);
+        let verified_clamped = r
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: Vec::new(),
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 3,
+                    dtlto_fallback: true,
+                    dtlto_telemetry: Some(crate::proto::DtltoJobTelemetry {
+                        jobs: 99,
+                        hits: 88,
+                        misses: 11,
+                        wall_ms: 50,
+                        local_fallback_jobs: 2,
+                        fallback_reason: "Bearer secret_token_123 failed".to_string(),
+                        stage_ms: 12,
+                        thin_link_ms: 7,
+                        parse_dist_ms: 2,
+                        s3_upload_ms: 3,
+                        materialize_ms: 9,
+                        final_link_ms: 15,
+                        prelink_hit: false,
+                        prelink_miss_reason: "miss \x1b[31m\n\t\u{2603} Bearer secret_token_123 ".repeat(8),
+                        used_mold: true,
+                        coord_head_ms: 777,
+                        fleet_compute_ms: 888,
+                        slowest_task_ms: 999,
+                        slowest_bc_name: "spoofed.bc".to_string(),
+                    }),
+                },
+                &default_rustc_spec(),
+            )
+            .unwrap();
+        match verified_clamped.outcome {
+            ExecutionOutcome::Completed {
+                dtlto_fallback,
+                dtlto_telemetry,
+                ..
+            } => {
+                assert!(!dtlto_fallback);
+                let telem = dtlto_telemetry.expect("telemetry preserved");
+                assert_eq!(telem.jobs, 0);
+                assert_eq!(telem.hits, 0);
+                assert_eq!(telem.misses, 0);
+                assert_eq!(telem.wall_ms, 50);
+                assert_eq!(telem.local_fallback_jobs, 2);
+                assert!(!telem.fallback_reason.contains("secret_token_123"));
+                assert_eq!(telem.stage_ms, 12);
+                assert_eq!(telem.thin_link_ms, 7);
+                assert_eq!(telem.parse_dist_ms, 2);
+                assert_eq!(telem.s3_upload_ms, 3);
+                assert_eq!(telem.materialize_ms, 9);
+                assert_eq!(telem.final_link_ms, 15);
+                assert!(!telem.prelink_hit);
+                assert!(telem.used_mold);
+                assert!(telem.prelink_miss_reason.len() <= 128);
+                assert!(telem
+                    .prelink_miss_reason
+                    .chars()
+                    .all(|c| c.is_ascii_graphic() || c == ' '));
+                assert!(!telem.prelink_miss_reason.contains("secret_token_123"));
+                assert_eq!(telem.coord_head_ms, 0);
+                assert_eq!(telem.fleet_compute_ms, 0);
+                assert_eq!(telem.slowest_task_ms, 0);
+                assert!(telem.slowest_bc_name.is_empty());
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        let mut r_trans = HostOutputBlobReceiver::new(None);
+        r_trans.set_dtlto_enabled(true);
+        r_trans.set_transparent_dtlto(true);
+        let verified_trans = r_trans
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: Vec::new(),
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 3,
+                    dtlto_fallback: true,
+                    dtlto_telemetry: None,
+                },
+                &default_rustc_spec(),
+            )
+            .unwrap();
+        assert!(matches!(
+            verified_trans.outcome,
+            ExecutionOutcome::Completed {
+                dtlto_fallback: true,
+                ..
+            }
+        ));
+
+        let mut r_disabled = HostOutputBlobReceiver::new(None);
+        r_disabled.set_dtlto_enabled(false);
+        r_disabled.set_transparent_dtlto(false);
+        let verified_disabled = r_disabled
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: Vec::new(),
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 3,
+                    dtlto_fallback: true,
+                    dtlto_telemetry: Some(crate::proto::DtltoJobTelemetry {
+                        jobs: 5,
+                        hits: 4,
+                        misses: 1,
+                        wall_ms: 10,
+                        local_fallback_jobs: 1,
+                        fallback_reason: "smuggled telemetry".to_string(),
+                        ..Default::default()
+                    }),
+                },
+                &default_rustc_spec(),
+            )
+            .unwrap();
+        assert!(matches!(
+            verified_disabled.outcome,
+            ExecutionOutcome::Completed {
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn guest_verify_client_virtual_sysroot_tightens_linked_glibc_from_verneed_and_fails_closed() {
+        let staging_dir = tempfile::tempdir().unwrap();
+        let client_glibc = GlibcVersion {
+            major: 2,
+            minor: 43,
+        };
+        let spec = HostRustcVerifySpec {
+            link_mode: LinkMode::ClientVirtualSysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            guest_glibc: Some(GlibcVersion {
+                major: 2,
+                minor: 39,
+            }),
+            client_sysroot_glibc: Some(client_glibc),
+            expects_darwin_dsym: false,
+            enforce_os_dt_needed: false,
+        };
+
+        let run_case = |so_bytes: Vec<u8>| -> ExecutionOutcome {
+            let mut r = HostOutputBlobReceiver::new(Some(staging_dir.path().to_path_buf()));
+            let digest = blake3::hash(&so_bytes).to_hex().to_string();
+            r.begin_blob(digest.clone(), true, so_bytes.len() as u64)
+                .unwrap();
+            for chunk in so_bytes.chunks(DEFAULT_GUEST_BLOB_CHUNK_BYTES) {
+                let is_last = std::ptr::eq(
+                    chunk.as_ptr().wrapping_add(chunk.len()),
+                    so_bytes.as_ptr().wrapping_add(so_bytes.len()),
+                );
+                r.push_chunk(chunk, is_last).unwrap();
+            }
+            let verified = r
+                .finish_and_verify_rustc(
+                    RustcJobDone {
+                        outcome_kind: RustcOutcomeKind::Completed as i32,
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "libmacro.so".to_string(),
+                            digest,
+                            size_bytes: so_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        error_or_fallback_reason: String::new(),
+                        missing_native_libs: Vec::new(),
+                        duration_ms: 5,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
+                    },
+                    &spec,
+                )
+                .unwrap();
+            verified.outcome
+        };
+
+        // 1a. Inline Bytes payload with GLIBC_2.35 tightens 2.43 -> 2.35.
+        let small_235 =
+            crate::elf::build_test_elf64_with_verneed(&["libc.so.6"], &[("libc.so.6", &["GLIBC_2.35"])]);
+        assert!(small_235.len() <= MAX_INLINE_OUTPUT_FILE_BYTES);
+        match run_case(small_235) {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(
+                    result.linked_glibc,
+                    Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    })
+                );
+            }
+            other => panic!("expected Completed for small 2.35 ELF, got {other:?}"),
+        }
+
+        // 1b. Staged File payload (> MAX_INLINE_OUTPUT_FILE_BYTES) with GLIBC_2.35 tightens 2.43 -> 2.35.
+        let mut large_235 =
+            crate::elf::build_test_elf64_with_verneed(&["libc.so.6"], &[("libc.so.6", &["GLIBC_2.35"])]);
+        large_235.resize(MAX_INLINE_OUTPUT_FILE_BYTES + 4096, 0);
+        match run_case(large_235) {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(
+                    result.linked_glibc,
+                    Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    })
+                );
+            }
+            other => panic!("expected Completed for large 2.35 ELF, got {other:?}"),
+        }
+
+        // 2a. Inline Bytes payload with GLIBC_PRIVATE still returns Completed (NOT LinkFallback) with fallback 2.43.
+        let small_priv = crate::elf::build_test_elf64_with_verneed(
+            &["libc.so.6"],
+            &[("libc.so.6", &["GLIBC_2.35", "GLIBC_PRIVATE"])],
+        );
+        match run_case(small_priv) {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.linked_glibc, Some(client_glibc));
+            }
+            other => panic!("expected Completed (not LinkFallback) for small GLIBC_PRIVATE ELF, got {other:?}"),
+        }
+
+        // 2b. Staged File payload with GLIBC_PRIVATE still returns Completed (NOT LinkFallback) with fallback 2.43.
+        let mut large_priv = crate::elf::build_test_elf64_with_verneed(
+            &["libc.so.6"],
+            &[("libc.so.6", &["GLIBC_2.35", "GLIBC_PRIVATE"])],
+        );
+        large_priv.resize(MAX_INLINE_OUTPUT_FILE_BYTES + 4096, 0);
+        match run_case(large_priv) {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.linked_glibc, Some(client_glibc));
+            }
+            other => panic!("expected Completed (not LinkFallback) for large GLIBC_PRIVATE ELF, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn finish_and_verify_rustc_tags_linked_binary_outputs() {
+        let staging_dir = tempfile::tempdir().unwrap();
+        let spec = HostRustcVerifySpec {
+            link_mode: LinkMode::SelfContained,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            guest_glibc: None,
+            client_sysroot_glibc: None,
+            expects_darwin_dsym: false,
+            enforce_os_dt_needed: false,
+        };
+
+        let make_elf = |e_type: u16, fill: u8| -> Vec<u8> {
+            let mut buf = vec![fill; MAX_INLINE_OUTPUT_FILE_BYTES + 4096];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 2; // ELFCLASS64
+            buf[5] = 1; // ELFDATA2LSB
+            buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+            buf
+        };
+
+        let exec_bytes = make_elf(2, 0x11);
+        let dyn_bytes = make_elf(3, 0x22);
+        let rel_obj_bytes = make_elf(1, 0x33);
+        let dwp_bytes = make_elf(1, 0x44);
+        let mut rlib_bytes = vec![0x55u8; MAX_INLINE_OUTPUT_FILE_BYTES + 4096];
+        rlib_bytes[0..8].copy_from_slice(b"!<arch>\n");
+
+        let mut r = HostOutputBlobReceiver::new(Some(staging_dir.path().to_path_buf()));
+        let mut outputs = Vec::new();
+        for (rel_path, bytes, is_exec) in [
+            ("deps/app_bin", &exec_bytes, true),
+            ("deps/libfoo.so", &dyn_bytes, true),
+            ("deps/foo.o", &rel_obj_bytes, false),
+            ("deps/app_bin.dwp", &dwp_bytes, false),
+            ("deps/libfoo.rlib", &rlib_bytes, false),
+        ] {
+            let digest = blake3::hash(bytes).to_hex().to_string();
+            r.begin_blob(digest.clone(), is_exec, bytes.len() as u64)
+                .unwrap();
+            for chunk in bytes.chunks(DEFAULT_GUEST_BLOB_CHUNK_BYTES) {
+                let is_last = std::ptr::eq(
+                    chunk.as_ptr().wrapping_add(chunk.len()),
+                    bytes.as_ptr().wrapping_add(bytes.len()),
+                );
+                r.push_chunk(chunk, is_last).unwrap();
+            }
+            outputs.push(OutputFile {
+                rel_path: rel_path.to_string(),
+                digest,
+                size_bytes: bytes.len() as u64,
+                is_executable: is_exec,
+            });
+        }
+
+        let verified = r
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs,
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 5,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                },
+                &spec,
+            )
+            .unwrap();
+        assert!(matches!(verified.outcome, ExecutionOutcome::Completed { .. }));
+        assert_eq!(verified.blobs_to_upload.len(), 5);
+
+        let by_rel: HashMap<&str, &OutputUploadEntry> = verified
+            .blobs_to_upload
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e))
+            .collect();
+        assert!(by_rel["deps/app_bin"].is_linked_binary);
+        assert!(by_rel["deps/libfoo.so"].is_linked_binary);
+        assert!(!by_rel["deps/foo.o"].is_linked_binary);
+        assert!(!by_rel["deps/app_bin.dwp"].is_linked_binary);
+        assert!(!by_rel["deps/libfoo.rlib"].is_linked_binary);
     }
 }

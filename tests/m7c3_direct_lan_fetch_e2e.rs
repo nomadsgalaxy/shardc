@@ -1009,8 +1009,11 @@ fn sample_toolchain() -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -1060,6 +1063,8 @@ fn make_rlib_execute_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -1716,6 +1721,9 @@ async fn m7c3_e2e_ssrf_invalid_advertise_url_rejected_across_layers() {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await

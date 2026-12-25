@@ -307,8 +307,11 @@ fn sample_toolchain() -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -318,6 +321,7 @@ fn sample_clang() -> ClangToolchainInfo {
         version_banner: "clang version 19.1.7".to_string(),
         supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
         supported_languages: vec!["c".to_string()],
+        target_capabilities: Vec::new(),
     }
 }
 
@@ -367,10 +371,14 @@ impl MockWorker {
                 supports_ws_manifest: false,
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
+                supports_ws_extra_files: false,
                 clang: Some(sample_clang()),
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes: 0,
+                dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await
@@ -457,6 +465,9 @@ impl MockWorker {
                     }),
                     duration_ms: 10,
                     inline_outputs,
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -629,6 +640,8 @@ fn make_rust_exec_request(
         driver_kind: DriverKind::Rustc as i32,
         rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -650,6 +663,7 @@ fn make_c_exec_request(tag: &str, session_id: &str) -> ExecuteCRequest {
         session_id: session_id.to_string(),
         local_idle_slots: 0,
         prefer_remote_queue: false,
+        msvc_compat_version: String::new(),
     }
 }
 

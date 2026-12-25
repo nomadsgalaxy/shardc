@@ -617,6 +617,9 @@ impl MockNightlyWorker {
                     }),
                     inline_outputs: vec![encode_inline_blob(digest, bytes.to_vec())],
                     duration_ms: 15,
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -641,6 +644,9 @@ impl MockNightlyWorker {
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -756,8 +762,11 @@ fn nightly_toolchain_info() -> ToolchainInfo {
         parallel_frontend_supported: true,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -807,6 +816,8 @@ fn make_nightly_execute_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 

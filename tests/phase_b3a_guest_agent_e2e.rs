@@ -511,6 +511,9 @@ fn build_rustc_job_req(
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        dtlto_enabled: false,
+        dtlto_llvm_major: 0,
     }
 }
 
@@ -934,6 +937,7 @@ async fn b3a_e2e_rustc_compile_and_link_inside_guest_bwrap_seccomp_with_host_ver
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed for guest rlib compile, got {other:?}"),
     };
@@ -1042,6 +1046,7 @@ fn main() {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed for guest binary link, got {other:?}"),
     };
@@ -1050,11 +1055,6 @@ fn main() {
         0,
         "guest bin stderr: {}",
         String::from_utf8_lossy(&bin_result.stderr)
-    );
-    assert_eq!(
-        bin_result.linked_glibc,
-        Some(expected_glibc),
-        "host verifier must authoritatively set linked_glibc"
     );
     assert!(
         bin_result.embeds_canonical_src_path,
@@ -1080,6 +1080,20 @@ fn main() {
         assert!(*is_exec);
         assert_eq!(bytes.len() as u64, exe_output.size_bytes);
         assert_eq!(blake3::hash(bytes).to_hex().as_str(), exe_output.digest);
+        let expected_verneed = shardc::elf::parse_max_glibc_version(bytes)
+            .ok()
+            .flatten()
+            .map(|(major, minor)| GlibcVersion { major, minor })
+            .unwrap_or(expected_glibc);
+        assert_eq!(
+            bin_result.linked_glibc,
+            Some(expected_verneed),
+            "host verifier must authoritatively set linked_glibc"
+        );
+        assert!(
+            (expected_verneed.major, expected_verneed.minor)
+                <= (expected_glibc.major, expected_glibc.minor)
+        );
     }
 
     let exe_bytes = extract_verified_output_bytes(exe_output, &bin_inline, &bin_uploader);
@@ -1151,6 +1165,7 @@ async fn b3a_e2e_clang_compile_inside_guest_bwrap_seccomp_with_host_object_verif
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         }),
         preprocessed_total_bytes: c_src.len() as u64,
         timeout_ms: JOB_TIMEOUT.as_millis() as u64,
@@ -1269,6 +1284,7 @@ pub fn block_until_cancelled(_input: TokenStream) -> TokenStream {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed for slow_macro proc-macro build, got {other:?}"),
     };
@@ -1489,6 +1505,9 @@ fn dummy_rustc_job_req(job_id: &str) -> RunRustcJobRequest {
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        dtlto_enabled: false,
+        dtlto_llvm_major: 0,
     }
 }
 
@@ -1727,6 +1746,8 @@ async fn b3a_e2e_adversarial_malicious_guest_triggers_host_protocol_violation_an
                         error_or_fallback_reason: String::new(),
                         missing_native_libs: Vec::new(),
                         duration_ms: 2,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     })),
                 },
             )
@@ -1829,6 +1850,7 @@ async fn b3a_e2e_adversarial_malicious_guest_triggers_host_protocol_violation_an
                 session_id: String::new(),
                 local_idle_slots: 0,
                 prefer_remote_queue: false,
+                msvc_compat_version: String::new(),
             }),
             preprocessed_total_bytes: c_src.len() as u64,
             timeout_ms: 5_000,

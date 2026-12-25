@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -447,17 +448,18 @@ fn relative_path_from_to(base_rel: &Path, target_rel: &Path) -> String {
         common += 1;
     }
 
-    let mut out = PathBuf::new();
+    let mut parts: Vec<String> =
+        Vec::with_capacity((base_comps.len() - common) + (target_comps.len() - common));
     for _ in 0..(base_comps.len() - common) {
-        out.push("..");
+        parts.push("..".to_string());
     }
     for comp in &target_comps[common..] {
-        out.push(comp);
+        parts.push(comp.to_string_lossy().into_owned());
     }
-    if out.as_os_str().is_empty() {
+    if parts.is_empty() {
         ".".to_string()
     } else {
-        out.to_string_lossy().into_owned()
+        parts.join("/")
     }
 }
 
@@ -574,7 +576,7 @@ pub(crate) fn tree_dir_allowed(
     true
 }
 
-fn is_versioned_shared_object_name(file_name: &str) -> bool {
+pub(crate) fn is_versioned_shared_object_name(file_name: &str) -> bool {
     let Some((prefix, suffix)) = file_name.split_once(".so.") else {
         return false;
     };
@@ -597,11 +599,15 @@ fn is_versioned_shared_object_name(file_name: &str) -> bool {
 ///   pointing to `b"PE\0\0"`
 /// Returns `false` on any I/O error, symlink (`ELOOP`), non-regular file, or short file.
 pub(crate) fn is_compiled_native_binary(path: &Path) -> bool {
-    let Ok(mut file) = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    else {
+    #[cfg(not(unix))]
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let Ok(mut file) = opts.open(path) else {
         return false;
     };
     if !file.metadata().is_ok_and(|m| m.is_file()) {
@@ -695,14 +701,17 @@ pub(crate) fn tree_entry_allowed_with_path(
     if exclusions.keep_rel_paths.iter().any(|k| k == rel_str) {
         return true;
     }
-    let ext = Path::new(rel_str).extension().and_then(|e| e.to_str());
+    let ext = Path::new(rel_str)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
     if exclusions.out_dir_hygiene {
         let file_name = Path::new(rel_str)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
         if matches!(
-            ext,
+            ext.as_deref(),
             Some(
                 "o" | "obj"
                     | "d"
@@ -724,7 +733,9 @@ pub(crate) fn tree_entry_allowed_with_path(
             return false;
         }
     }
-    if !exclusions.dedup_archive_rel_dirs.is_empty() && matches!(ext, Some("a" | "lib")) {
+    if !exclusions.dedup_archive_rel_dirs.is_empty()
+        && matches!(ext.as_deref(), Some("a" | "lib"))
+    {
         let parent_dir = rel_str.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if exclusions
             .dedup_archive_rel_dirs
@@ -872,6 +883,20 @@ fn write_str(h: &mut blake3::Hasher, s: &str) {
     h.update(s.as_bytes());
 }
 
+#[cfg(not(unix))]
+fn system_time_to_unix_parts(t: Option<SystemTime>) -> (i64, i64) {
+    match t {
+        Some(ts) => match ts.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, i64::from(d.subsec_nanos())),
+            Err(e) => {
+                let d = e.duration();
+                (-(d.as_secs() as i64), -i64::from(d.subsec_nanos()))
+            }
+        },
+        None => (0, 0),
+    }
+}
+
 /// Computes a deterministic stat-only BLAKE3 fingerprint and racy-mtime flag for a directory tree.
 pub fn fingerprint_directory(
     root_norm: &Path,
@@ -887,7 +912,9 @@ pub fn fingerprint_directory(
     let Some(saw_tracked_path) =
         walk_tree_items(root_norm, exclusions, track_rel_path, |item| {
             match item {
-                WalkTreeItem::Regular { rel_str, meta, .. } => {
+                WalkTreeItem::Regular { rel_str, path, meta } => {
+                    #[cfg(unix)]
+                    let _ = &path;
                     let Some(next_total) = total_file_bytes.checked_add(meta.len()) else {
                         return Ok(false);
                     };
@@ -898,16 +925,37 @@ pub fn fingerprint_directory(
                     if is_racy_mtime(&meta, now) {
                         is_racy = true;
                     }
-                    let is_executable = u8::from((meta.permissions().mode() & 0o111) != 0);
+                    let is_executable =
+                        u8::from(crate::platform::metadata_is_unix_executable(&meta));
+                    #[cfg(unix)]
+                    let (dev, ino, mtime, mtime_nsec, ctime, ctime_nsec) = (
+                        meta.dev(),
+                        meta.ino(),
+                        meta.mtime(),
+                        meta.mtime_nsec(),
+                        meta.ctime(),
+                        meta.ctime_nsec(),
+                    );
+                    #[cfg(not(unix))]
+                    let (dev, ino, mtime, mtime_nsec, ctime, ctime_nsec) = {
+                        let (dev, ino) = crate::platform::file_identity_from_path(path)
+                            .map(|id| (id.dev, id.ino))
+                            .unwrap_or((0, 0));
+                        let (mtime, mtime_nsec) =
+                            system_time_to_unix_parts(meta.modified().ok());
+                        let (ctime, ctime_nsec) =
+                            system_time_to_unix_parts(meta.created().ok());
+                        (dev, ino, mtime, mtime_nsec, ctime, ctime_nsec)
+                    };
                     records.push(StatRecord::Regular {
                         rel_path: rel_str,
                         len: meta.len(),
-                        dev: meta.dev(),
-                        ino: meta.ino(),
-                        mtime: meta.mtime(),
-                        mtime_nsec: meta.mtime_nsec(),
-                        ctime: meta.ctime(),
-                        ctime_nsec: meta.ctime_nsec(),
+                        dev,
+                        ino,
+                        mtime,
+                        mtime_nsec,
+                        ctime,
+                        ctime_nsec,
                         is_executable,
                     });
                 }
@@ -1011,7 +1059,7 @@ pub fn pack_directory(
                         return Ok(false);
                     }
                     total_file_bytes = actual_total;
-                    let is_executable = (meta.permissions().mode() & 0o111) != 0;
+                    let is_executable = crate::platform::metadata_is_unix_executable(&meta);
                     entries.push(TreeEntry {
                         rel_path: rel_str,
                         kind: TreeEntryKind::Regular {
@@ -1045,20 +1093,18 @@ pub fn pack_directory(
     }))
 }
 
-/// Unpacks a validated `MRTB0001` bundle into `dest_dir` and marks files, subdirs, and `dest_dir` read-only.
-pub fn unpack_to_readonly_dir(
-    bundle_bytes: &[u8],
+fn unpack_entries_inner(
+    entries: &[TreeEntry],
     dest_dir: &Path,
-    max_total_file_bytes: u64,
+    readonly: bool,
 ) -> anyhow::Result<u64> {
-    let entries = decode_tree_bundle(bundle_bytes, max_total_file_bytes)?;
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("failed to create unpack dest_dir {}", dest_dir.display()))?;
 
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     let mut total_file_bytes: u64 = 0;
 
-    for entry in &entries {
+    for entry in entries {
         let rel_path = Path::new(&entry.rel_path);
         let dest = dest_dir.join(rel_path);
 
@@ -1103,10 +1149,22 @@ pub fn unpack_to_readonly_dir(
                 is_executable,
                 data,
             } => {
-                fs::write(&dest, data)
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                opts.custom_flags(libc::O_NOFOLLOW);
+                let mut file = opts
+                    .open(&dest)
+                    .with_context(|| format!("failed to create unpacked file {}", dest.display()))?;
+                file.write_all(data)
                     .with_context(|| format!("failed to write unpacked file {}", dest.display()))?;
-                let mode = if *is_executable { 0o555 } else { 0o444 };
-                fs::set_permissions(&dest, fs::Permissions::from_mode(mode)).with_context(
+                let mode = match (readonly, *is_executable) {
+                    (true, true) => 0o555,
+                    (true, false) => 0o444,
+                    (false, true) => 0o755,
+                    (false, false) => 0o644,
+                };
+                crate::platform::set_file_unix_mode(&file, mode).with_context(
                     || format!("failed to chmod unpacked file {}", dest.display()),
                 )?;
                 total_file_bytes = total_file_bytes
@@ -1114,13 +1172,20 @@ pub fn unpack_to_readonly_dir(
                     .ok_or_else(|| anyhow::anyhow!("unpacked byte count overflow"))?;
             }
             TreeEntryKind::Symlink { target } => {
+                #[cfg(unix)]
                 symlink(target, &dest).with_context(|| {
                     format!("failed to create symlink {} -> {target}", dest.display())
                 })?;
+                #[cfg(not(unix))]
+                anyhow::bail!(
+                    "cannot unpack symlink {} -> {target} on non-Unix platform",
+                    dest.display()
+                );
             }
         }
     }
 
+    let dir_mode = if readonly { 0o555 } else { 0o755 };
     let mut dirs: Vec<PathBuf> = created_dirs.into_iter().collect();
     dirs.sort_by(|a, b| {
         b.components()
@@ -1129,21 +1194,82 @@ pub fn unpack_to_readonly_dir(
             .then_with(|| b.cmp(a))
     });
     for dir in dirs {
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))
-            .with_context(|| format!("failed to chmod 0o555 dir {}", dir.display()))?;
+        crate::platform::set_unix_mode(&dir, dir_mode)
+            .with_context(|| format!("failed to chmod {dir_mode:#o} dir {}", dir.display()))?;
     }
-    fs::set_permissions(dest_dir, fs::Permissions::from_mode(0o555))
-        .with_context(|| format!("failed to chmod 0o555 root dir {}", dest_dir.display()))?;
+    crate::platform::set_unix_mode(dest_dir, dir_mode).with_context(|| {
+        format!(
+            "failed to chmod {dir_mode:#o} root dir {}",
+            dest_dir.display()
+        )
+    })?;
 
     Ok(total_file_bytes)
+}
+
+/// Unpacks a validated `MRTB0001` bundle into `dest_dir` and marks files, subdirs, and `dest_dir` read-only.
+pub fn unpack_to_readonly_dir(
+    bundle_bytes: &[u8],
+    dest_dir: &Path,
+    max_total_file_bytes: u64,
+) -> anyhow::Result<u64> {
+    let entries = decode_tree_bundle(bundle_bytes, max_total_file_bytes)?;
+    unpack_entries_inner(&entries, dest_dir, true)
+}
+
+/// Unpacks already-decoded `TreeEntry`s into an empty writable `dest_dir`
+/// (`0o755` executable / `0o644` regular files, `0o755` directories — never read-only).
+/// Re-validates every entry (`validate_bundle_rel_path`, `validate_bundle_symlink_target`,
+/// `check_no_prefix_collisions`, `max_total_file_bytes`), creates files with
+/// `OpenOptions::new().write(true).create_new(true)` + `O_NOFOLLOW` on Unix, and
+/// shares the core unpack implementation with `unpack_to_readonly_dir`.
+pub fn unpack_entries_to_writable_dir(
+    entries: &[TreeEntry],
+    dest_dir: &Path,
+    max_total_file_bytes: u64,
+) -> anyhow::Result<u64> {
+    if entries.len() > MAX_TREE_BUNDLE_ENTRIES as usize {
+        anyhow::bail!(
+            "tree bundle entry count {} exceeds max {}",
+            entries.len(),
+            MAX_TREE_BUNDLE_ENTRIES
+        );
+    }
+    let mut seen_paths: HashSet<&str> = HashSet::with_capacity(entries.len());
+    let mut total_file_bytes: u64 = 0;
+    for entry in entries {
+        validate_bundle_rel_path(&entry.rel_path)?;
+        if !seen_paths.insert(entry.rel_path.as_str()) {
+            anyhow::bail!("duplicate tree bundle rel_path: {:?}", entry.rel_path);
+        }
+        match &entry.kind {
+            TreeEntryKind::Regular { data, .. } => {
+                total_file_bytes = total_file_bytes
+                    .checked_add(data.len() as u64)
+                    .ok_or_else(|| anyhow::anyhow!("tree bundle file byte total overflow"))?;
+                if total_file_bytes > max_total_file_bytes {
+                    anyhow::bail!(
+                        "tree bundle total file bytes {total_file_bytes} exceeds max {max_total_file_bytes}"
+                    );
+                }
+            }
+            TreeEntryKind::Symlink { target } => {
+                validate_bundle_symlink_target(&entry.rel_path, target)?;
+            }
+        }
+    }
+    check_no_prefix_collisions(entries)?;
+    unpack_entries_inner(entries, dest_dir, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
+    #[cfg(unix)]
     fn make_dirs_writable(root: &Path) {
         for entry in WalkDir::new(root)
             .follow_links(false)
@@ -1431,13 +1557,16 @@ mod tests {
         fs::write(root.join("sub/.cargo-ok"), "keep-nested").unwrap();
         fs::write(root.join("README.md"), "# readme\n").unwrap();
 
-        // Valid internal absolute symlink -> converted to canonical relative target
-        symlink(root.join("src/lib.rs"), root.join("sub/abs_link.rs")).unwrap();
-        // Escaping symlinks -> skipped
-        symlink("/etc/passwd", root.join("sub/outside_abs")).unwrap();
-        symlink("../../outside", root.join("sub/outside_rel")).unwrap();
-        // Root-pointing symlink -> skipped
-        symlink("..", root.join("sub/root_rel")).unwrap();
+        #[cfg(unix)]
+        {
+            // Valid internal absolute symlink -> converted to canonical relative target
+            symlink(root.join("src/lib.rs"), root.join("sub/abs_link.rs")).unwrap();
+            // Escaping symlinks -> skipped
+            symlink("/etc/passwd", root.join("sub/outside_abs")).unwrap();
+            symlink("../../outside", root.join("sub/outside_rel")).unwrap();
+            // Root-pointing symlink -> skipped
+            symlink("..", root.join("sub/root_rel")).unwrap();
+        }
 
         let exclusions = TreePackExclusions {
             skip_standard_dirs: true,
@@ -1453,17 +1582,18 @@ mod tests {
 
         let decoded = decode_tree_bundle(&packed.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
         let rels: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
-        assert_eq!(
-            rels,
-            vec![
-                "Cargo.toml",
-                "README.md",
-                "src/lib.rs",
-                "src/target/mod.rs",
-                "sub/.cargo-ok",
-                "sub/abs_link.rs",
-            ]
-        );
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut expected_rels = vec![
+            "Cargo.toml",
+            "README.md",
+            "src/lib.rs",
+            "src/target/mod.rs",
+            "sub/.cargo-ok",
+        ];
+        #[cfg(unix)]
+        expected_rels.push("sub/abs_link.rs");
+        assert_eq!(rels, expected_rels);
+        #[cfg(unix)]
         assert_eq!(
             decoded
                 .iter()
@@ -1566,20 +1696,23 @@ mod tests {
             .unwrap();
         assert_ne!(clean_fp.fingerprint, edited_fp.fingerprint);
 
-        // Flip executable mode -> fingerprint changes
-        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o755)).unwrap();
-        let mode_fp = fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 1024 * 1024)
-            .unwrap()
-            .unwrap();
-        assert_ne!(edited_fp.fingerprint, mode_fp.fingerprint);
+        #[cfg(unix)]
+        {
+            // Flip executable mode -> fingerprint changes
+            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let mode_fp = fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 1024 * 1024)
+                .unwrap()
+                .unwrap();
+            assert_ne!(edited_fp.fingerprint, mode_fp.fingerprint);
 
-        // Add and edit symlink -> fingerprint changes
-        let link_path = root.join("src/link.rs");
-        symlink("lib.rs", &link_path).unwrap();
-        let link_fp = fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 1024 * 1024)
-            .unwrap()
-            .unwrap();
-        assert_ne!(mode_fp.fingerprint, link_fp.fingerprint);
+            // Add and edit symlink -> fingerprint changes
+            let link_path = root.join("src/link.rs");
+            symlink("lib.rs", &link_path).unwrap();
+            let link_fp = fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 1024 * 1024)
+                .unwrap()
+                .unwrap();
+            assert_ne!(mode_fp.fingerprint, link_fp.fingerprint);
+        }
 
         // Future mtime -> is_racy = true
         let future = SystemTime::now() + Duration::from_secs(60);
@@ -1595,6 +1728,7 @@ mod tests {
         assert!(future_fp.is_racy);
     }
 
+    #[cfg(unix)]
     #[test]
     fn unpack_to_readonly_dir_sets_permissions_and_preserves_symlinks() {
         let mut entries = vec![
@@ -1718,6 +1852,7 @@ mod tests {
         fs::write(root.join("baz.d"), b"dep").unwrap();
         fs::write(root.join("qux.dep"), b"dep").unwrap();
         fs::write(root.join("dbg.pdb"), b"pdb").unwrap();
+        #[cfg(unix)]
         symlink(root.join("gen.rs"), root.join("link_to_obj.o")).unwrap();
         fs::write(root.join("CMakeFiles/a.o"), b"cmake_obj").unwrap();
         fs::write(root.join("CMakeFiles/meta.txt"), b"cmake_meta").unwrap();
@@ -1782,24 +1917,24 @@ mod tests {
             .unwrap();
         let decoded_off = decode_tree_bundle(&packed_off.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
         let rels_off: Vec<&str> = decoded_off.iter().map(|e| e.rel_path.as_str()).collect();
-        assert_eq!(
-            rels_off,
-            vec![
-                "CMakeFiles/a.o",
-                "CMakeFiles/meta.txt",
-                "bar.obj",
-                "baz.d",
-                "dbg.pdb",
-                "foo.o",
-                "gen.rs",
-                "keep_root.o",
-                "link_to_obj.o",
-                "qux.dep",
-                "sub/CMakeFiles/drop.o",
-                "sub/CMakeFiles/drop.txt",
-                "sub/CMakeFiles/keep.o",
-            ]
-        );
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut expected_off = vec![
+            "CMakeFiles/a.o",
+            "CMakeFiles/meta.txt",
+            "bar.obj",
+            "baz.d",
+            "dbg.pdb",
+            "foo.o",
+            "gen.rs",
+            "keep_root.o",
+            "qux.dep",
+            "sub/CMakeFiles/drop.o",
+            "sub/CMakeFiles/drop.txt",
+            "sub/CMakeFiles/keep.o",
+        ];
+        #[cfg(unix)]
+        expected_off.insert(8, "link_to_obj.o");
+        assert_eq!(rels_off, expected_off);
     }
 
     #[test]
@@ -1812,6 +1947,7 @@ mod tests {
         fs::write(root.join("gen.rs"), b"pub fn g() {}\n").unwrap();
         fs::write(root.join("libroot.a"), b"arch_root").unwrap();
         fs::write(root.join("root.lib"), b"lib_root").unwrap();
+        #[cfg(unix)]
         symlink(root.join("gen.rs"), root.join("symlink_root.a")).unwrap();
         fs::write(root.join("keep.a"), b"arch_keep").unwrap();
         fs::write(root.join("build/libsub.a"), b"arch_sub").unwrap();
@@ -1851,9 +1987,12 @@ mod tests {
         assert!(is_compiled_native_binary(&elf));
 
         // Symlink to ELF must return false (O_NOFOLLOW).
-        let elf_link = root.join("prog_link");
-        symlink(&elf, &elf_link).unwrap();
-        assert!(!is_compiled_native_binary(&elf_link));
+        #[cfg(unix)]
+        {
+            let elf_link = root.join("prog_link");
+            symlink(&elf, &elf_link).unwrap();
+            assert!(!is_compiled_native_binary(&elf_link));
+        }
 
         // Mach-O 32/64-bit
         for (i, magic) in [
@@ -1939,8 +2078,11 @@ mod tests {
         fs::write(root.join("libx.so"), b"so").unwrap();
         fs::write(root.join("libx.so.1.2"), b"versioned so").unwrap();
         fs::write(root.join("libx.so.rs"), b"pub fn kept() {}\n").unwrap();
-        fs::write(root.join("foo.so.."), b"kept").unwrap();
-        fs::write(root.join("foo.so.1."), b"kept").unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(root.join("foo.so.."), b"kept").unwrap();
+            fs::write(root.join("foo.so.1."), b"kept").unwrap();
+        }
         fs::write(root.join(".so.1"), b"kept").unwrap();
         fs::write(root.join("liby.dylib"), b"dylib").unwrap();
         fs::write(root.join("z.dll"), b"dll").unwrap();
@@ -1951,9 +2093,7 @@ mod tests {
 
         let script = root.join("gen.rs");
         fs::write(&script, b"#!/usr/bin/env rust\npub const V: u32 = 7;\n").unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        crate::platform::set_unix_mode(&script, 0o755).unwrap();
 
         let exclusions = TreePackExclusions {
             out_dir_hygiene: true,
@@ -1966,16 +2106,143 @@ mod tests {
             .unwrap();
         let decoded = decode_tree_bundle(&packed.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
         let rels: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
-        assert_eq!(
-            rels,
-            vec![
-                ".so.1",
-                "bin/kept_tool",
-                "foo.so..",
-                "foo.so.1.",
-                "gen.rs",
-                "libx.so.rs",
-            ]
-        );
+        #[cfg(unix)]
+        let expected = vec![
+            ".so.1",
+            "bin/kept_tool",
+            "foo.so..",
+            "foo.so.1.",
+            "gen.rs",
+            "libx.so.rs",
+        ];
+        #[cfg(not(unix))]
+        let expected = vec![".so.1", "bin/kept_tool", "gen.rs", "libx.so.rs"];
+        assert_eq!(rels, expected);
+    }
+
+    #[test]
+    fn relative_path_from_to_always_uses_forward_slashes() {
+        let base = PathBuf::from("a").join("b");
+        let target = PathBuf::from("a").join("c").join("d.rs");
+        assert_eq!(relative_path_from_to(&base, &target), "../c/d.rs");
+
+        let same = PathBuf::from("a").join("b");
+        assert_eq!(relative_path_from_to(&base, &same), ".");
+    }
+
+    #[test]
+    fn unpack_entries_to_writable_dir_leaves_writable_perms_and_rejects_escapes() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Writable unpack leaves 0o644 / 0o755 files and 0o755 dirs, modifiable & deletable.
+        let out_dir = dir.path().join("writable-out");
+        let entries = vec![
+            TreeEntry {
+                rel_path: "sub/data.txt".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"hello".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "sub/tool.sh".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: true,
+                    data: b"#!/bin/sh\n".to_vec(),
+                },
+            },
+            #[cfg(unix)]
+            TreeEntry {
+                rel_path: "sub/link.txt".to_string(),
+                kind: TreeEntryKind::Symlink {
+                    target: "data.txt".to_string(),
+                },
+            },
+        ];
+
+        let total = unpack_entries_to_writable_dir(&entries, &out_dir, 1024).unwrap();
+        assert_eq!(total, 15);
+        assert_eq!(fs::read(out_dir.join("sub/data.txt")).unwrap(), b"hello");
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(&out_dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::metadata(out_dir.join("sub"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::metadata(out_dir.join("sub/data.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+            assert_eq!(
+                fs::metadata(out_dir.join("sub/tool.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+
+        // Modify and delete unpacked files without needing chmod.
+        fs::write(out_dir.join("sub/data.txt"), b"updated").unwrap();
+        fs::write(out_dir.join("sub/extra.txt"), b"more").unwrap();
+        fs::remove_dir_all(&out_dir).unwrap();
+
+        // 2. Rejects escaping symlinks.
+        let escape_dir = dir.path().join("escape");
+        let escape_entries = vec![TreeEntry {
+            rel_path: "sub/bad".to_string(),
+            kind: TreeEntryKind::Symlink {
+                target: "../../outside".to_string(),
+            },
+        }];
+        assert!(unpack_entries_to_writable_dir(&escape_entries, &escape_dir, 1024).is_err());
+        assert!(!escape_dir.exists());
+
+        // 3. Rejects prefix collisions.
+        let collision_dir = dir.path().join("collision");
+        let collision_entries = vec![
+            TreeEntry {
+                rel_path: "a".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"1".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "a/b".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"2".to_vec(),
+                },
+            },
+        ];
+        assert!(unpack_entries_to_writable_dir(&collision_entries, &collision_dir, 1024).is_err());
+        assert!(!collision_dir.exists());
+
+        // 4. Rejects cap overflows.
+        let cap_dir = dir.path().join("cap");
+        let cap_entries = vec![TreeEntry {
+            rel_path: "big.bin".to_string(),
+            kind: TreeEntryKind::Regular {
+                is_executable: false,
+                data: vec![0u8; 64],
+            },
+        }];
+        assert!(unpack_entries_to_writable_dir(&cap_entries, &cap_dir, 32).is_err());
+        assert!(!cap_dir.exists());
     }
 }

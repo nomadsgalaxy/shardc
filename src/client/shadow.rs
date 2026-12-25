@@ -1,7 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
 use crate::client::classify::lexical_normalize;
@@ -41,8 +39,11 @@ pub struct ShadowSubstitutionEntry {
 /// proc-macros and cross-compiling for `target_triple`. When `require_darwin_lld` is true,
 /// restricts eligible workers to toolchains that ALSO advertise `supports_darwin_lld_linking`
 /// (used when a Darwin `bin`/`--test` crate both uses proc-macros and links remotely). When
-/// `require_darwin_dsymutil` is true, also restricts eligible workers to those advertising
-/// `supports_darwin_dsymutil` (used when Darwin debug linking requires `.dSYM`).
+/// `require_msvc_lld` is true, restricts eligible workers to toolchains that ALSO advertise
+/// `supports_msvc_lld_linking` (used when a Windows MSVC `bin`/`--test`/`cdylib` crate both uses
+/// proc-macros and links remotely). When `require_darwin_dsymutil` is true, also restricts eligible
+/// workers to those advertising `supports_darwin_dsymutil` (used when Darwin debug linking requires
+/// `.dSYM`).
 /// When `require_self_contained_linking` is true, restricts eligible workers to those
 /// advertising `supports_self_contained_linking` (used for remote `wasm32-unknown-unknown` links).
 /// When `require_clippy` is true, restricts eligible toolchains to those advertising `clippy_supported`.
@@ -56,6 +57,7 @@ pub fn select_shadow_worker_host_for_link(
     llvm_version: &str,
     target_triple: &str,
     require_darwin_lld: bool,
+    require_msvc_lld: bool,
     require_darwin_dsymutil: bool,
     require_self_contained_linking: bool,
     require_clippy: bool,
@@ -90,6 +92,9 @@ pub fn select_shadow_worker_host_for_link(
                 continue;
             }
             if require_darwin_lld && !tc.supports_darwin_lld_linking {
+                continue;
+            }
+            if require_msvc_lld && !tc.supports_msvc_lld_linking {
                 continue;
             }
             if require_clippy && !tc.clippy_supported {
@@ -150,18 +155,33 @@ pub fn select_shadow_worker_host(
         false,
         false,
         false,
+        false,
     )
 }
 
-fn has_darwin_cfg_token(val: &str) -> bool {
-    val.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| {
-            matches!(
-                tok,
-                "macos" | "darwin" | "apple" | "ios" | "objc" | "cocoa" | "framework"
-            )
-        })
+fn host_only_cfg_reject_reason(val: &str) -> Option<&'static str> {
+    let lower = val.to_ascii_lowercase();
+    let mut is_windows = false;
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            tok,
+            "macos" | "darwin" | "apple" | "ios" | "objc" | "cocoa" | "framework"
+        ) {
+            return Some("darwin_specific_cfg_or_link_arg");
+        }
+        if matches!(
+            tok,
+            "windows" | "win32" | "winapi" | "msvc" | "ntdll" | "kernel32"
+        ) {
+            is_windows = true;
+        }
+    }
+    is_windows.then_some("windows_specific_cfg_or_link_arg")
+}
+
+fn is_shadowable_host_dylib_path(path: &str) -> bool {
+    path.ends_with(".dylib")
+        || (path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".dll"))
 }
 
 fn is_unsupported_shadow_codegen_val(val: &str) -> bool {
@@ -194,13 +214,13 @@ pub fn check_recipe_shadow_eligibility(recipe: &BuildRecipe) -> Result<(), &'sta
     for (i, arg) in args.iter().enumerate() {
         if arg == "--cfg" {
             if let Some(val) = args.get(i + 1)
-                && has_darwin_cfg_token(val)
+                && let Some(reason) = host_only_cfg_reject_reason(val)
             {
-                return Err("darwin_specific_cfg_or_link_arg");
+                return Err(reason);
             }
         } else if let Some(val) = arg.strip_prefix("--cfg=") {
-            if has_darwin_cfg_token(val) {
-                return Err("darwin_specific_cfg_or_link_arg");
+            if let Some(reason) = host_only_cfg_reject_reason(val) {
+                return Err(reason);
             }
         } else if arg == "-C" || arg == "--codegen" {
             if let Some(val) = args.get(i + 1)
@@ -234,7 +254,22 @@ pub fn check_recipe_shadow_eligibility(recipe: &BuildRecipe) -> Result<(), &'sta
 }
 
 pub fn dylib_filename_to_so(filename: &str) -> Option<String> {
-    filename.strip_suffix(".dylib").map(|stem| format!("{stem}.so"))
+    let (dir_prefix, base) = match filename.rfind('/') {
+        Some(idx) => (&filename[..=idx], &filename[idx + 1..]),
+        None => ("", filename),
+    };
+    if let Some(stem) = base.strip_suffix(".dylib")
+        && !stem.is_empty()
+    {
+        return Some(format!("{dir_prefix}{stem}.so"));
+    }
+    let bytes = base.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".dll") {
+        let stem = &base[..bytes.len() - 4];
+        // Windows dll-prefix is ""; Linux dll-prefix is always "lib" (even for crate `libfoo` -> `liblibfoo-<h>.so`).
+        return Some(format!("{dir_prefix}lib{stem}.so"));
+    }
+    None
 }
 
 /// Rewrites any `-C split-debuginfo=...`, `-Csplit-debuginfo=...`, `--codegen=split-debuginfo=...`,
@@ -269,7 +304,7 @@ pub fn apply_shadow_substitutions_to_resolved_deps(
     substitutions: &HashMap<String, (ShadowArtifactEntry, (u32, u32))>,
 ) -> Result<Vec<ShadowSubstitutionEntry>, &'static str> {
     for f in &resolved_deps.files {
-        if f.canonical_path.ends_with(".dylib") {
+        if is_shadowable_host_dylib_path(&f.canonical_path) {
             if !substitutions.contains_key(&f.digest) {
                 return Err("missing_shadow_mapping");
             }
@@ -281,7 +316,7 @@ pub fn apply_shadow_substitutions_to_resolved_deps(
 
     let mut entries = Vec::new();
     for f in &mut resolved_deps.files {
-        if !f.canonical_path.ends_with(".dylib") {
+        if !is_shadowable_host_dylib_path(&f.canonical_path) {
             continue;
         }
         let macos_digest = f.digest.clone();
@@ -340,18 +375,7 @@ impl ShadowFileLock {
             .write(true)
             .truncate(false)
             .open(lock_path)?;
-        let fd = file.as_raw_fd();
-        loop {
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err.into());
-        }
+        crate::platform::lock_file_exclusive(&file)?;
         Ok(Self { _file: file })
     }
 }
@@ -544,7 +568,7 @@ async fn resolve_shadow_node_inner(
     let mut nested_min_glibc: Option<GlibcVersion> = None;
 
     for ext in &recipe.direct_externs {
-        let dep_is_dylib = ext.artifact_kind == ArtifactKind::Dylib;
+        let dep_is_dylib = ext.artifact_kind.is_shadowable_host_dylib();
         let dep_target_digest = if !dep_is_dylib && ext.artifact_kind == ArtifactKind::Rmeta {
             match ctx.dag_store.load_rlib_pair(&ext.digest) {
                 Ok(Some(pair))
@@ -611,9 +635,7 @@ async fn resolve_shadow_node_inner(
                 }
             }
             for trans in &dep_mapping.transitive_rlibs {
-                if trans.artifact_kind == ArtifactKind::Dylib
-                    || trans.artifact_kind == ArtifactKind::So
-                {
+                if trans.artifact_kind.is_host_dylib() {
                     continue;
                 }
                 let key = (trans.filename.clone(), trans.digest.clone());
@@ -792,7 +814,7 @@ async fn resolve_shadow_node_inner(
         if meta.len() > ctx.config.client.max_source_bytes {
             return Err(ShadowNodeErr::Fatal("source_bytes_exceeded".to_string()));
         }
-        let is_executable = (meta.permissions().mode() & 0o111) != 0;
+        let is_executable = crate::platform::metadata_is_unix_executable(&meta);
         source_bytes = source_bytes.saturating_add(meta.len());
         let file_digest = DagStore::hash_file(&recipe.input_rs_abs)
             .map_err(|e| ShadowNodeErr::Fatal(format!("input_rs_hash_failed: {e}")))?;
@@ -914,6 +936,8 @@ async fn resolve_shadow_node_inner(
         driver_kind: crate::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     let outcome = ctx
@@ -1082,7 +1106,9 @@ pub async fn resolve_shadow_proc_macros(
     let mut unique_dylib_digests = Vec::new();
     let mut seen_dylibs = HashSet::new();
     for f in &resolved_deps.files {
-        if f.canonical_path.ends_with(".dylib") && seen_dylibs.insert(f.digest.clone()) {
+        if is_shadowable_host_dylib_path(&f.canonical_path)
+            && seen_dylibs.insert(f.digest.clone())
+        {
             unique_dylib_digests.push(f.digest.clone());
         }
     }
@@ -1201,7 +1227,7 @@ pub async fn resolve_shadow_proc_macros(
     Ok(substitutions)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;
@@ -1236,8 +1262,11 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         }
     }
 
@@ -1268,10 +1297,13 @@ mod tests {
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         }
     }
 
@@ -1470,6 +1502,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1484,6 +1517,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -1503,6 +1537,85 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_shadow_worker_host_for_link_filters_on_msvc_lld_capability() {
+        let mut tc_arm = make_toolchain(
+            "aarch64-unknown-linux-gnu",
+            &["aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        tc_arm.supports_msvc_lld_linking = true;
+        let tc_x86 = make_toolchain(
+            "x86_64-unknown-linux-gnu",
+            &["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        let workers = vec![
+            make_worker("w-x86-no-msvc-lld", 8, true, true, Some((2, 35)), vec![tc_x86]),
+            make_worker("w-arm-msvc-lld", 8, true, true, Some((2, 31)), vec![tc_arm]),
+        ];
+
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "x86_64-pc-windows-msvc",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 35),
+            })
+        );
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "x86_64-pc-windows-msvc",
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 31),
+            })
+        );
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &[workers[0].clone()],
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "x86_64-pc-windows-msvc",
+                false,
                 true,
                 false,
                 false,
@@ -1564,6 +1677,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1580,6 +1694,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 true,
                 false,
                 false,
@@ -1600,6 +1715,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 true,
                 false,
                 false,
@@ -1658,6 +1774,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1673,6 +1790,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 false,
@@ -1693,6 +1811,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 false,
@@ -1752,6 +1871,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1767,6 +1887,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 false,
@@ -1787,6 +1908,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 false,
@@ -1845,6 +1967,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1859,6 +1982,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "wasm32-unknown-unknown",
+                false,
                 false,
                 false,
                 true,
@@ -1878,6 +2002,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "wasm32-unknown-unknown",
+                false,
                 false,
                 false,
                 true,
@@ -2416,6 +2541,10 @@ mod tests {
                             executed_speed_score: 1.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
+                            binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -3136,5 +3265,104 @@ mod tests {
         assert!(is_shadow_mapping_usable(&m_2_35, &ctx_2_35, true));
         assert!(!is_shadow_mapping_usable(&m_2_38, &ctx_2_35, true));
         assert!(!is_shadow_mapping_usable(&m_none, &ctx_2_38, true));
+    }
+
+    #[test]
+    fn dylib_filename_to_so_maps_windows_dll_with_dir_prefix_and_rejects_windows_cfgs() {
+        assert_eq!(
+            dylib_filename_to_so("pm_macro-abc.dll").as_deref(),
+            Some("libpm_macro-abc.so")
+        );
+        assert_eq!(
+            dylib_filename_to_so("deps/0/pm_macro-abc.DLL").as_deref(),
+            Some("deps/0/libpm_macro-abc.so")
+        );
+        assert_eq!(
+            dylib_filename_to_so("deps/0/libfoo-123.dll").as_deref(),
+            Some("deps/0/liblibfoo-123.so")
+        );
+        assert_eq!(
+            dylib_filename_to_so("deps/0/libpm-abc.dylib").as_deref(),
+            Some("deps/0/libpm-abc.so")
+        );
+        assert_eq!(dylib_filename_to_so(".dll"), None);
+        assert_eq!(dylib_filename_to_so("deps/.dylib"), None);
+
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src/lib.rs");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "").unwrap();
+        let ok_recipe = base_recipe(&src, Some(tmp.path()), None);
+        assert_eq!(check_recipe_shadow_eligibility(&ok_recipe), Ok(()));
+
+        for bad_win_cfg in [
+            vec!["--cfg".to_string(), "windows".to_string()],
+            vec!["--cfg=msvc".to_string()],
+            vec!["--cfg".to_string(), "win32".to_string()],
+            vec!["--cfg=winapi".to_string()],
+            vec!["--cfg".to_string(), "ntdll".to_string()],
+            vec!["--cfg=kernel32".to_string()],
+            vec!["--cfg".to_string(), "target_os=\"windows\"".to_string()],
+        ] {
+            let mut r = ok_recipe.clone();
+            r.normalized_args.extend(bad_win_cfg);
+            assert_eq!(
+                check_recipe_shadow_eligibility(&r),
+                Err("windows_specific_cfg_or_link_arg")
+            );
+        }
+
+        // Apply shadow substitutions to a Windows `.dll` dep entry.
+        let win_digest = "win_dll_digest".to_string();
+        let shadow_so = ShadowArtifactEntry {
+            filename: "libpm_macro-abc.so".to_string(),
+            digest: "shadow_so_digest".to_string(),
+            size_bytes: 512,
+            is_executable: true,
+            artifact_kind: ArtifactKind::So,
+            source_macos_digest: win_digest.clone(),
+        };
+        let mut substitutions = HashMap::new();
+        substitutions.insert(win_digest.clone(), (shadow_so, (2, 35)));
+
+        let dll_local = tmp.path().join("pm_macro-abc.dll");
+        let mut resolved_deps = ResolvedDeps {
+            files: vec![crate::client::dag::ResolvedDepFile {
+                local_path: dll_local.clone(),
+                canonical_path: "deps/0/pm_macro-abc.dll".to_string(),
+                digest: win_digest,
+                size_bytes: 1024,
+                is_executable: false,
+                is_so: false,
+                is_stub: false,
+                linked_glibc: None,
+            }],
+            direct_dep_entries: Vec::new(),
+            direct_extern_canonical: HashMap::from([(
+                dll_local.clone(),
+                format!("{CANONICAL_PREFIX}/deps/0/pm_macro-abc.dll"),
+            )]),
+            extra_dep_dirs: Vec::new(),
+            has_rebuilt_inputs: false,
+            has_so_inputs: false,
+            has_dylib_inputs: true,
+            stub_bytes_to_hydrate: 0,
+            native_libs: Vec::new(),
+            has_shadow_tainted_inputs: false,
+        };
+        let sub_entries =
+            apply_shadow_substitutions_to_resolved_deps(&mut resolved_deps, &substitutions)
+                .unwrap();
+        assert_eq!(sub_entries.len(), 1);
+        assert!(!resolved_deps.has_dylib_inputs);
+        assert!(resolved_deps.has_so_inputs);
+        assert_eq!(
+            resolved_deps.files[0].canonical_path,
+            "deps/0/libpm_macro-abc.so"
+        );
+        assert_eq!(
+            resolved_deps.direct_extern_canonical.get(&dll_local).map(String::as_str),
+            Some(format!("{CANONICAL_PREFIX}/deps/0/libpm_macro-abc.so").as_str())
+        );
     }
 }

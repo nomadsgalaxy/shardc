@@ -28,6 +28,7 @@ pub struct CSingleflightKey {
     pub language: String,
     pub compile_flags: Vec<String>,
     pub preprocessed_digest: String,
+    pub msvc_compat_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +44,7 @@ pub struct RustFlightCompleted {
     pub matched_action_key: Option<String>,
     pub was_sharded: bool,
     pub executed_speed_score: f64,
+    pub binary_delta: Option<crate::proto::BinaryDeltaDelivery>,
 }
 
 #[derive(Debug, Clone)]
@@ -548,6 +550,7 @@ mod tests {
             language: "c++".to_string(),
             compile_flags: vec!["-O2".to_string()],
             preprocessed_digest: digest.to_string(),
+            msvc_compat_version: String::new(),
         }
     }
 
@@ -566,6 +569,7 @@ mod tests {
             matched_action_key: Some("ak-1".to_string()),
             was_sharded: false,
             executed_speed_score: 1.5,
+            binary_delta: None,
         }
     }
 

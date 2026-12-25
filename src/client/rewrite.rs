@@ -65,33 +65,6 @@ impl PathMapping {
         rel_path.to_path_buf()
     }
 
-    /// The `--remap-path-prefix` arguments that give a local compile in `cwd` the source names and
-    /// working directory the remote compile of `normalized_args` records. Both are part of the crate
-    /// hash. The input file has to be passed as an absolute path for them to apply.
-    pub fn local_remap_args(&self, normalized_args: &[String], cwd: &Path) -> Vec<String> {
-        let pairs = self.replacement_pairs();
-        let mut remaps: Vec<String> = normalized_args
-            .windows(2)
-            .filter(|w| w[0] == "--remap-path-prefix")
-            .filter_map(|w| {
-                let (from, to) = w[1].rsplit_once('=')?;
-                let client = match pairs.iter().find(|(c, _)| c.as_slice() == from.as_bytes()) {
-                    Some((_, client)) => std::str::from_utf8(client).ok()?,
-                    None => from,
-                };
-                Some(format!("{client}={to}"))
-            })
-            .collect();
-        // The first one names the source root, which is where the remote compile runs.
-        if let Some((_, to)) = remaps.first().and_then(|r| r.rsplit_once('=')) {
-            remaps.insert(0, format!("{}={to}", cwd.display()));
-        }
-        remaps
-            .into_iter()
-            .flat_map(|remap| ["--remap-path-prefix".to_string(), remap])
-            .collect()
-    }
-
     /// Builds canonical prefix replacement pairs sorted longest-prefix-first
     /// so `deps/10` is always matched before `deps/1` and `/__shardc__/ws/testing`
     /// is always matched before `/__shardc__/ws`.
@@ -203,21 +176,45 @@ fn ends_with_ansi_csi(bytes: &[u8]) -> bool {
     idx >= 2 && rest[idx - 2] == 0x1b && rest[idx - 1] == b'['
 }
 
-/// Rewrites canonical path prefixes on path-segment boundaries, recognizing
-/// ANSI CSI sequences (e.g. `\x1b[0m`) as valid left boundaries.
-pub fn rewrite_prefixes_boundary_safe(input: &[u8], replacements: &[(&[u8], &[u8])]) -> Vec<u8> {
+fn has_valid_left_boundary(prefix_bytes: &[u8]) -> bool {
+    let Some(&prev) = prefix_bytes.last() else {
+        return true;
+    };
+    !is_path_segment_char(prev) || ends_with_ansi_csi(prefix_bytes)
+}
+
+fn has_attached_flag_boundary(prefix_bytes: &[u8]) -> bool {
+    const ATTACHED_FLAGS: &[&[u8]] = &[b"-I", b"-L", b"-F", b"-isystem"];
+    ATTACHED_FLAGS.iter().any(|flag| {
+        prefix_bytes
+            .strip_suffix(*flag)
+            .is_some_and(has_valid_left_boundary)
+    })
+}
+
+fn rewrite_prefixes_inner(
+    input: &[u8],
+    replacements: &[(&[u8], &[u8])],
+    allow_attached_flags: bool,
+) -> Vec<u8> {
     let mut sorted: Vec<(&[u8], &[u8])> = replacements.to_vec();
     sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        let before_ok =
-            i == 0 || !is_path_segment_char(input[i - 1]) || ends_with_ansi_csi(&input[..i]);
+        let normal_before_ok = has_valid_left_boundary(&input[..i]);
+        let attached_before_ok =
+            allow_attached_flags && !normal_before_ok && has_attached_flag_boundary(&input[..i]);
         let mut matched = None;
-        if before_ok {
+        if normal_before_ok || attached_before_ok {
             for &(prefix, replacement) in &sorted {
                 if prefix.is_empty() || !input[i..].starts_with(prefix) {
+                    continue;
+                }
+                if !normal_before_ok
+                    && !(prefix.starts_with(b"/") || prefix.starts_with(b"\\"))
+                {
                     continue;
                 }
                 let after = i + prefix.len();
@@ -239,6 +236,144 @@ pub fn rewrite_prefixes_boundary_safe(input: &[u8], replacements: &[(&[u8], &[u8
         }
     }
     out
+}
+
+/// Rewrites canonical path prefixes on path-segment boundaries, recognizing
+/// ANSI CSI sequences (e.g. `\x1b[0m`) as valid left boundaries.
+pub fn rewrite_prefixes_boundary_safe(input: &[u8], replacements: &[(&[u8], &[u8])]) -> Vec<u8> {
+    rewrite_prefixes_inner(input, replacements, false)
+}
+
+/// Like `rewrite_prefixes_boundary_safe`, and ALSO permits a match immediately preceded by
+/// an attached compiler/linker flag (`-I`, `-L`, `-F`, `-isystem`) that is itself preceded
+/// by a valid left boundary (only when the matched `prefix` starts with `/` or `\\`).
+pub fn rewrite_prefixes_with_attached_flags(
+    input: &[u8],
+    replacements: &[(&[u8], &[u8])],
+) -> Vec<u8> {
+    rewrite_prefixes_inner(input, replacements, true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinSepTailMode {
+    /// Non-comment `.d` Makefile lines: convert `/` -> `\`, preserve `\ `, stop at unescaped ASCII whitespace or `:`.
+    MakefileEscaped,
+    /// General `# ...` comments: convert `/` -> `\`, stop at ASCII whitespace, `"`, `'`, `\0`.
+    CommentLine,
+    /// `# env-dep:` values (may contain spaces in Windows paths like `C:\Users\Jane Doe\proj\sub dir\Cargo.toml`!):
+    /// convert `/` -> `\`, stop ONLY at `\0`, `\r`, `\n`, `"`, `'`, `;` (NOT spaces; `;` allows semicolon-delimited multi-path values!).
+    EnvValue,
+}
+
+fn is_windows_path_replacement(rep: &[u8]) -> bool {
+    rep.starts_with(b"\\\\")
+        || (rep.len() >= 3 && rep[0].is_ascii_alphabetic() && rep[1] == b':' && rep[2] == b'\\')
+}
+
+fn rewrite_prefixes_with_win_sep(
+    input: &[u8],
+    replacements: &[(&[u8], &[u8])],
+    mode: WinSepTailMode,
+) -> Vec<u8> {
+    rewrite_prefixes_with_win_sep_tracked(input, replacements, mode).0
+}
+
+fn rewrite_prefixes_with_win_sep_tracked(
+    input: &[u8],
+    replacements: &[(&[u8], &[u8])],
+    mode: WinSepTailMode,
+) -> (Vec<u8>, bool) {
+    let mut sorted: Vec<(&[u8], &[u8])> = replacements.to_vec();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut matched_win_replacement = false;
+    let mut i = 0;
+    while i < input.len() {
+        let before_ok =
+            i == 0 || !is_path_segment_char(input[i - 1]) || ends_with_ansi_csi(&input[..i]);
+        let mut matched = None;
+        if before_ok {
+            for &(prefix, replacement) in &sorted {
+                if prefix.is_empty() || !input[i..].starts_with(prefix) {
+                    continue;
+                }
+                let after = i + prefix.len();
+                let after_ok = after == input.len() || !is_path_segment_char(input[after]);
+                if after_ok {
+                    matched = Some((prefix.len(), replacement, after));
+                    break;
+                }
+            }
+        }
+        if let Some((plen, replacement, after)) = matched {
+            if is_windows_path_replacement(replacement) {
+                matched_win_replacement = true;
+                out.extend_from_slice(replacement);
+                let mut j = after;
+                if replacement.ends_with(b"\\") && input.get(j) == Some(&b'/') {
+                    j += 1;
+                }
+                match mode {
+                    WinSepTailMode::MakefileEscaped => {
+                        while j < input.len() {
+                            let b = input[j];
+                            if b == b'\\' && input.get(j + 1) == Some(&b' ') {
+                                out.extend_from_slice(b"\\ ");
+                                j += 2;
+                            } else if b.is_ascii_whitespace() || b == b':' || b == b'\0' {
+                                break;
+                            } else if b == b'/' {
+                                out.push(b'\\');
+                                j += 1;
+                            } else {
+                                out.push(b);
+                                j += 1;
+                            }
+                        }
+                    }
+                    WinSepTailMode::CommentLine => {
+                        while j < input.len() {
+                            let b = input[j];
+                            if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'\0') {
+                                break;
+                            } else if b == b'/' {
+                                out.push(b'\\');
+                                j += 1;
+                            } else {
+                                out.push(b);
+                                j += 1;
+                            }
+                        }
+                    }
+                    WinSepTailMode::EnvValue => {
+                        while j < input.len() {
+                            let b = input[j];
+                            if matches!(b, b'\0' | b'\r' | b'\n' | b'"' | b'\'' | b';') {
+                                break;
+                            } else if b == b'/' {
+                                out.push(b'\\');
+                                j += 1;
+                            } else {
+                                out.push(b);
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+                i = j;
+            } else {
+                if !(replacement == b"/" && input.get(after) == Some(&b'/')) {
+                    out.extend_from_slice(replacement);
+                }
+                i += plen;
+            }
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    (out, matched_win_replacement)
 }
 
 fn split_line_and_ending(line: &[u8]) -> (&[u8], &[u8]) {
@@ -327,11 +462,16 @@ pub fn rewrite_dep_info_paths(dep_info: &[u8], rules: &[(&[u8], &[u8])]) -> Vec<
     for line in dep_info.split_inclusive(|&b| b == b'\n') {
         let (body, ending) = split_line_and_ending(line);
         if body.starts_with(b"#") {
-            let rewritten = rewrite_prefixes_boundary_safe(body, rules);
+            let rewritten =
+                rewrite_prefixes_with_win_sep(body, rules, WinSepTailMode::CommentLine);
             out.extend_from_slice(&rewritten);
             out.extend_from_slice(ending);
         } else {
-            let rewritten = rewrite_prefixes_boundary_safe(body, &escaped_rules);
+            let rewritten = rewrite_prefixes_with_win_sep(
+                body,
+                &escaped_rules,
+                WinSepTailMode::MakefileEscaped,
+            );
             out.extend_from_slice(&rewritten);
             out.extend_from_slice(ending);
         }
@@ -349,6 +489,61 @@ fn escape_makefile_spaces(bytes: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+fn unescape_env_dep_strict(raw: &str) -> anyhow::Result<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    anyhow::bail!("unknown escape sequence \\{other} in # env-dep: value")
+                }
+                None => anyhow::bail!("trailing bare backslash in # env-dep: value"),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// Parses a single `.d` `# env-dep:` line body (without trailing `\r`/`\n`):
+/// - Returns `None` iff `body` does NOT start with `b"# env-dep:"`.
+/// - Returns `Some(Ok((key, Some(unescaped_val))))` for `# env-dep:K=V`,
+///   `Some(Ok((key, None)))` for `# env-dep:K` (unset `option_env!()`),
+/// - Valid escapes in `V` are strictly `\\` -> `\`, `\n` -> `\n`, and `\r` -> `\r`
+///   (matching `rustc`'s `escape_dep_env` / `rewrite.rs:460-462`).
+/// - Returns `Some(Err(...))` on any malformed `# env-dep:` line (non-UTF-8,
+///   empty key, NUL byte, trailing bare `\`, or any unknown `\x` escape) so callers
+///   NEVER silently skip a malformed `# env-dep:` line!
+pub fn parse_env_dep_line(body: &[u8]) -> Option<anyhow::Result<(String, Option<String>)>> {
+    let rest = body.strip_prefix(b"# env-dep:")?;
+    let rest_str = match std::str::from_utf8(rest) {
+        Ok(s) => s,
+        Err(err) => return Some(Err(anyhow::anyhow!("non-UTF-8 # env-dep: line: {err}"))),
+    };
+    if rest_str.contains('\0') {
+        return Some(Err(anyhow::anyhow!("NUL byte in # env-dep: line")));
+    }
+    match rest_str.split_once('=') {
+        Some((key, raw_val)) => {
+            if key.is_empty() {
+                return Some(Err(anyhow::anyhow!("empty key in # env-dep: line")));
+            }
+            Some(unescape_env_dep_strict(raw_val).map(|v| (key.to_string(), Some(v))))
+        }
+        None => {
+            if rest_str.is_empty() {
+                return Some(Err(anyhow::anyhow!("empty key in # env-dep: line")));
+            }
+            Some(Ok((rest_str.to_string(), None)))
+        }
+    }
 }
 
 fn unescape_env_dep(raw: &str) -> String {
@@ -401,7 +596,11 @@ fn verify_and_rewrite_env_dep_rest(
         && let Some(expected_synthetic) = synthetic_clippy_conf_dir
     {
         if remote_val.as_deref() == Some(expected_synthetic) {
-            return Ok((key.to_string(), client_env.get("CLIPPY_CONF_DIR").cloned()));
+            return Ok((
+                key.to_string(),
+                crate::client::env::get_env_case_insensitive(client_env, "CLIPPY_CONF_DIR")
+                    .cloned(),
+            ));
         }
         return Err(EnvDepMismatch {
             key: key.to_string(),
@@ -409,21 +608,64 @@ fn verify_and_rewrite_env_dep_rest(
             observed_remote: remote_val,
         });
     }
-    let rewritten_remote_val = remote_val.map(|v| {
-        let rewritten = rewrite_prefixes_boundary_safe(v.as_bytes(), unescaped_rules);
-        String::from_utf8_lossy(&rewritten).into_owned()
-    });
+    let (rewritten_remote_val, rewrote_win_path) = match remote_val {
+        Some(v) => {
+            let (rewritten, matched_win) = rewrite_prefixes_with_win_sep_tracked(
+                v.as_bytes(),
+                unescaped_rules,
+                WinSepTailMode::EnvValue,
+            );
+            (Some(String::from_utf8_lossy(&rewritten).into_owned()), matched_win)
+        }
+        None => (None, false),
+    };
 
-    let expected_local = client_env.get(key);
-    if expected_local.map(String::as_str) != rewritten_remote_val.as_deref() {
-        return Err(EnvDepMismatch {
-            key: key.to_string(),
-            expected_local: expected_local.cloned(),
-            observed_remote: rewritten_remote_val,
-        });
-    }
+    let expected_local = crate::client::env::get_env_for_platform(client_env, key);
+    let matched_val = match (
+        expected_local.map(String::as_str),
+        rewritten_remote_val.as_deref(),
+    ) {
+        (Some(exp), Some(rew)) if exp == rew => Some(rew.to_string()),
+        (Some(exp), Some(rew)) if rewrote_win_path => {
+            // Cargo 1.100+ on Windows emits mixed `/` and `\` in `OUT_DIR` (e.g.
+            // `target\shardc\debug\build\pkg/hash\out`), and build scripts often
+            // format `format!("{OUT_DIR}/gen.rs")`. Compare separator-normalized
+            // values (mirroring `env::strip_root_to_unix_rel`, which trims trailing
+            // separators only when matching root dirs) and preserve the exact
+            // `client_env` spelling in the rewritten `.d` file so Cargo's own
+            // `# env-dep:` fingerprint matches byte-for-byte.
+            let exp_norm = exp.replace('\\', "/");
+            let rew_norm = rew.replace('\\', "/");
+            let same = if exp_norm == rew_norm {
+                true
+            } else if key.eq_ignore_ascii_case("OUT_DIR")
+                || key.eq_ignore_ascii_case("CARGO_MANIFEST_DIR")
+            {
+                exp_norm.trim_end_matches('/') == rew_norm.trim_end_matches('/')
+            } else {
+                false
+            };
+            if same {
+                Some(exp.to_string())
+            } else {
+                return Err(EnvDepMismatch {
+                    key: key.to_string(),
+                    expected_local: expected_local.cloned(),
+                    observed_remote: rewritten_remote_val,
+                });
+            }
+        }
+        (None, None) => None,
+        _ => {
+            return Err(EnvDepMismatch {
+                key: key.to_string(),
+                expected_local: expected_local.cloned(),
+                observed_remote: rewritten_remote_val,
+            });
+        }
+    };
 
-    Ok((key.to_string(), rewritten_remote_val))
+    Ok((key.to_string(), matched_val))
 }
 
 /// Verifies normalized `# env-dep:...` lines (already stripped of trailing `\r`/`\n`)
@@ -508,6 +750,21 @@ pub fn rewrite_dep_info_and_verify_env(
     mapping: &PathMapping,
     client_env: &HashMap<String, String>,
 ) -> Result<Vec<u8>, EnvDepMismatch> {
+    rewrite_dep_info_and_verify_env_collecting_mismatches(dep_info, mapping, client_env, false)
+        .map(|(out, _)| out)
+}
+
+/// Like `rewrite_dep_info_and_verify_env`, but when `allow_mismatch` is `true`
+/// (used only when pipelined `.rmeta` was already emitted to Cargo and falling back
+/// locally would corrupt the crate's SVH), records every `EnvDepMismatch` into the
+/// returned `Vec<EnvDepMismatch>` while keeping the rewritten remote `# env-dep:`
+/// value in the `.d` file so Cargo detects the mismatch and rebuilds cleanly next time.
+pub fn rewrite_dep_info_and_verify_env_collecting_mismatches(
+    dep_info: &[u8],
+    mapping: &PathMapping,
+    client_env: &HashMap<String, String>,
+    allow_mismatch: bool,
+) -> Result<(Vec<u8>, Vec<EnvDepMismatch>), EnvDepMismatch> {
     let unescaped_pairs = mapping.replacement_pairs();
     let escaped_pairs: Vec<(Vec<u8>, Vec<u8>)> = unescaped_pairs
         .iter()
@@ -524,36 +781,57 @@ pub fn rewrite_dep_info_and_verify_env(
         .collect();
 
     let mut out = Vec::with_capacity(dep_info.len());
+    let mut mismatches = Vec::new();
     for line in dep_info.split_inclusive(|&b| b == b'\n') {
         let (body, ending) = split_line_and_ending(line);
 
         if let Some(rest) = body.strip_prefix(b"# env-dep:") {
-            let (key, rewritten_remote_val) = verify_and_rewrite_env_dep_rest(
+            match verify_and_rewrite_env_dep_rest(
                 rest,
                 &unescaped_rules,
                 client_env,
                 mapping.synthetic_clippy_conf_dir.as_deref(),
-            )?;
-
-            out.extend_from_slice(b"# env-dep:");
-            out.extend_from_slice(key.as_bytes());
-            if let Some(val) = rewritten_remote_val {
-                out.push(b'=');
-                out.extend_from_slice(escape_env_dep(&val).as_bytes());
+            ) {
+                Ok((key, rewritten_remote_val)) => {
+                    out.extend_from_slice(b"# env-dep:");
+                    out.extend_from_slice(key.as_bytes());
+                    if let Some(val) = rewritten_remote_val {
+                        out.push(b'=');
+                        out.extend_from_slice(escape_env_dep(&val).as_bytes());
+                    }
+                    out.extend_from_slice(ending);
+                }
+                Err(mismatch) => {
+                    if !allow_mismatch {
+                        return Err(mismatch);
+                    }
+                    out.extend_from_slice(b"# env-dep:");
+                    out.extend_from_slice(mismatch.key.as_bytes());
+                    if let Some(val) = &mismatch.observed_remote {
+                        out.push(b'=');
+                        out.extend_from_slice(escape_env_dep(val).as_bytes());
+                    }
+                    out.extend_from_slice(ending);
+                    mismatches.push(mismatch);
+                }
             }
-            out.extend_from_slice(ending);
         } else if body.starts_with(b"#") {
-            let rewritten = rewrite_prefixes_boundary_safe(body, &unescaped_rules);
+            let rewritten =
+                rewrite_prefixes_with_win_sep(body, &unescaped_rules, WinSepTailMode::CommentLine);
             out.extend_from_slice(&rewritten);
             out.extend_from_slice(ending);
         } else {
-            let rewritten = rewrite_prefixes_boundary_safe(body, &escaped_rules);
+            let rewritten = rewrite_prefixes_with_win_sep(
+                body,
+                &escaped_rules,
+                WinSepTailMode::MakefileEscaped,
+            );
             out.extend_from_slice(&rewritten);
             out.extend_from_slice(ending);
         }
     }
 
-    Ok(out)
+    Ok((out, mismatches))
 }
 
 fn strip_ansi_csi(s: &str) -> String {
@@ -723,7 +1001,9 @@ fn extract_missing_file_candidates(text: &str) -> Vec<String> {
             }
             if let Some(close) = scan_slice[after_q..].find(q) {
                 let inner = clean_extracted_path(&scan_slice[after_q..after_q + close]);
-                if !inner.is_empty() && (inner.contains('/') || inner.contains('.')) {
+                if !inner.is_empty()
+                    && (inner.contains('/') || inner.contains('\\') || inner.contains('.'))
+                {
                     candidates.push(inner.to_string());
                 }
                 offset = after_q + close + q.len_utf8();
@@ -733,7 +1013,7 @@ fn extract_missing_file_candidates(text: &str) -> Vec<String> {
         }
         for tok in scan_slice.split_whitespace() {
             let cleaned = clean_extracted_path(tok);
-            if cleaned.contains('/') {
+            if cleaned.contains('/') || cleaned.contains('\\') {
                 candidates.push(cleaned.to_string());
             }
         }
@@ -804,7 +1084,7 @@ fn extract_missing_compile_env_keys_from_texts(
                     let key = &without_close[open_idx + 1..];
                     if !key.is_empty()
                         && !key.contains(char::is_whitespace)
-                        && client_env.contains_key(key)
+                        && crate::client::env::get_env_for_platform(client_env, key).is_some()
                         && seen.insert(key.to_string())
                     {
                         keys.push(key.to_string());
@@ -1558,6 +1838,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn should_fallback_on_couldnt_find_file_path_attr_only_when_local_or_outside() {
         let dir = tempfile::tempdir().unwrap();
@@ -1701,10 +1982,14 @@ mod tests {
         // A local compile gets the names and the working directory of the remote one, in both layouts.
         let local_remaps = |remote: &str| {
             let args = ["--remap-path-prefix".to_string(), remote.to_string()];
-            let local = mapping.local_remap_args(&args, Path::new("/home/u/ws"));
+            let local = crate::client::remote_exec::host_equivalent_remap_args(
+                &args,
+                &mapping,
+                Path::new("/home/u/ws"),
+            );
             local.iter().filter(|a| *a != "--remap-path-prefix").cloned().collect::<Vec<_>>()
         };
-        assert_eq!(local_remaps("/__shardc__/ws="), ["/home/u/ws=", "/home/u/ws="]);
+        assert_eq!(local_remaps("/__shardc__/ws="), ["/home/u/ws="]);
         assert_eq!(
             local_remaps("/__shardc__/src=testing"),
             ["/home/u/ws=testing", "/home/u/ws/testing=testing"]
@@ -1883,24 +2168,335 @@ mod tests {
             PathBuf::from("other.txt")
         );
 
+        let expected_rlib = mapping.emit_root.join("libfoo-abc123.rlib");
+        let expected_d = mapping.emit_root.join("foo-abc123.d");
+        let expected_rmeta = mapping.emit_root.join("libfoo-abc123.rmeta");
         let dep_in = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/src/lib.rs\n/__shardc__/emit/foo.d: /__shardc__/src/src/lib.rs\n";
         let dep_out = rewrite_dep_info_and_verify_env(dep_in, &mapping, &HashMap::new()).unwrap();
         assert_eq!(
             String::from_utf8(dep_out).unwrap(),
-            "/client/proj/target/debug/deps/libfoo-abc123.rlib: /client/my\\ proj/src/lib.rs\n/client/proj/target/debug/deps/foo-abc123.d: /client/my\\ proj/src/lib.rs\n"
+            format!(
+                "{}: /client/my\\ proj/src/lib.rs\n{}: /client/my\\ proj/src/lib.rs\n",
+                expected_rlib.display(),
+                expected_d.display()
+            )
         );
 
         let json_stderr = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libfoo.rmeta\",\"emit\":\"metadata\"}\n";
         let stderr_out = rewrite_stderr(json_stderr, &mapping);
         let val: serde_json::Value =
             serde_json::from_slice(stderr_out.trim_ascii()).unwrap();
-        assert_eq!(
-            val["artifact"].as_str(),
-            Some("/client/proj/target/debug/deps/libfoo-abc123.rmeta")
-        );
+        assert_eq!(val["artifact"].as_str(), expected_rmeta.to_str());
 
         assert!(build_extra_filename_emit_renames(None, Some("-abc")).is_empty());
         assert!(build_extra_filename_emit_renames(Some("foo"), None).is_empty());
         assert!(build_extra_filename_emit_renames(Some("foo"), Some("")).is_empty());
+    }
+
+    #[test]
+    fn rewrite_dep_info_and_env_dep_converts_slashes_for_windows_host_paths_including_spaces_without_breaking_unix_escaped_spaces() {
+        let mut win_mapping = sample_mapping();
+        win_mapping.src_root = PathBuf::from(r"C:\Users\Jane Doe\proj");
+        win_mapping.out_dir_root = Some(PathBuf::from(r"C:\Users\Jane Doe\proj\target\out"));
+        win_mapping.emit_root = PathBuf::from(r"C:\Users\Jane Doe\proj\target\deps");
+
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_MANIFEST_PATH".to_string(),
+            r"C:\Users\Jane Doe\proj\sub dir\Cargo.toml".to_string(),
+        );
+        env.insert(
+            "MULTI_PATHS".to_string(),
+            r"C:\Users\Jane Doe\proj\a b\one.txt;C:\Users\Jane Doe\proj\c\two.txt".to_string(),
+        );
+
+        let dep_in = concat!(
+            "/__shardc__/emit/libfoo.rlib: /__shardc__/src/src/lib.rs /__shardc__/src/sub\\ dir/mod.rs\n",
+            "# comment /__shardc__/src/src/lib.rs \"/__shardc__/out/gen.rs\"\n",
+            "# env-dep:CARGO_MANIFEST_PATH=/__shardc__/src/sub dir/Cargo.toml\n",
+            "# env-dep:MULTI_PATHS=/__shardc__/src/a b/one.txt;/__shardc__/src/c/two.txt\n",
+        );
+
+        let dep_out =
+            rewrite_dep_info_and_verify_env(dep_in.as_bytes(), &win_mapping, &env).unwrap();
+        let dep_out_str = String::from_utf8(dep_out).unwrap();
+        assert_eq!(
+            dep_out_str,
+            concat!(
+                r"C:\Users\Jane\ Doe\proj\target\deps\libfoo.rlib: C:\Users\Jane\ Doe\proj\src\lib.rs C:\Users\Jane\ Doe\proj\sub\ dir\mod.rs",
+                "\n",
+                r#"# comment C:\Users\Jane Doe\proj\src\lib.rs "C:\Users\Jane Doe\proj\target\out\gen.rs""#,
+                "\n",
+                r"# env-dep:CARGO_MANIFEST_PATH=C:\\Users\\Jane Doe\\proj\\sub dir\\Cargo.toml",
+                "\n",
+                r"# env-dep:MULTI_PATHS=C:\\Users\\Jane Doe\\proj\\a b\\one.txt;C:\\Users\\Jane Doe\\proj\\c\\two.txt",
+                "\n",
+            )
+        );
+
+        // Drive-root replacement must not emit double backslash (`C:\\foo`).
+        let drive_rules: &[(&[u8], &[u8])] = &[(b"/__shardc__/src", b"C:\\")];
+        let drive_dep = rewrite_dep_info_paths(
+            b"/__shardc__/src/src/main.rs: /__shardc__/src/lib.rs\n",
+            drive_rules,
+        );
+        assert_eq!(
+            String::from_utf8(drive_dep).unwrap(),
+            "C:\\src\\main.rs: C:\\lib.rs\n"
+        );
+
+        // Unix host path containing `\ ` must NOT trigger Windows backslash conversion!
+        let unix_mapping = sample_mapping(); // src_root = "/client/my proj"
+        let unix_dep_in = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/sub\\ dir/lib.rs\n";
+        let unix_dep_out =
+            rewrite_dep_info_and_verify_env(unix_dep_in, &unix_mapping, &HashMap::new()).unwrap();
+        assert_eq!(
+            String::from_utf8(unix_dep_out).unwrap(),
+            "/client/my\\ proj/target/debug/deps/libfoo.rlib: /client/my\\ proj/sub\\ dir/lib.rs\n"
+        );
+    }
+
+    #[test]
+    fn verify_env_dep_accepts_cargo_1100_windows_mixed_separators_and_preserves_client_spelling() {
+        let mut win_mapping = sample_mapping();
+        win_mapping.src_root = PathBuf::from(r"C:\Users\dev\ws\tricky");
+        // `lexical_normalize` on Windows converts `/` in Cargo 1.100+'s build-dir
+        // layout (`tricky-win32/b8dfbcf6daaceb9e\out`) into backslashes.
+        win_mapping.out_dir_root = Some(PathBuf::from(
+            r"C:\Users\dev\ws\target\shardc\debug\build\tricky-win32\b8dfbcf6daaceb9e\out",
+        ));
+        win_mapping.emit_root = PathBuf::from(r"C:\Users\dev\ws\target\shardc\debug\deps");
+
+        let mut env = HashMap::new();
+        env.insert(
+            "OUT_DIR".to_string(),
+            r"C:\Users\dev\ws\target\shardc\debug\build\tricky-win32/b8dfbcf6daaceb9e\out"
+                .to_string(),
+        );
+        env.insert(
+            "GEN_FILE".to_string(),
+            r"C:\Users\dev\ws\target\shardc\debug\build\tricky-win32/b8dfbcf6daaceb9e\out/gen.rs"
+                .to_string(),
+        );
+        env.insert("LITERAL_SLASH".to_string(), r"foo\bar".to_string());
+
+        let dep_in = concat!(
+            "# env-dep:OUT_DIR=/__shardc__/out\n",
+            "# env-dep:GEN_FILE=/__shardc__/out/gen.rs\n",
+        );
+        let dep_out =
+            rewrite_dep_info_and_verify_env(dep_in.as_bytes(), &win_mapping, &env).unwrap();
+        let dep_out_str = String::from_utf8(dep_out).unwrap();
+        // Exact client_env spelling (with `/` preserved) must be written so Cargo's
+        // own `# env-dep:` fingerprint stays clean on incremental rebuilds.
+        assert_eq!(
+            dep_out_str,
+            concat!(
+                r"# env-dep:OUT_DIR=C:\\Users\\dev\\ws\\target\\shardc\\debug\\build\\tricky-win32/b8dfbcf6daaceb9e\\out",
+                "\n",
+                r"# env-dep:GEN_FILE=C:\\Users\\dev\\ws\\target\\shardc\\debug\\build\\tricky-win32/b8dfbcf6daaceb9e\\out/gen.rs",
+                "\n",
+            )
+        );
+
+        // Actual content mismatch under `/__shardc__/out` must still fail.
+        let bad_path = b"# env-dep:GEN_FILE=/__shardc__/out/other.rs\n";
+        assert!(rewrite_dep_info_and_verify_env(bad_path, &win_mapping, &env).is_err());
+
+        // Non-root subpath trailing-slash mismatch must still fail.
+        let bad_subpath_slash = b"# env-dep:GEN_FILE=/__shardc__/out/gen.rs/\n";
+        assert!(rewrite_dep_info_and_verify_env(bad_subpath_slash, &win_mapping, &env).is_err());
+
+        // Non-rewritten literal env values must NOT relax `/` vs `\`.
+        let bad_literal = b"# env-dep:LITERAL_SLASH=foo/bar\n";
+        assert!(rewrite_dep_info_and_verify_env(bad_literal, &win_mapping, &env).is_err());
+
+        // Root OUT_DIR with trailing `\` or `/` matches `/__shardc__/out` and preserves spelling.
+        let mut trailing_env = HashMap::new();
+        trailing_env.insert(
+            "OUT_DIR".to_string(),
+            r"C:\Users\dev\ws\target\shardc\debug\build\tricky-win32/b8dfbcf6daaceb9e\out\"
+                .to_string(),
+        );
+        let trailing_out = rewrite_dep_info_and_verify_env(
+            b"# env-dep:OUT_DIR=/__shardc__/out\n",
+            &win_mapping,
+            &trailing_env,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(trailing_out).unwrap(),
+            r"# env-dep:OUT_DIR=C:\\Users\\dev\\ws\\target\\shardc\\debug\\build\\tricky-win32/b8dfbcf6daaceb9e\\out\\"
+                .to_string()
+                + "\n"
+        );
+
+        // `verify_env_dep_lines` accepts mixed separators via the same path.
+        verify_env_dep_lines(
+            &[
+                "# env-dep:OUT_DIR=/__shardc__/out".to_string(),
+                "# env-dep:GEN_FILE=/__shardc__/out/gen.rs".to_string(),
+            ],
+            &win_mapping,
+            &env,
+        )
+        .unwrap();
+
+        // Embedded Windows replacement after a non-Windows prefix (e.g. `prefix;/__shardc__/out/...`)
+        // still detects Windows replacement cleanly.
+        let mut embedded_env = HashMap::new();
+        embedded_env.insert(
+            "EMBED".to_string(),
+            r"foo;C:\Users\dev\ws\target\shardc\debug\build\tricky-win32/b8dfbcf6daaceb9e\out/a.txt"
+                .to_string(),
+        );
+        verify_env_dep_lines(
+            &["# env-dep:EMBED=foo;/__shardc__/out/a.txt".to_string()],
+            &win_mapping,
+            &embedded_env,
+        )
+        .unwrap();
+
+        // UNC Windows root works identically.
+        let mut unc_mapping = sample_mapping();
+        unc_mapping.out_dir_root = Some(PathBuf::from(r"\\server\share\build\pkg\out"));
+        let mut unc_env = HashMap::new();
+        unc_env.insert(
+            "OUT_DIR".to_string(),
+            r"\\server\share\build/pkg\out".to_string(),
+        );
+        verify_env_dep_lines(
+            &["# env-dep:OUT_DIR=/__shardc__/out".to_string()],
+            &unc_mapping,
+            &unc_env,
+        )
+        .unwrap();
+
+        // Unix PathMapping must NOT relax `/` vs `\` even if a value starts with `C:\`.
+        let unix_mapping = sample_mapping(); // src_root = "/client/my proj"
+        let mut unix_env = HashMap::new();
+        unix_env.insert(
+            "MIXED".to_string(),
+            r"C:\lit:/client/my proj/sub\file".to_string(),
+        );
+        assert!(
+            verify_env_dep_lines(
+                &[r"# env-dep:MIXED=C:\lit:/__shardc__/src/sub/file".to_string()],
+                &unix_mapping,
+                &unix_env,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rewrite_dep_info_collecting_mismatches_preserves_remote_val_when_allowed_and_errors_when_strict()
+     {
+        let mapping = sample_mapping();
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO".to_string(), "/usr/bin/cargo".to_string());
+        client_env.insert("UNSET_REMOTE".to_string(), "val".to_string());
+
+        let dep_cargo = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/lib.rs\n# env-dep:CARGO=/__shardc__/bin/shardc-cargo-locate\n";
+
+        let err = rewrite_dep_info_and_verify_env_collecting_mismatches(
+            dep_cargo,
+            &mapping,
+            &client_env,
+            false,
+        )
+        .expect_err("strict mode must fail on CARGO mismatch");
+        assert_eq!(err.key, "CARGO");
+
+        let (rewritten, mismatches) = rewrite_dep_info_and_verify_env_collecting_mismatches(
+            dep_cargo,
+            &mapping,
+            &client_env,
+            true,
+        )
+        .expect("allow_mismatch=true must succeed");
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].key, "CARGO");
+        let rewritten_str = String::from_utf8(rewritten).unwrap();
+        assert!(rewritten_str.contains("# env-dep:CARGO=/__shardc__/bin/shardc-cargo-locate\n"));
+        assert!(!rewritten_str.contains("/usr/bin/cargo"));
+
+        let dep_unset = b"# env-dep:UNSET_REMOTE\n";
+        let (rewritten_unset, unset_mismatches) =
+            rewrite_dep_info_and_verify_env_collecting_mismatches(
+                dep_unset,
+                &mapping,
+                &client_env,
+                true,
+            )
+            .expect("allow_mismatch=true must preserve unset remote env-dep");
+        assert_eq!(unset_mismatches.len(), 1);
+        assert_eq!(unset_mismatches[0].key, "UNSET_REMOTE");
+        assert_eq!(
+            String::from_utf8(rewritten_unset).unwrap(),
+            "# env-dep:UNSET_REMOTE\n"
+        );
+    }
+
+    #[test]
+    fn parse_env_dep_line_set_unset_escaped_and_malformed() {
+        assert!(parse_env_dep_line(b"/path/lib.rlib: /path/src/lib.rs").is_none());
+        assert!(parse_env_dep_line(b"# other comment").is_none());
+
+        assert_eq!(
+            parse_env_dep_line(b"# env-dep:FOO=bar")
+                .unwrap()
+                .unwrap(),
+            ("FOO".to_string(), Some("bar".to_string()))
+        );
+        assert_eq!(
+            parse_env_dep_line(b"# env-dep:EMPTY=").unwrap().unwrap(),
+            ("EMPTY".to_string(), Some(String::new()))
+        );
+        assert_eq!(
+            parse_env_dep_line(b"# env-dep:UNSET_VAR")
+                .unwrap()
+                .unwrap(),
+            ("UNSET_VAR".to_string(), None)
+        );
+        assert_eq!(
+            parse_env_dep_line(br"# env-dep:MULTI=a\nb\rc\\d")
+                .unwrap()
+                .unwrap(),
+            ("MULTI".to_string(), Some("a\nb\rc\\d".to_string()))
+        );
+
+        // Malformed cases must return Some(Err(...))
+        assert!(parse_env_dep_line(b"# env-dep:\xff=val").unwrap().is_err());
+        assert!(parse_env_dep_line(b"# env-dep:").unwrap().is_err());
+        assert!(parse_env_dep_line(b"# env-dep:=val").unwrap().is_err());
+        assert!(parse_env_dep_line(b"# env-dep:K=v\0x").unwrap().is_err());
+        assert!(parse_env_dep_line(b"# env-dep:K=trailing\\").unwrap().is_err());
+        assert!(parse_env_dep_line(b"# env-dep:K=bad\\t").unwrap().is_err());
+    }
+
+    #[test]
+    fn rewrite_prefixes_with_attached_flags_handles_i_l_f_isystem() {
+        let rules: &[(&[u8], &[u8])] = &[(b"/out", b"/__shardc__/out")];
+
+        let input = b"-I/out/inc -L/out/lib -F/out/fw -isystem/out/sys Cflags: -I/out/inc foo-I/out bar/out";
+        let got = rewrite_prefixes_with_attached_flags(input, rules);
+        assert_eq!(
+            String::from_utf8(got).unwrap(),
+            "-I/__shardc__/out/inc -L/__shardc__/out/lib -F/__shardc__/out/fw -isystem/__shardc__/out/sys Cflags: -I/__shardc__/out/inc foo-I/out bar/out"
+        );
+
+        // Also works after ANSI CSI sequence before attached flag, and rejects non-slash prefixes after attached flags.
+        let csi_input = b"\x1b[32m-I/out/inc\x1b[0m";
+        assert_eq!(
+            String::from_utf8(rewrite_prefixes_with_attached_flags(csi_input, rules)).unwrap(),
+            "\x1b[32m-I/__shardc__/out/inc\x1b[0m"
+        );
+        let rel_rules: &[(&[u8], &[u8])] = &[(b"out", b"__shardc__")];
+        assert_eq!(
+            String::from_utf8(rewrite_prefixes_with_attached_flags(b"-Iout/inc", rel_rules))
+                .unwrap(),
+            "-Iout/inc"
+        );
     }
 }

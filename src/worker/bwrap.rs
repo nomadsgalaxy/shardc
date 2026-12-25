@@ -28,6 +28,9 @@ pub struct BwrapMountSpec<'a> {
     pub bc_objs_host_dir: Option<&'a Path>,
     pub bc_lld_sock_host_path: Option<&'a Path>,
     pub lld_boost_sock_host_path: Option<&'a Path>,
+    pub dtlto_host_dir: Option<&'a Path>,
+    pub dtlto_read_only: bool,
+    pub dtlto_sock_host_path: Option<&'a Path>,
     pub mount_emit_dir: bool,
     pub doctest_capture_host_exe: Option<&'a Path>,
     pub doctest_capture_host_dir: Option<&'a Path>,
@@ -62,6 +65,20 @@ pub struct ClangCompileOutcome {
     pub duration_ms: u64,
 }
 
+#[derive(Debug)]
+pub struct BwrapDtltoOutput {
+    pub obj_bytes: Vec<u8>,
+    pub dwo_bytes: Option<Vec<u8>>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug)]
+pub enum BwrapDtltoError {
+    OomKilled { limit_bytes: u64, stderr: String },
+    Cancelled,
+    Failed(anyhow::Error),
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::ffi::{OsStr, OsString};
@@ -74,6 +91,10 @@ mod imp {
     use anyhow::Context;
 
     use crate::coordinator::validate::clang_cpp_output_language;
+    use crate::dtlto_validate::{
+        DTLTO_CANONICAL_DIR, validate_dtlto_common_backend_args, validate_dtlto_dwo_file_name,
+        validate_dtlto_stage_filename,
+    };
     use crate::path_leak::{PathLeakNeedles, scan_bytes_for_canonical_path_leaks};
     use crate::proto::CANONICAL_PREFIX;
     use crate::worker::bitcode::{
@@ -83,12 +104,12 @@ mod imp {
     use crate::worker::cgroup::{CgroupCpuController, JobCgroupGuard};
     use crate::worker::clang::{
         MAX_C_OBJECT_STDIO_BYTES, build_remote_clang_args, is_valid_object_for_target,
-        spawn_bounded_pipe_reader,
+        maybe_splice_trusted_clang_x86_intrinsics, spawn_bounded_pipe_reader,
     };
     use crate::worker::safe_fs;
     use crate::worker::seccomp::{SeccompFdGuard, SeccompMode};
 
-    use super::{BwrapMountSpec, ClangCompileOutcome};
+    use super::{BwrapDtltoError, BwrapDtltoOutput, BwrapMountSpec, ClangCompileOutcome};
 
     const MAX_BWRAP_HELPER_STDERR_BYTES: usize = 16 * 1024;
     const BASE_SYSTEM_ENTRIES: &[&str] = &["/lib", "/lib64", "/bin", "/sbin"];
@@ -115,7 +136,7 @@ mod imp {
         None
     }
 
-    fn find_executable_in_path(name: &Path) -> Option<PathBuf> {
+    pub(super) fn find_executable_in_path(name: &Path) -> Option<PathBuf> {
         let path_env = std::env::var_os("PATH")?;
         find_executable_in_path_env(name, &path_env)
     }
@@ -153,7 +174,7 @@ mod imp {
         Ok(canon)
     }
 
-    fn append_base_system_ro_mounts(args: &mut Vec<OsString>) -> anyhow::Result<()> {
+    pub(super) fn append_base_system_ro_mounts(args: &mut Vec<OsString>) -> anyhow::Result<()> {
         args.push(OsString::from("--ro-bind"));
         args.push(OsString::from("/usr"));
         args.push(OsString::from("/usr"));
@@ -191,7 +212,7 @@ mod imp {
         Ok(())
     }
 
-    fn seed_base_mounted_ro() -> Vec<PathBuf> {
+    pub(super) fn seed_base_mounted_ro() -> Vec<PathBuf> {
         let mut mounted = vec![PathBuf::from("/usr")];
         for path_str in BASE_SYSTEM_ENTRIES {
             let p = Path::new(path_str);
@@ -209,7 +230,7 @@ mod imp {
             .map(PathBuf::as_path)
     }
 
-    fn maybe_mount_ro_dir(
+    pub(super) fn maybe_mount_ro_dir(
         args: &mut Vec<OsString>,
         mounted_ro: &mut Vec<PathBuf>,
         dir: &Path,
@@ -258,7 +279,7 @@ mod imp {
         supported
     }
 
-    fn push_tmpfs_tmp_mount(args: &mut Vec<OsString>, bwrap_bin: &Path, tmpfs_cap: u64) {
+    pub(super) fn push_tmpfs_tmp_mount(args: &mut Vec<OsString>, bwrap_bin: &Path, tmpfs_cap: u64) {
         // bubblewrap < 0.7.0 (e.g. 0.6.1 in Ubuntu 22.04 guest rootfs) does not support `--size`;
         // inside microVMs / cgroup v2, tmpfs memory is still strictly bounded by `memory.max`.
         if bwrap_supports_size_flag(bwrap_bin) {
@@ -484,7 +505,7 @@ mod imp {
         }
     }
 
-    fn is_forbidden_clang_mount_root(path: &Path) -> bool {
+    pub(super) fn is_forbidden_clang_mount_root(path: &Path) -> bool {
         matches!(
             path.to_str(),
             Some("/" | "/tmp" | "/var" | "/home" | "/opt" | "/usr" | "/etc" | "/run")
@@ -832,6 +853,7 @@ mod imp {
             .ok_or_else(|| anyhow::anyhow!("unsupported remote C language: {:?}", req.language))?;
 
         let clang_bin_owned = clang_bin.to_path_buf();
+        let req_for_splice = req.clone();
         let bytes_owned = preprocessed_bytes.to_vec();
         let input_filename_owned = input_filename.to_string();
 
@@ -883,14 +905,21 @@ mod imp {
                 std::fs::create_dir_all(&out_dir).with_context(|| {
                     format!("failed creating bwrap clang out dir {}", out_dir.display())
                 })?;
-                std::fs::write(in_dir.join(&input_filename_owned), &bytes_owned).with_context(
-                    || {
-                        format!(
-                            "failed writing bwrap clang input {}",
-                            in_dir.join(&input_filename_owned).display()
-                        )
-                    },
-                )?;
+                let in_path = in_dir.join(&input_filename_owned);
+                let effective_bytes = match maybe_splice_trusted_clang_x86_intrinsics(
+                    &resolved_clang,
+                    &req_for_splice,
+                    &bytes_owned,
+                )? {
+                    Some(spliced) => spliced,
+                    None => bytes_owned,
+                };
+                std::fs::write(&in_path, &effective_bytes).with_context(|| {
+                    format!(
+                        "failed writing bwrap clang input {}",
+                        in_path.display()
+                    )
+                })?;
                 Ok((guard, in_dir, out_dir, resolved_clang, canon_clang))
             })
             .await
@@ -1115,6 +1144,528 @@ mod imp {
         })
     }
 
+    /// Returns `true` if `bytes` has any `.debug_*` / `.zdebug_*` ELF section, or fail-safely
+    /// returns `true` when the ELF header, section table, or `.shstrtab` cannot be parsed cleanly
+    /// (e.g. non-ELF inputs, extended `SHN_XINDEX` tables, or truncated/corrupt headers).
+    /// Returns `false` ONLY when an ELF32/ELF64 section table parses cleanly with zero debug sections
+    /// (such as `clang`'s 208-byte `[NULL, .strtab]` stub on `-g0` bitcode).
+    pub(super) fn elf_dwo_has_debug_sections(bytes: &[u8]) -> bool {
+        if bytes.len() < 16 || &bytes[0..4] != b"\x7fELF" {
+            return true;
+        }
+        let ei_class = bytes[4];
+        let ei_data = bytes[5];
+        let is_le = match ei_data {
+            1 => true,
+            2 => false,
+            _ => return true,
+        };
+        let read_u16 = |off: usize| -> Option<u16> {
+            let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+            Some(if is_le {
+                u16::from_le_bytes(s)
+            } else {
+                u16::from_be_bytes(s)
+            })
+        };
+        let read_u32 = |off: usize| -> Option<u32> {
+            let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+            Some(if is_le {
+                u32::from_le_bytes(s)
+            } else {
+                u32::from_be_bytes(s)
+            })
+        };
+        let read_u64 = |off: usize| -> Option<u64> {
+            let s: [u8; 8] = bytes.get(off..off + 8)?.try_into().ok()?;
+            Some(if is_le {
+                u64::from_le_bytes(s)
+            } else {
+                u64::from_be_bytes(s)
+            })
+        };
+
+        let (e_shoff, e_shentsize, e_shnum, e_shstrndx, min_shentsize) = match ei_class {
+            1 => {
+                if bytes.len() < 52 {
+                    return true;
+                }
+                let Some(shoff) = read_u32(32).map(u64::from) else {
+                    return true;
+                };
+                let (Some(shentsize), Some(shnum), Some(shstrndx)) =
+                    (read_u16(46), read_u16(48), read_u16(50))
+                else {
+                    return true;
+                };
+                (shoff, shentsize, shnum, shstrndx, 40u16)
+            }
+            2 => {
+                if bytes.len() < 64 {
+                    return true;
+                }
+                let Some(shoff) = read_u64(40) else {
+                    return true;
+                };
+                let (Some(shentsize), Some(shnum), Some(shstrndx)) =
+                    (read_u16(58), read_u16(60), read_u16(62))
+                else {
+                    return true;
+                };
+                (shoff, shentsize, shnum, shstrndx, 64u16)
+            }
+            _ => return true,
+        };
+
+        if e_shoff == 0
+            || e_shnum == 0
+            || e_shnum >= 0xff00
+            || e_shstrndx == 0
+            || e_shstrndx >= e_shnum
+            || e_shstrndx >= 0xff00
+            || e_shentsize < min_shentsize
+        {
+            return true;
+        }
+        let Some(table_bytes) = u64::from(e_shnum).checked_mul(u64::from(e_shentsize)) else {
+            return true;
+        };
+        let Some(table_end) = e_shoff.checked_add(table_bytes) else {
+            return true;
+        };
+        let Ok(table_end_usize) = usize::try_from(table_end) else {
+            return true;
+        };
+        if table_end_usize > bytes.len() {
+            return true;
+        }
+
+        let sh_range = |idx: u16| -> Option<(usize, u64, u64)> {
+            let off = e_shoff
+                .checked_add(u64::from(idx).checked_mul(u64::from(e_shentsize))?)?;
+            let off = usize::try_from(off).ok()?;
+            let sh_name = usize::try_from(read_u32(off)?).ok()?;
+            let (sh_offset, sh_size) = if ei_class == 1 {
+                (u64::from(read_u32(off + 16)?), u64::from(read_u32(off + 20)?))
+            } else {
+                (read_u64(off + 24)?, read_u64(off + 32)?)
+            };
+            Some((sh_name, sh_offset, sh_size))
+        };
+
+        let Some((_, shstr_off, shstr_size)) = sh_range(e_shstrndx) else {
+            return true;
+        };
+        let Some(shstr_end) = shstr_off.checked_add(shstr_size) else {
+            return true;
+        };
+        let (Ok(s_start), Ok(s_end)) = (usize::try_from(shstr_off), usize::try_from(shstr_end))
+        else {
+            return true;
+        };
+        let Some(shstrtab) = bytes.get(s_start..s_end) else {
+            return true;
+        };
+
+        for idx in 0..e_shnum {
+            let Some((sh_name, _, _)) = sh_range(idx) else {
+                return true;
+            };
+            let Some(tail) = shstrtab.get(sh_name..) else {
+                return true;
+            };
+            let Some(nul_pos) = tail.iter().position(|&b| b == 0) else {
+                return true;
+            };
+            let name = &tail[..nul_pos];
+            if name.starts_with(b".debug_") || name.starts_with(b".zdebug_") {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_bwrap_dtlto_compile_with_cgroup(
+        bwrap_bin: &Path,
+        max_job_fsize_bytes: u64,
+        clang_bin: &Path,
+        stage_dir: &Path,
+        primary_bc_name: &str,
+        index_bc_name: &str,
+        target_triple: &str,
+        validated_common_args: &[String],
+        dwo_file_name: Option<&str>,
+        min_memory_bytes: u64,
+        timeout: Duration,
+        cgroup_cpu: &CgroupCpuController,
+        seccomp_mode: SeccompMode,
+        mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<BwrapDtltoOutput, BwrapDtltoError> {
+        if clang_bin.as_os_str().is_empty() {
+            return Err(BwrapDtltoError::Failed(anyhow::anyhow!(
+                "clang_bin must not be empty"
+            )));
+        }
+        validate_dtlto_stage_filename(primary_bc_name)
+            .map_err(|e| BwrapDtltoError::Failed(anyhow::anyhow!(e)))?;
+        validate_dtlto_stage_filename(index_bc_name)
+            .map_err(|e| BwrapDtltoError::Failed(anyhow::anyhow!(e)))?;
+        if primary_bc_name == index_bc_name {
+            return Err(BwrapDtltoError::Failed(anyhow::anyhow!(
+                "primary_bc_name and index_bc_name collide on {primary_bc_name:?}"
+            )));
+        }
+        if let Some(dwo_name) = dwo_file_name {
+            validate_dtlto_dwo_file_name(dwo_name)
+                .map_err(|e| BwrapDtltoError::Failed(anyhow::anyhow!(e)))?;
+        }
+        let dwo_name_nonempty = dwo_file_name.filter(|s| !s.is_empty());
+        let expect_dwo = dwo_name_nonempty.is_some();
+        let validated_args =
+            validate_dtlto_common_backend_args(validated_common_args, target_triple)
+                .map_err(|e| BwrapDtltoError::Failed(anyhow::anyhow!(e)))?;
+
+        let mut cancel_rx = match cancel_rx.try_recv() {
+            Ok(()) => return Err(BwrapDtltoError::Cancelled),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Some(cancel_rx),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
+        };
+
+        let clang_bin_owned = clang_bin.to_path_buf();
+        let stage_dir_owned = stage_dir.to_path_buf();
+        let (work_dir_guard, out_dir, canon_stage_dir, resolved_clang, canon_clang) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let canon_stage_dir = std::fs::canonicalize(&stage_dir_owned).with_context(|| {
+                    format!(
+                        "failed to canonicalize DTLTO stage_dir {}",
+                        stage_dir_owned.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    canon_stage_dir.is_dir(),
+                    "DTLTO stage_dir {} is not a directory",
+                    canon_stage_dir.display()
+                );
+
+                let resolved_clang = if clang_bin_owned.components().count() == 1
+                    && !clang_bin_owned.is_absolute()
+                {
+                    find_executable_in_path(&clang_bin_owned).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "failed to locate {:?} on PATH",
+                            clang_bin_owned.display()
+                        )
+                    })?
+                } else {
+                    clang_bin_owned
+                };
+                let resolved_clang = if resolved_clang.is_absolute() {
+                    crate::client::classify::lexical_normalize(&resolved_clang)
+                } else {
+                    let cwd = std::env::current_dir().context(
+                        "failed to determine current working directory for clang_bin",
+                    )?;
+                    crate::client::classify::lexical_normalize(&cwd.join(&resolved_clang))
+                };
+                let canon_clang = std::fs::canonicalize(&resolved_clang).with_context(|| {
+                    format!(
+                        "failed to canonicalize clang binary {}",
+                        resolved_clang.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    canon_clang.is_file(),
+                    "clang binary {} is not a regular file",
+                    canon_clang.display()
+                );
+
+                let out_temp = tempfile::Builder::new()
+                    .prefix("shardc-dtlto-out-")
+                    .tempdir()
+                    .context("failed creating ephemeral bwrap DTLTO output tempdir")?;
+                std::fs::set_permissions(out_temp.path(), std::fs::Permissions::from_mode(0o700))
+                    .with_context(|| {
+                        format!(
+                            "failed setting 0700 permissions on DTLTO out_dir {}",
+                            out_temp.path().display()
+                        )
+                    })?;
+                let guard = WritableTempDirGuard(Some(out_temp));
+                let out_dir = guard
+                    .0
+                    .as_ref()
+                    .expect("guard holds TempDir")
+                    .path()
+                    .to_path_buf();
+                Ok((guard, out_dir, canon_stage_dir, resolved_clang, canon_clang))
+            })
+            .await
+            .context("bwrap DTLTO setup task panicked")
+            .map_err(BwrapDtltoError::Failed)?
+            .map_err(BwrapDtltoError::Failed)?;
+
+        if let Some(rx) = cancel_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(()) => return Err(BwrapDtltoError::Cancelled),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => cancel_rx = None,
+            }
+        }
+
+        let mut args = vec![
+            OsString::from("--unshare-all"),
+            OsString::from("--cap-drop"),
+            OsString::from("ALL"),
+            OsString::from("--hostname"),
+            OsString::from("shardc"),
+            OsString::from("--die-with-parent"),
+            OsString::from("--new-session"),
+            OsString::from("--clearenv"),
+        ];
+        append_base_system_ro_mounts(&mut args).map_err(BwrapDtltoError::Failed)?;
+
+        let tmpfs_cap = if max_job_fsize_bytes > 0 {
+            max_job_fsize_bytes.min(512 * 1024 * 1024)
+        } else {
+            512 * 1024 * 1024
+        };
+        push_tmpfs_tmp_mount(&mut args, bwrap_bin, tmpfs_cap);
+        args.extend([
+            OsString::from("--proc"),
+            OsString::from("/proc"),
+            OsString::from("--dev"),
+            OsString::from("/dev"),
+        ]);
+
+        let mut mounted_ro = seed_base_mounted_ro();
+        if let Some(clang_parent) = resolved_clang.parent() {
+            mount_clang_dir_and_libs(&mut args, &mut mounted_ro, clang_parent)
+                .map_err(BwrapDtltoError::Failed)?;
+        }
+        if let Some(canon_parent) = canon_clang.parent() {
+            mount_clang_dir_and_libs(&mut args, &mut mounted_ro, canon_parent)
+                .map_err(BwrapDtltoError::Failed)?;
+        }
+
+        let out_mount = format!("{CANONICAL_PREFIX}/emit");
+        args.extend([
+            OsString::from("--dir"),
+            OsString::from(CANONICAL_PREFIX),
+            OsString::from("--ro-bind"),
+            canon_stage_dir.into_os_string(),
+            OsString::from(DTLTO_CANONICAL_DIR),
+            OsString::from("--bind"),
+            out_dir.clone().into_os_string(),
+            OsString::from(&out_mount),
+            OsString::from("--chdir"),
+            OsString::from(&out_mount),
+            OsString::from("--setenv"),
+            OsString::from("TMPDIR"),
+            OsString::from("/tmp"),
+            OsString::from("--setenv"),
+            OsString::from("PATH"),
+            OsString::from("/usr/bin:/bin"),
+        ]);
+        let seccomp_guard =
+            prepare_seccomp_arg(&mut args, seccomp_mode).map_err(BwrapDtltoError::Failed)?;
+        args.extend([OsString::from("--"), resolved_clang.into_os_string()]);
+        for arg in &validated_args {
+            args.push(OsString::from(arg));
+        }
+        if !validated_args.iter().any(|a| a.starts_with("--target=")) {
+            args.push(OsString::from(format!("--target={target_triple}")));
+        }
+        args.extend([
+            OsString::from("-c"),
+            OsString::from("-x"),
+            OsString::from("ir"),
+            OsString::from(format!("{DTLTO_CANONICAL_DIR}/{primary_bc_name}")),
+            OsString::from(format!("-fthinlto-index={DTLTO_CANONICAL_DIR}/{index_bc_name}")),
+            OsString::from("-o"),
+            OsString::from(format!("{out_mount}/output.o")),
+        ]);
+        if let Some(dwo_name) = dwo_name_nonempty {
+            args.extend([
+                OsString::from("-gsplit-dwarf"),
+                OsString::from("-Xclang"),
+                OsString::from("-split-dwarf-file"),
+                OsString::from("-Xclang"),
+                OsString::from(dwo_name),
+                OsString::from("-Xclang"),
+                OsString::from("-split-dwarf-output"),
+                OsString::from("-Xclang"),
+                OsString::from(format!("{out_mount}/output.dwo")),
+            ]);
+        }
+
+        let (mut cmd, cg_guard) = cgroup_cpu
+            .wrap_bwrap_dtlto_command(bwrap_bin, &args, min_memory_bytes)
+            .map_err(BwrapDtltoError::Failed)?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        apply_rlimit_fsize(&mut cmd, max_job_fsize_bytes);
+        attach_seccomp_pre_exec(&mut cmd, seccomp_guard.as_ref());
+
+        let started = Instant::now();
+        let mut child = cmd
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "failed to spawn bwrap DTLTO clang compile via {}",
+                    bwrap_bin.display()
+                )
+            })
+            .map_err(BwrapDtltoError::Failed)?;
+        drop(seccomp_guard);
+        let pgid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 0);
+        let mut kill_guard = ProcessGroupKillGuard {
+            pgid,
+            stdout_abort: None,
+            stderr_abort: None,
+        };
+
+        let stderr_task =
+            spawn_bounded_pipe_reader(child.stderr.take(), MAX_C_OBJECT_STDIO_BYTES);
+        kill_guard.stderr_abort = Some(stderr_task.abort_handle());
+
+        let status = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => {
+                kill_child_and_reap(&mut child, pgid, &mut kill_guard).await;
+                return Err(BwrapDtltoError::Cancelled);
+            }
+            wait_res = tokio::time::timeout(timeout, child.wait()) => {
+                match wait_res {
+                    Ok(Ok(status)) => {
+                        kill_guard.disarm();
+                        status
+                    }
+                    Ok(Err(err)) => {
+                        return Err(BwrapDtltoError::Failed(
+                            anyhow::Error::new(err).context("failed waiting for bwrap DTLTO clang compile")
+                        ));
+                    }
+                    Err(_elapsed) => {
+                        kill_child_and_reap(&mut child, pgid, &mut kill_guard).await;
+                        return Err(BwrapDtltoError::Failed(anyhow::anyhow!(
+                            "bwrap DTLTO clang compile timed out after {timeout:?}"
+                        )));
+                    }
+                }
+            }
+        };
+
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        kill_guard.stderr_abort = None;
+
+        if !status.success() {
+            use std::os::unix::process::ExitStatusExt as _;
+            let detail = match (status.code(), status.signal()) {
+                (Some(code), _) => format!("exit code {code}"),
+                (None, Some(sig)) => format!("signal {sig}"),
+                _ => format!("status {status}"),
+            };
+            let trimmed_stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+            if let Some(limit_bytes) = cg_guard.as_ref().and_then(|cg| cg.oom_kill_limit_bytes(status))
+            {
+                let prefix = if limit_bytes > 0 {
+                    format!(
+                        "DTLTO clang exceeded worker memory limit ({} MiB)",
+                        limit_bytes.div_ceil(1024 * 1024)
+                    )
+                } else {
+                    "DTLTO clang killed by cgroup OOM".to_string()
+                };
+                let stderr = if trimmed_stderr.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix}: {trimmed_stderr}")
+                };
+                return Err(BwrapDtltoError::OomKilled {
+                    limit_bytes,
+                    stderr,
+                });
+            }
+            return Err(BwrapDtltoError::Failed(anyhow::anyhow!(
+                "bwrap DTLTO clang compile failed ({detail}): {trimmed_stderr}"
+            )));
+        }
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let target_triple_owned = target_triple.to_string();
+        let (obj_bytes, dwo_bytes) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, Option<Vec<u8>>)> {
+                let _keep_dir_alive = work_dir_guard;
+                let mut file = safe_fs::open_confined_regular_file(&out_dir, Path::new("output.o"))
+                    .with_context(|| {
+                        format!(
+                            "bwrap DTLTO clang did not produce confined regular output.o in {}",
+                            out_dir.display()
+                        )
+                    })?;
+                let obj_bytes =
+                    safe_fs::read_opened_file_bounded(&mut file, MAX_BITCODE_OBJECT_BYTES)
+                        .context("failed reading bounded DTLTO object output.o")?;
+                anyhow::ensure!(
+                    is_valid_object_for_target(&obj_bytes, &target_triple_owned),
+                    "bwrap DTLTO clang output.o is empty or not a valid ELF object for target {} ({} bytes)",
+                    target_triple_owned,
+                    obj_bytes.len()
+                );
+                let dwo_bytes = if expect_dwo {
+                    match safe_fs::open_confined_regular_file(&out_dir, Path::new("output.dwo")) {
+                        Err(err) if err.kind() == ErrorKind::NotFound => None,
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "failed opening confined DTLTO output.dwo in {}",
+                                    out_dir.display()
+                                )
+                            });
+                        }
+                        Ok(mut dwo_file) => {
+                            let bytes = safe_fs::read_opened_file_bounded(
+                                &mut dwo_file,
+                                MAX_BITCODE_OBJECT_BYTES,
+                            )
+                            .context("failed reading bounded DTLTO split-debuginfo output.dwo")?;
+                            anyhow::ensure!(
+                                is_valid_object_for_target(&bytes, &target_triple_owned),
+                                "bwrap DTLTO clang output.dwo is empty or not a valid ELF object for target {} ({} bytes)",
+                                target_triple_owned,
+                                bytes.len()
+                            );
+                            if elf_dwo_has_debug_sections(&bytes) {
+                                Some(bytes)
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((obj_bytes, dwo_bytes))
+            })
+            .await
+            .context("bwrap DTLTO output read task panicked")
+            .map_err(BwrapDtltoError::Failed)?
+            .map_err(BwrapDtltoError::Failed)?;
+
+        Ok(BwrapDtltoOutput {
+            obj_bytes,
+            dwo_bytes,
+            duration_ms,
+        })
+    }
+
     pub fn build_bwrap_rustc_command(
         spec: &BwrapMountSpec<'_>,
     ) -> anyhow::Result<(
@@ -1182,10 +1733,13 @@ mod imp {
             && spec.job_dir.join("ws_manifest").join("Cargo.toml").is_file();
         let mount_cargo_locate =
             (ws_manifest_staged || real_ws_manifest_staged) && spec.cargo_locate_host_exe.is_some();
+        let mount_dtlto_helper =
+            spec.dtlto_host_dir.is_some() && spec.lld_driver_host_exe.is_some();
         if spec.lld_driver_host_exe.is_some()
             || spec.dsymutil_bin_host.is_some()
             || spec.doctest_capture_host_exe.is_some()
             || mount_cargo_locate
+            || mount_dtlto_helper
         {
             args.push(OsString::from("--dir"));
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/bin")));
@@ -1197,6 +1751,11 @@ mod imp {
                     driver_exe.display()
                 )
             })?;
+            if spec.dtlto_host_dir.is_some() {
+                args.push(OsString::from("--ro-bind"));
+                args.push(canon_exe.clone().into_os_string());
+                args.push(OsString::from(format!("{CANONICAL_PREFIX}/bin/shardc")));
+            }
             args.push(OsString::from("--ro-bind"));
             args.push(canon_exe.into_os_string());
             args.push(OsString::from(format!(
@@ -1278,6 +1837,14 @@ mod imp {
                 "real_ws_manifest_root requires real_manifest_dir_mount and cannot be combined with canonical_ws_rel_dir"
             );
         }
+        if (spec.canonical_ws_rel_dir.is_none_or(str::is_empty)
+            || spec.real_ws_manifest_root.is_some())
+            && std::fs::symlink_metadata(spec.job_dir.join("ws_extra")).is_ok()
+        {
+            anyhow::bail!(
+                "ws_extra requires non-empty canonical_ws_rel_dir and cannot be combined with real_ws_manifest_root"
+            );
+        }
         if let Some(ws_rel) = spec.canonical_ws_rel_dir {
             let ws_dest = if ws_rel.is_empty() {
                 format!("{CANONICAL_PREFIX}/ws")
@@ -1299,6 +1866,15 @@ mod imp {
                     args.push(OsString::from("--ro-bind"));
                     args.push(ws_manifest_host.into_os_string());
                     args.push(OsString::from(format!("{CANONICAL_PREFIX}/ws/Cargo.toml")));
+                }
+            }
+            if !ws_rel.is_empty() {
+                for (extra_rel, host_path) in
+                    crate::worker::sandbox::collect_staged_ws_extra_files(spec.job_dir, ws_rel)?
+                {
+                    args.push(OsString::from("--ro-bind"));
+                    args.push(host_path.into_os_string());
+                    args.push(OsString::from(format!("{CANONICAL_PREFIX}/ws/{extra_rel}")));
                 }
             }
         }
@@ -1337,6 +1913,20 @@ mod imp {
             args.push(OsString::from("--bind"));
             args.push(sock.as_os_str().to_os_string());
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/lld_boost.sock")));
+        }
+        if let Some(dir) = spec.dtlto_host_dir {
+            args.push(OsString::from(if spec.dtlto_read_only {
+                "--ro-bind"
+            } else {
+                "--bind"
+            }));
+            args.push(dir.as_os_str().to_os_string());
+            args.push(OsString::from(crate::dtlto_validate::DTLTO_CANONICAL_DIR));
+        }
+        if let Some(sock) = spec.dtlto_sock_host_path {
+            args.push(OsString::from("--bind"));
+            args.push(sock.as_os_str().to_os_string());
+            args.push(OsString::from(format!("{CANONICAL_PREFIX}/dtlto.sock")));
         }
 
         if let Some(mount_path_str) = spec.real_manifest_dir_mount {
@@ -1532,6 +2122,28 @@ mod imp {
     ) -> anyhow::Result<ClangCompileOutcome> {
         anyhow::bail!("linux-ns bwrap clang compile is only supported on Linux")
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_bwrap_dtlto_compile_with_cgroup(
+        _bwrap_bin: &Path,
+        _max_job_fsize_bytes: u64,
+        _clang_bin: &Path,
+        _stage_dir: &Path,
+        _primary_bc_name: &str,
+        _index_bc_name: &str,
+        _target_triple: &str,
+        _validated_common_args: &[String],
+        _dwo_file_name: Option<&str>,
+        _min_memory_bytes: u64,
+        _timeout: Duration,
+        _cgroup_cpu: &CgroupCpuController,
+        _seccomp_mode: crate::worker::seccomp::SeccompMode,
+        _cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<super::BwrapDtltoOutput, super::BwrapDtltoError> {
+        Err(super::BwrapDtltoError::Failed(anyhow::anyhow!(
+            "linux-ns bwrap DTLTO compile requires Linux"
+        )))
+    }
 }
 
 /// Resolves `bwrap` binary (explicit `bwrap_path` or `"bwrap"` on `PATH`) and runs a fail-closed
@@ -1644,6 +2256,46 @@ pub async fn run_bwrap_clang_compile_with_cgroup(
         timeout,
         max_job_fsize_bytes,
         max_object_bytes,
+        cgroup_cpu,
+        seccomp_mode,
+        cancel_rx,
+    )
+    .await
+}
+
+/// Runs version-matched `clang-<major>` inside a fresh `bwrap --unshare-all --clearenv` sandbox
+/// with a single `--ro-bind <stage_dir> /__shardc__/dtlto` mount, dedicated DTLTO cgroup v2 limits,
+/// bounded stderr capture, process-group timeout/cancel cleanup, `safe_fs` read-back, and ELF
+/// `ET_REL` object validation.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bwrap_dtlto_compile_with_cgroup(
+    bwrap_bin: &Path,
+    max_job_fsize_bytes: u64,
+    clang_bin: &Path,
+    stage_dir: &Path,
+    primary_bc_name: &str,
+    index_bc_name: &str,
+    target_triple: &str,
+    validated_common_args: &[String],
+    dwo_file_name: Option<&str>,
+    min_memory_bytes: u64,
+    timeout: Duration,
+    cgroup_cpu: &CgroupCpuController,
+    seccomp_mode: crate::worker::seccomp::SeccompMode,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<BwrapDtltoOutput, BwrapDtltoError> {
+    imp::run_bwrap_dtlto_compile_with_cgroup(
+        bwrap_bin,
+        max_job_fsize_bytes,
+        clang_bin,
+        stage_dir,
+        primary_bc_name,
+        index_bc_name,
+        target_triple,
+        validated_common_args,
+        dwo_file_name,
+        min_memory_bytes,
+        timeout,
         cgroup_cpu,
         seccomp_mode,
         cancel_rx,
@@ -1767,8 +2419,10 @@ mod tests {
                     cpu_slots: 1,
                     slot_control_tx: None,
                     rustdoc_test: None,
+                    dtlto_config: None,
                     min_memory_bytes: 0,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1779,6 +2433,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("expected Completed for real .rlib in bwrap, got {other:?}"),
         };
@@ -1859,8 +2514,10 @@ mod tests {
                     cpu_slots: 1,
                     slot_control_tx: None,
                     rustdoc_test: None,
+                    dtlto_config: None,
                     min_memory_bytes: 0,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -1973,8 +2630,10 @@ exit 0
                     cpu_slots: 1,
                     slot_control_tx: None,
                     rustdoc_test: None,
+                    dtlto_config: None,
                     min_memory_bytes: 0,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -2324,8 +2983,10 @@ pub const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.t
                         cpu_slots: 1,
                         slot_control_tx: None,
                         rustdoc_test: None,
+                    dtlto_config: None,
                         min_memory_bytes: 0,
                         real_ws_manifest_root: None,
+                        post_link_bg_tx: None,
                     },
                     cancel_rx,
                     uploader.clone(),
@@ -2336,6 +2997,7 @@ pub const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.t
                 ExecutionOutcome::Completed {
                     result,
                     inline_outputs,
+                    ..
                 } => (result, inline_outputs),
                 other => panic!("expected Completed for {real_path}, got {other:?}"),
             };
@@ -2436,8 +3098,10 @@ exit 0
                         cpu_slots: 1,
                         slot_control_tx: None,
                         rustdoc_test: None,
+                    dtlto_config: None,
                         min_memory_bytes: 0,
                         real_ws_manifest_root: None,
+                        post_link_bg_tx: None,
                     },
                     cancel_ro_rx,
                     Arc::new(MockUploader::default()),
@@ -2487,6 +3151,9 @@ exit 0
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_read_only: false,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -2666,8 +3333,10 @@ fn main() {
                     cpu_slots: 3,
                     slot_control_tx: None,
                     rustdoc_test: None,
+                    dtlto_config: None,
                     min_memory_bytes: 0,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -2773,6 +3442,9 @@ fn main() {
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_read_only: false,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -2871,6 +3543,7 @@ fn main() {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
         let (tx_drop, rx_drop) = tokio::sync::oneshot::channel();
         drop(tx_drop);
@@ -2954,6 +3627,125 @@ fn main() {
         assert_ne!(err_out.exit_code, 0);
         assert!(err_out.object_bytes.is_none());
         assert!(!err_out.stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_bwrap_clang_compile_splices_trusted_emmintrin_under_pure_cpp_output() {
+        let Ok(bwrap_bin) = probe_bwrap_sandbox(None) else {
+            eprintln!("skipping: bwrap sandbox unavailable");
+            return;
+        };
+        let Some(clang) = crate::worker::clang::discover_clang(None) else {
+            eprintln!("skipping: host clang 19+ not installed");
+            return;
+        };
+        let inc_dir = crate::worker::clang::discover_clang_resource_include_dir(&clang.clang_bin)
+            .expect("host clang resource include dir must exist");
+        let inc_dir_bytes = inc_dir.to_string_lossy().as_bytes().to_vec();
+
+        // 1. Valid splice compiles with -g inside bwrap and leaks zero worker inc_dir paths.
+        let src = b"# 1 \"src/simd.c\"\n/* shardc:splice-x86-intrin:v1 emmintrin.h */\n__m128i test_vec(void) { return _mm_set1_epi32(42); }\n";
+        let req = crate::proto::ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            language: "c".to_string(),
+            compile_flags: vec!["-g".to_string(), "-O2".to_string()],
+            preprocessed_digest: blake3::hash(src).to_hex().to_string(),
+            preprocessed_size_bytes: src.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "simd.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        let (_tx1, rx1) = tokio::sync::oneshot::channel();
+        let outcome = run_bwrap_clang_compile_with_cgroup(
+            &bwrap_bin,
+            &clang.clang_bin,
+            &req,
+            src,
+            Duration::from_secs(30),
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+            &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
+            rx1,
+        )
+        .await
+        .expect("bwrap clang compile with trusted emmintrin splice must succeed");
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        assert!(!outcome.embeds_canonical_path);
+        let obj = outcome.object_bytes.expect("object bytes");
+        assert!(crate::worker::clang::is_valid_object_for_target(
+            &obj,
+            "x86_64-unknown-linux-gnu"
+        ));
+        assert!(
+            !obj.windows(inc_dir_bytes.len()).any(|w| w == inc_dir_bytes.as_slice()),
+            "worker clang resource include path {} leaked into object bytes",
+            inc_dir.display()
+        );
+
+        // 2. Disallowed splice header returns Err before spawning bwrap.
+        let bad_splice = b"/* shardc:splice-x86-intrin:v1 stdlib.h */\nint f(void) { return 0; }\n";
+        let bad_req = crate::proto::ExecuteCRequest {
+            preprocessed_digest: blake3::hash(bad_splice).to_hex().to_string(),
+            preprocessed_size_bytes: bad_splice.len() as u64,
+            ..req.clone()
+        };
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        assert!(
+            run_bwrap_clang_compile_with_cgroup(
+                &bwrap_bin,
+                &clang.clang_bin,
+                &bad_req,
+                bad_splice,
+                Duration::from_secs(30),
+                crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+                &CgroupCpuController::Disabled,
+                crate::worker::seccomp::SeccompMode::Enforce,
+                rx2,
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. #include "/etc/passwd" alongside a valid splice directive fails and does not leak host /etc/passwd.
+        let passwd_src = b"# 1 \"src/escape.c\"\n/* shardc:splice-x86-intrin:v1 emmintrin.h */\n#include \"/etc/passwd\"\nint f(void) { return 0; }\n";
+        let passwd_req = crate::proto::ExecuteCRequest {
+            preprocessed_digest: blake3::hash(passwd_src).to_hex().to_string(),
+            preprocessed_size_bytes: passwd_src.len() as u64,
+            ..req
+        };
+        let (_tx3, rx3) = tokio::sync::oneshot::channel();
+        let passwd_out = run_bwrap_clang_compile_with_cgroup(
+            &bwrap_bin,
+            &clang.clang_bin,
+            &passwd_req,
+            passwd_src,
+            Duration::from_secs(30),
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+            &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
+            rx3,
+        )
+        .await
+        .expect("bwrap compile error should return Ok(ClangCompileOutcome)");
+        assert_ne!(passwd_out.exit_code, 0);
+        assert!(
+            !String::from_utf8_lossy(&passwd_out.stderr).contains("root:"),
+            "stderr leaked /etc/passwd content"
+        );
     }
 
     #[test]
@@ -3100,6 +3892,9 @@ fn main() {{
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_read_only: false,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -3160,6 +3955,9 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            dtlto_host_dir: None,
+            dtlto_read_only: false,
+            dtlto_sock_host_path: None,
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
             doctest_capture_host_dir: None,
@@ -3253,6 +4051,9 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            dtlto_host_dir: None,
+            dtlto_read_only: false,
+            dtlto_sock_host_path: None,
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
             doctest_capture_host_dir: None,
@@ -3345,6 +4146,9 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            dtlto_host_dir: None,
+            dtlto_read_only: false,
+            dtlto_sock_host_path: None,
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
             doctest_capture_host_dir: None,
@@ -3416,6 +4220,9 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            dtlto_host_dir: None,
+            dtlto_read_only: false,
+            dtlto_sock_host_path: None,
             mount_emit_dir: false,
             doctest_capture_host_exe: Some(&cap_exe),
             doctest_capture_host_dir: Some(&cap_dir),
@@ -3562,8 +4369,10 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                     cpu_slots: 1,
                     slot_control_tx: None,
                     rustdoc_test: None,
+                    dtlto_config: None,
                     min_memory_bytes: 0,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -3574,6 +4383,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("expected Completed for {real_out_path}, got {other:?}"),
         };
@@ -3638,6 +4448,9 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_read_only: false,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -3720,6 +4533,9 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_read_only: false,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -3893,6 +4709,9 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_read_only: false,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -4014,5 +4833,850 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             err.to_string().contains("overlaps worker read-only mount"),
             "expected overlap error, got: {err:#}"
         );
+    }
+
+    #[test]
+    fn build_bwrap_command_mounts_ws_extra_files_ro_and_rejects_conflicts() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+
+        let ctl_dir = dir.path().join("ctl");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+
+        let run_bwrap = |job_dir: &Path,
+                         ws_rel: Option<&str>,
+                         mdir: Option<&str>,
+                         ws_root: Option<&str>|
+         -> anyhow::Result<Vec<String>> {
+            let spec = BwrapMountSpec {
+                bwrap_bin: Path::new("/usr/bin/bwrap"),
+                job_dir,
+                ctl_dir: &ctl_dir,
+                rustc_bin: &rustc_bin,
+                rustc_sysroot: &rustc_sysroot,
+                lld_driver_host_exe: None,
+                lld_bin_host: None,
+                dsymutil_bin_host: None,
+                bc_objs_host_dir: None,
+                bc_lld_sock_host_path: None,
+                lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_read_only: false,
+                dtlto_sock_host_path: None,
+                mount_emit_dir: true,
+                doctest_capture_host_exe: None,
+                doctest_capture_host_dir: None,
+                cargo_locate_host_exe: None,
+                env_vars: &env,
+                jobserver_fifo_in_sandbox: None,
+                in_sandbox_cwd: if ws_rel.is_some() {
+                    "/__shardc__/ws/src/cmd"
+                } else {
+                    "/__shardc__/src"
+                },
+                in_sandbox_args: &args,
+                max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                real_manifest_dir_mount: mdir,
+                real_out_dir_mount: None,
+                real_ws_manifest_root: ws_root,
+                canonical_ws_rel_dir: ws_rel,
+                cpu_slots: 1,
+                min_memory_bytes: 0,
+                cgroup_cpu: &CgroupCpuController::Disabled,
+                seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+            };
+            let (cmd, _, _) = build_bwrap_rustc_command(&spec)?;
+            Ok(cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect())
+        };
+
+        // 1. Valid ws_extra/README.md and ws_extra/docs/spec.txt with canonical_ws_rel_dir = Some("src/cmd")
+        let job_ok = dir.path().join("job_ok");
+        std::fs::create_dir_all(job_ok.join("src")).unwrap();
+        std::fs::create_dir_all(job_ok.join("ws_extra/docs")).unwrap();
+        let readme_host = job_ok.join("ws_extra/README.md");
+        let spec_host = job_ok.join("ws_extra/docs/spec.txt");
+        std::fs::write(&readme_host, b"readme").unwrap();
+        std::fs::write(&spec_host, b"spec").unwrap();
+        let argv = run_bwrap(&job_ok, Some("src/cmd"), None, None).unwrap();
+        let readme_host_str = readme_host.to_string_lossy().into_owned();
+        let spec_host_str = spec_host.to_string_lossy().into_owned();
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--ro-bind", readme_host_str.as_str(), "/__shardc__/ws/README.md"]),
+            "expected --ro-bind for ws_extra/README.md in {argv:?}"
+        );
+        assert!(
+            argv.windows(3).any(|w| {
+                w == [
+                    "--ro-bind",
+                    spec_host_str.as_str(),
+                    "/__shardc__/ws/docs/spec.txt",
+                ]
+            }),
+            "expected --ro-bind for ws_extra/docs/spec.txt in {argv:?}"
+        );
+
+        // 2. Rejects ws_extra/src (ancestor of src/cmd)
+        let job_conflict = dir.path().join("job_conflict");
+        std::fs::create_dir_all(job_conflict.join("ws_extra")).unwrap();
+        std::fs::write(job_conflict.join("ws_extra/src"), b"conflict").unwrap();
+        assert!(run_bwrap(&job_conflict, Some("src/cmd"), None, None).is_err());
+
+        // 3. Rejects ws_extra/README.md when canonical_ws_rel_dir is Some("") or None
+        assert!(run_bwrap(&job_ok, Some(""), None, None).is_err());
+        assert!(run_bwrap(&job_ok, None, None, None).is_err());
+
+        // 4. Rejects ws_extra/ when real_ws_manifest_root.is_some()
+        std::fs::create_dir_all(job_ok.join("ws_manifest")).unwrap();
+        std::fs::write(job_ok.join("ws_manifest/Cargo.toml"), b"[workspace]\n").unwrap();
+        assert!(
+            run_bwrap(
+                &job_ok,
+                None,
+                Some("/home/dev/ws/crates/core"),
+                Some("/home/dev/ws"),
+            )
+            .is_err()
+        );
+
+        // 5. Rejects a dangling ws_extra symlink
+        let job_dangling = dir.path().join("job_dangling");
+        std::fs::create_dir_all(&job_dangling).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", job_dangling.join("ws_extra")).unwrap();
+        assert!(run_bwrap(&job_dangling, Some("src/cmd"), None, None).is_err());
+        assert!(run_bwrap(&job_dangling, Some(""), None, None).is_err());
+        assert!(run_bwrap(&job_dangling, None, None, None).is_err());
+    }
+
+    fn discover_host_dtlto_clang_and_lld(
+        host_triple: &str,
+    ) -> Option<(
+        crate::worker::clang::DiscoveredDtltoClang,
+        PathBuf,
+        Option<PathBuf>,
+    )> {
+        let lld_matches_major = |lld_bin: &Path, major: u32| -> bool {
+            let Ok(out) = std::process::Command::new(lld_bin)
+                .args(["-flavor", "gnu", "--version"])
+                .output()
+            else {
+                return false;
+            };
+            if !out.status.success() {
+                return false;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.contains(&format!("LLD {major}."))
+        };
+
+        let clangs = crate::worker::clang::discover_dtlto_clang_backends();
+        let toolchains = discover_toolchains();
+
+        for clang in clangs {
+            if !clang.info.supported_targets.iter().any(|t| t == host_triple) {
+                continue;
+            }
+            let major = clang.info.llvm_major;
+            if let Some(tc_lld) = toolchains.iter().find_map(|tc| {
+                let tc_major = tc
+                    .info
+                    .llvm_version
+                    .split('.')
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())?;
+                if tc_major != major {
+                    return None;
+                }
+                let lld = tc.lld_bin.as_ref()?;
+                if lld_matches_major(lld, major) {
+                    Some((lld.clone(), tc.sysroot().map(Path::to_path_buf)))
+                } else {
+                    None
+                }
+            }) {
+                return Some((clang, tc_lld.0, tc_lld.1));
+            }
+            let candidate_names = [format!("ld.lld-{major}"), "ld.lld".to_string()];
+            for name in &candidate_names {
+                if let Some(lld) = imp::find_executable_in_path(Path::new(name))
+                    && lld_matches_major(&lld, major)
+                {
+                    return Some((clang, lld, None));
+                }
+            }
+        }
+        None
+    }
+
+    fn run_bwrap_thinlink_in_dir(
+        bwrap_bin: &Path,
+        lld_bin: &Path,
+        maybe_sysroot: Option<&Path>,
+        bc_dir: &Path,
+        bc_names: &[&str],
+    ) {
+        let canon_bc_dir = std::fs::canonicalize(bc_dir).unwrap();
+        let canon_lld = std::fs::canonicalize(lld_bin).unwrap_or_else(|_| lld_bin.to_path_buf());
+        let mut lld_args = vec![
+            std::ffi::OsString::from("--unshare-all"),
+            std::ffi::OsString::from("--cap-drop"),
+            std::ffi::OsString::from("ALL"),
+            std::ffi::OsString::from("--hostname"),
+            std::ffi::OsString::from("shardc"),
+            std::ffi::OsString::from("--die-with-parent"),
+            std::ffi::OsString::from("--new-session"),
+            std::ffi::OsString::from("--clearenv"),
+        ];
+        imp::append_base_system_ro_mounts(&mut lld_args).unwrap();
+        imp::push_tmpfs_tmp_mount(&mut lld_args, bwrap_bin, 64 * 1024 * 1024);
+        lld_args.extend([
+            std::ffi::OsString::from("--proc"),
+            std::ffi::OsString::from("/proc"),
+            std::ffi::OsString::from("--dev"),
+            std::ffi::OsString::from("/dev"),
+        ]);
+        let mut mounted_ro = imp::seed_base_mounted_ro();
+        if let Some(sysroot) = maybe_sysroot {
+            let canon_sysroot = std::fs::canonicalize(sysroot).unwrap_or_else(|_| sysroot.to_path_buf());
+            if !imp::is_forbidden_clang_mount_root(sysroot)
+                && !imp::is_forbidden_clang_mount_root(&canon_sysroot)
+            {
+                imp::maybe_mount_ro_dir(&mut lld_args, &mut mounted_ro, sysroot).unwrap();
+                if canon_sysroot != sysroot {
+                    imp::maybe_mount_ro_dir(&mut lld_args, &mut mounted_ro, &canon_sysroot).unwrap();
+                }
+            }
+        }
+        for dir in [lld_bin.parent(), canon_lld.parent()].into_iter().flatten() {
+            let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if !imp::is_forbidden_clang_mount_root(dir)
+                && !imp::is_forbidden_clang_mount_root(&canon_dir)
+            {
+                imp::maybe_mount_ro_dir(&mut lld_args, &mut mounted_ro, dir).unwrap();
+            }
+        }
+        lld_args.extend([
+            std::ffi::OsString::from("--dir"),
+            std::ffi::OsString::from(CANONICAL_PREFIX),
+            std::ffi::OsString::from("--bind"),
+            canon_bc_dir.into_os_string(),
+            std::ffi::OsString::from(crate::dtlto_validate::DTLTO_CANONICAL_DIR),
+            std::ffi::OsString::from("--chdir"),
+            std::ffi::OsString::from(crate::dtlto_validate::DTLTO_CANONICAL_DIR),
+            std::ffi::OsString::from("--setenv"),
+            std::ffi::OsString::from("TMPDIR"),
+            std::ffi::OsString::from("/tmp"),
+            std::ffi::OsString::from("--setenv"),
+            std::ffi::OsString::from("PATH"),
+            std::ffi::OsString::from("/usr/bin:/bin"),
+            std::ffi::OsString::from("--"),
+            lld_bin.as_os_str().to_os_string(),
+            std::ffi::OsString::from("-flavor"),
+            std::ffi::OsString::from("gnu"),
+            std::ffi::OsString::from("-r"),
+            std::ffi::OsString::from("--thinlto-index-only"),
+        ]);
+        for bc in bc_names {
+            lld_args.push(std::ffi::OsString::from(format!(
+                "{}/{bc}",
+                crate::dtlto_validate::DTLTO_CANONICAL_DIR
+            )));
+        }
+        let thinlink_out = std::process::Command::new(bwrap_bin)
+            .args(&lld_args)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(
+            thinlink_out.status.success(),
+            "bwrap ThinLink failed ({}): {}",
+            thinlink_out.status,
+            String::from_utf8_lossy(&thinlink_out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_bwrap_dtlto_compile_compiles_real_thinlto_bitcode_in_single_ro_bind_mount() {
+        let Ok(bwrap_bin) = probe_bwrap_sandbox(None) else {
+            return;
+        };
+        #[cfg(target_arch = "x86_64")]
+        let host_triple = "x86_64-unknown-linux-gnu";
+        #[cfg(target_arch = "aarch64")]
+        let host_triple = "aarch64-unknown-linux-gnu";
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        return;
+
+        let Some((clang, lld_bin, maybe_sysroot)) = discover_host_dtlto_clang_and_lld(host_triple)
+        else {
+            return;
+        };
+
+        let bc_dir = tempfile::tempdir().unwrap();
+        let a_c = bc_dir.path().join("a.c");
+        let b_c = bc_dir.path().join("b.c");
+        let a_bc = bc_dir.path().join("a.bc");
+        let b_bc = bc_dir.path().join("b.bc");
+        std::fs::write(
+            &a_c,
+            b"extern int helper(int x);\nint entry(int x) { return helper(x) * 2; }\n",
+        )
+        .unwrap();
+        std::fs::write(&b_c, b"int helper(int x) { return x + 1; }\n").unwrap();
+
+        for (src, dst) in [(&a_c, &a_bc), (&b_c, &b_bc)] {
+            let st = std::process::Command::new(&clang.clang_bin)
+                .args([
+                    "-flto=thin",
+                    "-c",
+                    "-O2",
+                    "-fpic",
+                    &format!("--target={host_triple}"),
+                ])
+                .arg(src)
+                .arg("-o")
+                .arg(dst)
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "clang -flto=thin failed: {}",
+                String::from_utf8_lossy(&st.stderr)
+            );
+        }
+
+        run_bwrap_thinlink_in_dir(
+            &bwrap_bin,
+            &lld_bin,
+            maybe_sysroot.as_deref(),
+            bc_dir.path(),
+            &["a.bc", "b.bc"],
+        );
+
+        let stage_dir = tempfile::tempdir().unwrap();
+        for fname in ["a.bc", "b.bc", "a.bc.thinlto.bc", "b.bc.thinlto.bc"] {
+            std::fs::hard_link(bc_dir.path().join(fname), stage_dir.path().join(fname)).unwrap();
+        }
+
+        let common_args = vec![
+            format!("--target={host_triple}"),
+            "-O2".to_string(),
+            "-fpic".to_string(),
+        ];
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let out = run_bwrap_dtlto_compile_with_cgroup(
+            &bwrap_bin,
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            &clang.clang_bin,
+            stage_dir.path(),
+            "a.bc",
+            "a.bc.thinlto.bc",
+            host_triple,
+            &common_args,
+            None,
+            0,
+            Duration::from_secs(30),
+            &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
+            cancel_rx,
+        )
+        .await
+        .expect("run_bwrap_dtlto_compile_with_cgroup must succeed on real ThinLTO bitcode");
+        assert!(
+            crate::worker::clang::is_valid_object_for_target(&out.obj_bytes, host_triple),
+            "expected valid ET_REL ELF64 object for {host_triple} ({} bytes)",
+            out.obj_bytes.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_bwrap_dtlto_compile_split_debuginfo_produces_obj_and_dwo_and_handles_no_debuginfo()
+    {
+        let Ok(bwrap_bin) = probe_bwrap_sandbox(None) else {
+            return;
+        };
+        #[cfg(target_arch = "x86_64")]
+        let host_triple = "x86_64-unknown-linux-gnu";
+        #[cfg(target_arch = "aarch64")]
+        let host_triple = "aarch64-unknown-linux-gnu";
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        return;
+
+        let Some((clang, lld_bin, maybe_sysroot)) = discover_host_dtlto_clang_and_lld(host_triple)
+        else {
+            return;
+        };
+
+        // 1. ThinLTO bitcode WITH DWARF debug info -> produces both valid output.o and output.dwo,
+        //    and embeds dwo_file_name (DW_AT_GNU_dwo_name) inside output.o.
+        let bc_dir = tempfile::tempdir().unwrap();
+        let a_c = bc_dir.path().join("a.c");
+        let b_c = bc_dir.path().join("b.c");
+        let a_bc = bc_dir.path().join("a.bc");
+        let b_bc = bc_dir.path().join("b.bc");
+        std::fs::write(
+            &a_c,
+            b"extern int helper(int x);\nint entry(int x) { return helper(x) * 2; }\n",
+        )
+        .unwrap();
+        std::fs::write(&b_c, b"int helper(int x) { return x + 1; }\n").unwrap();
+
+        for (src, dst) in [(&a_c, &a_bc), (&b_c, &b_bc)] {
+            let st = std::process::Command::new(&clang.clang_bin)
+                .args([
+                    "-flto=thin",
+                    "-c",
+                    "-O2",
+                    "-fpic",
+                    "-g",
+                    &format!("--target={host_triple}"),
+                ])
+                .arg(src)
+                .arg("-o")
+                .arg(dst)
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "clang -flto=thin -g failed: {}",
+                String::from_utf8_lossy(&st.stderr)
+            );
+        }
+
+        run_bwrap_thinlink_in_dir(
+            &bwrap_bin,
+            &lld_bin,
+            maybe_sysroot.as_deref(),
+            bc_dir.path(),
+            &["a.bc", "b.bc"],
+        );
+
+        let stage_dir = tempfile::tempdir().unwrap();
+        for fname in ["a.bc", "b.bc", "a.bc.thinlto.bc", "b.bc.thinlto.bc"] {
+            std::fs::hard_link(bc_dir.path().join(fname), stage_dir.path().join(fname)).unwrap();
+        }
+
+        let common_args = vec![
+            format!("--target={host_triple}"),
+            "-O2".to_string(),
+            "-fpic".to_string(),
+        ];
+        let dwo_name = "/abs/out/dwo/test/mod.dwo";
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let out = run_bwrap_dtlto_compile_with_cgroup(
+            &bwrap_bin,
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            &clang.clang_bin,
+            stage_dir.path(),
+            "a.bc",
+            "a.bc.thinlto.bc",
+            host_triple,
+            &common_args,
+            Some(dwo_name),
+            0,
+            Duration::from_secs(30),
+            &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
+            cancel_rx,
+        )
+        .await
+        .expect("run_bwrap_dtlto_compile_with_cgroup with dwo_file_name must succeed");
+        assert!(
+            crate::worker::clang::is_valid_object_for_target(&out.obj_bytes, host_triple),
+            "expected valid ET_REL ELF64 object for {host_triple} ({} bytes)",
+            out.obj_bytes.len()
+        );
+        let dwo_bytes = out
+            .dwo_bytes
+            .as_ref()
+            .expect("expected Some(dwo_bytes) for debuginfo-enabled ThinLTO bitcode");
+        assert!(
+            crate::worker::clang::is_valid_object_for_target(dwo_bytes, host_triple),
+            "expected valid ET_REL ELF64 .dwo object for {host_triple} ({} bytes)",
+            dwo_bytes.len()
+        );
+        assert!(
+            out.obj_bytes
+                .windows(dwo_name.len())
+                .any(|w| w == dwo_name.as_bytes()),
+            "expected obj_bytes to contain DW_AT_GNU_dwo_name {dwo_name:?}"
+        );
+
+        // 2. Debuginfo-free ThinLTO bitcode with non-empty dwo_file_name -> dwo_bytes is cleanly None.
+        let nodebug_dir = tempfile::tempdir().unwrap();
+        let nd_c = nodebug_dir.path().join("nd.c");
+        let nd_bc = nodebug_dir.path().join("nd.bc");
+        std::fs::write(&nd_c, b"int nodebug_fn(int x) { return x + 7; }\n").unwrap();
+        let st_nd = std::process::Command::new(&clang.clang_bin)
+            .args([
+                "-flto=thin",
+                "-c",
+                "-O2",
+                "-fpic",
+                "-g0",
+                &format!("--target={host_triple}"),
+            ])
+            .arg(&nd_c)
+            .arg("-o")
+            .arg(&nd_bc)
+            .output()
+            .unwrap();
+        assert!(
+            st_nd.status.success(),
+            "clang -flto=thin -g0 failed: {}",
+            String::from_utf8_lossy(&st_nd.stderr)
+        );
+        run_bwrap_thinlink_in_dir(
+            &bwrap_bin,
+            &lld_bin,
+            maybe_sysroot.as_deref(),
+            nodebug_dir.path(),
+            &["nd.bc"],
+        );
+        let nd_stage = tempfile::tempdir().unwrap();
+        for fname in ["nd.bc", "nd.bc.thinlto.bc"] {
+            std::fs::hard_link(nodebug_dir.path().join(fname), nd_stage.path().join(fname))
+                .unwrap();
+        }
+        let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
+        let out_nd = run_bwrap_dtlto_compile_with_cgroup(
+            &bwrap_bin,
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            &clang.clang_bin,
+            nd_stage.path(),
+            "nd.bc",
+            "nd.bc.thinlto.bc",
+            host_triple,
+            &common_args,
+            Some("/abs/out/dwo/test/nodebug.dwo"),
+            0,
+            Duration::from_secs(30),
+            &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
+            cancel_rx2,
+        )
+        .await
+        .expect("run_bwrap_dtlto_compile_with_cgroup on debuginfo-free bitcode must succeed");
+        assert!(
+            crate::worker::clang::is_valid_object_for_target(&out_nd.obj_bytes, host_triple),
+            "expected valid ET_REL ELF64 object for debuginfo-free bitcode"
+        );
+        assert!(
+            out_nd.dwo_bytes.is_none(),
+            "expected dwo_bytes to be None for debuginfo-free bitcode, got {} bytes",
+            out_nd.dwo_bytes.as_ref().map_or(0, Vec::len)
+        );
+        assert!(
+            !out_nd
+                .obj_bytes
+                .windows(b"nodebug.dwo".len())
+                .any(|w| w == b"nodebug.dwo"),
+            "debuginfo-free obj_bytes must not embed dangling nodebug.dwo reference"
+        );
+    }
+
+    #[test]
+    fn elf_dwo_has_debug_sections_filters_empty_stubs_and_fails_safe() {
+        let build_elf = |is_64: bool, is_le: bool, section_names: &[&[u8]]| -> Vec<u8> {
+            let ehdr_len = if is_64 { 64usize } else { 52usize };
+            let sh_len = if is_64 { 64usize } else { 40usize };
+            let mut strtab = Vec::new();
+            let mut offsets = Vec::with_capacity(section_names.len());
+            for name in section_names {
+                offsets.push(strtab.len() as u32);
+                strtab.extend_from_slice(name);
+                strtab.push(0);
+            }
+            let strtab_off = ehdr_len;
+            let shoff = strtab_off + strtab.len();
+            let mut buf = vec![0u8; shoff + section_names.len() * sh_len];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = if is_64 { 2 } else { 1 };
+            buf[5] = if is_le { 1 } else { 2 };
+            let put_u16 = |b: &mut [u8], o: usize, v: u16| {
+                b[o..o + 2].copy_from_slice(&if is_le { v.to_le_bytes() } else { v.to_be_bytes() });
+            };
+            let put_u32 = |b: &mut [u8], o: usize, v: u32| {
+                b[o..o + 4].copy_from_slice(&if is_le { v.to_le_bytes() } else { v.to_be_bytes() });
+            };
+            let put_u64 = |b: &mut [u8], o: usize, v: u64| {
+                b[o..o + 8].copy_from_slice(&if is_le { v.to_le_bytes() } else { v.to_be_bytes() });
+            };
+            let shstrndx = (section_names.len() - 1) as u16;
+            if is_64 {
+                put_u64(&mut buf, 40, shoff as u64);
+                put_u16(&mut buf, 58, 64);
+                put_u16(&mut buf, 60, section_names.len() as u16);
+                put_u16(&mut buf, 62, shstrndx);
+            } else {
+                put_u32(&mut buf, 32, shoff as u32);
+                put_u16(&mut buf, 46, 40);
+                put_u16(&mut buf, 48, section_names.len() as u16);
+                put_u16(&mut buf, 50, shstrndx);
+            }
+            buf[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+            for (i, &name_off) in offsets.iter().enumerate() {
+                let off = shoff + i * sh_len;
+                put_u32(&mut buf, off, name_off);
+                if i == shstrndx as usize {
+                    if is_64 {
+                        put_u64(&mut buf, off + 24, strtab_off as u64);
+                        put_u64(&mut buf, off + 32, strtab.len() as u64);
+                    } else {
+                        put_u32(&mut buf, off + 16, strtab_off as u32);
+                        put_u32(&mut buf, off + 20, strtab.len() as u32);
+                    }
+                }
+            }
+            buf
+        };
+
+        for (is_64, is_le) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(!imp::elf_dwo_has_debug_sections(&build_elf(
+                is_64,
+                is_le,
+                &[b"", b".strtab"]
+            )));
+            assert!(imp::elf_dwo_has_debug_sections(&build_elf(
+                is_64,
+                is_le,
+                &[b"", b".debug_info.dwo", b".shstrtab"]
+            )));
+            assert!(imp::elf_dwo_has_debug_sections(&build_elf(
+                is_64,
+                is_le,
+                &[b"", b".zdebug_abbrev.dwo", b".shstrtab"]
+            )));
+        }
+
+        // Fail-safe cases must return true.
+        assert!(imp::elf_dwo_has_debug_sections(b"not-elf"));
+        let mut xindex = build_elf(true, true, &[b"", b".strtab"]);
+        xindex[60..62].copy_from_slice(&0xff00u16.to_le_bytes());
+        assert!(imp::elf_dwo_has_debug_sections(&xindex));
+        let mut truncated = build_elf(true, true, &[b"", b".strtab"]);
+        truncated.pop();
+        assert!(imp::elf_dwo_has_debug_sections(&truncated));
+    }
+
+    #[test]
+    fn bwrap_rustc_mounts_disk_backed_dtlto_dir_sock_and_shardc_helper() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+
+        let driver_bin = dir.path().join("shardc");
+        std::fs::write(&driver_bin, b"#!/bin/sh\n").unwrap();
+        let canon_driver = std::fs::canonicalize(&driver_bin).unwrap();
+        let canon_driver_str = canon_driver.to_string_lossy().into_owned();
+
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        let dtlto_dir = job_dir.join("dtlto");
+        let dtlto_sock = dir.path().join("dtlto.sock");
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        std::fs::write(&dtlto_sock, b"").unwrap();
+        let dtlto_dir_str = dtlto_dir.to_string_lossy().into_owned();
+        let dtlto_sock_str = dtlto_sock.to_string_lossy().into_owned();
+
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+        let spec = BwrapMountSpec {
+            bwrap_bin: Path::new("/usr/bin/bwrap"),
+            job_dir: &job_dir,
+            ctl_dir: &ctl_dir,
+            rustc_bin: &rustc_bin,
+            rustc_sysroot: &rustc_sysroot,
+            lld_driver_host_exe: Some(&driver_bin),
+            lld_bin_host: None,
+            dsymutil_bin_host: None,
+            bc_objs_host_dir: None,
+            bc_lld_sock_host_path: None,
+            lld_boost_sock_host_path: None,
+            dtlto_host_dir: Some(&dtlto_dir),
+            dtlto_read_only: false,
+            dtlto_sock_host_path: Some(&dtlto_sock),
+            mount_emit_dir: true,
+            doctest_capture_host_exe: None,
+            doctest_capture_host_dir: None,
+            cargo_locate_host_exe: None,
+            env_vars: &env,
+            jobserver_fifo_in_sandbox: None,
+            in_sandbox_cwd: "/__shardc__/src",
+            in_sandbox_args: &args,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+            real_ws_manifest_root: None,
+            canonical_ws_rel_dir: None,
+            cpu_slots: 1,
+            min_memory_bytes: 0,
+            cgroup_cpu: &CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let (cmd, _, _) = build_bwrap_rustc_command(&spec).unwrap();
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--bind", dtlto_dir_str.as_str(), "/__shardc__/dtlto"]),
+            "expected --bind <dir> /__shardc__/dtlto in {argv:?}"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--bind", dtlto_sock_str.as_str(), "/__shardc__/dtlto.sock"]),
+            "expected --bind <sock> /__shardc__/dtlto.sock in {argv:?}"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--ro-bind", canon_driver_str.as_str(), "/__shardc__/bin/shardc"]),
+            "expected --ro-bind <exe> /__shardc__/bin/shardc in {argv:?}"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--ro-bind", canon_driver_str.as_str(), "/__shardc__/bin/shardc-lld-driver"]),
+            "expected --ro-bind <exe> /__shardc__/bin/shardc-lld-driver in {argv:?}"
+        );
+
+        let ro_spec = BwrapMountSpec {
+            dtlto_read_only: true,
+            ..spec
+        };
+        let (ro_cmd, _, _) = build_bwrap_rustc_command(&ro_spec).unwrap();
+        let ro_argv: Vec<String> = ro_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            ro_argv
+                .windows(3)
+                .any(|w| w == ["--ro-bind", dtlto_dir_str.as_str(), "/__shardc__/dtlto"]),
+            "expected --ro-bind <dir> /__shardc__/dtlto in {ro_argv:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bwrap_dtlto_read_only_blocks_write_and_chmod_on_hardlinked_cache_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bwrap_bin = probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux with bwrap installed");
+
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(
+            &rustc_bin,
+            r#"#!/bin/sh
+set -eu
+content=$(cat /__shardc__/dtlto/cached.bc)
+[ "$content" = "cached-bitcode-payload" ]
+if printf 'tamper' > /__shardc__/dtlto/new.bc 2>/dev/null; then
+  echo "write to ro dtlto dir unexpectedly succeeded" >&2
+  exit 10
+fi
+if chmod 0644 /__shardc__/dtlto/cached.bc 2>/dev/null; then
+  echo "chmod on ro dtlto file unexpectedly succeeded" >&2
+  exit 11
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&rustc_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let job_dir = dir.path().join("job");
+        for sub in ["src", "out", "emit", "tmp", "dtlto"] {
+            std::fs::create_dir_all(job_dir.join(sub)).unwrap();
+        }
+        let ctl_dir = dir.path().join("ctl");
+        std::fs::create_dir_all(&ctl_dir).unwrap();
+
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache_file = cache_dir.join("cached.bc");
+        std::fs::write(&cache_file, b"cached-bitcode-payload").unwrap();
+        std::fs::set_permissions(&cache_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let dtlto_dir = job_dir.join("dtlto");
+        let staged_file = dtlto_dir.join("cached.bc");
+        std::fs::hard_link(&cache_file, &staged_file).unwrap();
+
+        let dtlto_sock = dir.path().join("dtlto.sock");
+        std::fs::write(&dtlto_sock, b"").unwrap();
+
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+        let spec = BwrapMountSpec {
+            bwrap_bin: &bwrap_bin,
+            job_dir: &job_dir,
+            ctl_dir: &ctl_dir,
+            rustc_bin: &rustc_bin,
+            rustc_sysroot: &rustc_sysroot,
+            lld_driver_host_exe: None,
+            lld_bin_host: None,
+            dsymutil_bin_host: None,
+            bc_objs_host_dir: None,
+            bc_lld_sock_host_path: None,
+            lld_boost_sock_host_path: None,
+            dtlto_host_dir: Some(&dtlto_dir),
+            dtlto_read_only: true,
+            dtlto_sock_host_path: Some(&dtlto_sock),
+            mount_emit_dir: true,
+            doctest_capture_host_exe: None,
+            doctest_capture_host_dir: None,
+            cargo_locate_host_exe: None,
+            env_vars: &env,
+            jobserver_fifo_in_sandbox: None,
+            in_sandbox_cwd: "/__shardc__/src",
+            in_sandbox_args: &args,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+            real_ws_manifest_root: None,
+            canonical_ws_rel_dir: None,
+            cpu_slots: 1,
+            min_memory_bytes: 0,
+            cgroup_cpu: &CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let (mut cmd, _cg, _sec) = build_bwrap_rustc_command(&spec).unwrap();
+        let out = cmd.output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "ro-bind dtlto bwrap check failed (status={:?}): stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let cache_mode = std::fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cache_mode, 0o444, "host cache inode mode must stay 0o444");
+        assert_eq!(std::fs::read(&cache_file).unwrap(), b"cached-bitcode-payload");
+        assert!(!dtlto_dir.join("new.bc").exists());
     }
 }

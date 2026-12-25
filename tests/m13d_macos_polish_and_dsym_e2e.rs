@@ -935,6 +935,8 @@ fn darwin_execute_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -1771,6 +1773,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         },
         CrateSpanProto {
             crate_name: "dto_model".to_string(),
@@ -1792,6 +1795,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         },
         CrateSpanProto {
             crate_name: "mac_cli".to_string(),
@@ -1813,6 +1817,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         },
         CrateSpanProto {
             crate_name: "zstd_sys_shim".to_string(),
@@ -1834,6 +1839,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         },
         CrateSpanProto {
             crate_name: "fallback_bin".to_string(),
@@ -1855,6 +1861,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         },
     ];
 
@@ -1877,6 +1884,9 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             offload_category_counts: expected_offload_counts.clone(),
             fallback_reason_counts: expected_fallback_counts.clone(),
             client_version: String::new(),
+            build_script_summary: None,
+            build_script_events: Vec::new(),
+            dtlto_summary: None,
         })
         .await
         .unwrap()
@@ -2015,8 +2025,11 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: true,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     };
 
     let (wrk_tx, mut wrk_rx) = {
@@ -2044,10 +2057,14 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 supports_ws_manifest: false,
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
+                supports_ws_extra_files: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes: 0,
+                dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await
@@ -2162,6 +2179,9 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 }),
                 duration_ms: 120,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -2212,6 +2232,9 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 }),
                 duration_ms: 150,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

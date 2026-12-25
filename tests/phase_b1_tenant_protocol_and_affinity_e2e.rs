@@ -329,8 +329,11 @@ fn sample_toolchain(bitcode_supported: bool) -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -340,6 +343,7 @@ fn sample_clang() -> ClangToolchainInfo {
         version_banner: "clang version 19.1.7".to_string(),
         supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
         supported_languages: vec!["c".to_string()],
+        target_capabilities: Vec::new(),
     }
 }
 
@@ -391,10 +395,14 @@ impl MockWorker {
                 supports_ws_manifest: false,
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
+                supports_ws_extra_files: false,
                 clang: Some(sample_clang()),
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes: 0,
+                dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await
@@ -469,6 +477,9 @@ impl MockWorker {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -550,6 +561,8 @@ fn sample_rust_execute_request(
         driver_kind: 0,
         rustdoc_merge_mode: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -571,6 +584,7 @@ fn sample_c_execute_request(unique_tag: &str) -> ExecuteCRequest {
         session_id: String::new(),
         local_idle_slots: 0,
         prefer_remote_queue: true,
+        msvc_compat_version: String::new(),
     }
 }
 
@@ -1811,6 +1825,8 @@ async fn b1_e2e_live_worker_debounced_warm_tenants_heartbeat_and_pressure_ack() 
         driver_kind: 0,
         rustdoc_merge_mode: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     let mut alpha_exec =
@@ -1876,6 +1892,8 @@ async fn b1_e2e_live_worker_debounced_warm_tenants_heartbeat_and_pressure_ack() 
         driver_kind: 0,
         rustdoc_merge_mode: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     let mut beta_exec =

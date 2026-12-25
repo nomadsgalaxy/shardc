@@ -669,6 +669,8 @@ fn build_rustdoc_execute_request(
         driver_kind: DriverKind::RustdocTest as i32,
         rustdoc_merge_mode: merge_mode as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -752,8 +754,11 @@ fn sample_rustdoc_test_toolchain(commit_hash: &str, rustdoc_supported: bool) -> 
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -796,10 +801,14 @@ async fn connect_mock_worker(
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
+            dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
+            supports_dtlto_split_debuginfo: false,
         })),
     })
     .await
@@ -1689,6 +1698,9 @@ async fn m14b2_e2e_rustdoc_coordinator_security_validation_and_multitenant_routi
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

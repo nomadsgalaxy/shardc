@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -17,14 +18,17 @@ pub const DEFAULT_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
 pub const DEFAULT_CLIENT_MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
-pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHED_BINARIES_PER_TARGET: u64 = 3;
 pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
+pub const DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
-pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
+pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 16;
+pub const DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS: u32 = 16;
 pub const DEFAULT_TENANT_POOL: &str = "default";
+pub const DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const SANDBOX_MODE_NONE: &str = "none";
 pub const SANDBOX_MODE_LINUX_NS: &str = "linux-ns";
 pub const SANDBOX_MODE_KVM_MICROVM: &str = "kvm-microvm";
@@ -41,14 +45,23 @@ pub fn is_microvm_mode(mode: &str) -> bool {
 }
 pub const SECCOMP_MODE_ENFORCE: &str = "enforce";
 pub const SECCOMP_MODE_OFF: &str = "off";
-pub const DEFAULT_MAX_JOB_FSIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const DEFAULT_MAX_JOB_FSIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 pub const DEFAULT_JOB_MEMORY_BASE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_JOB_MEMORY_PER_SLOT_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
-pub const DEFAULT_MAX_JOB_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
-/// Attempt-0 per-job memory floor (8 GiB) for LTO / linker-plugin-lto /
+pub const DEFAULT_MAX_JOB_MEMORY_BYTES: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB
+/// Attempt-0 per-job memory floor (32 GiB) for LTO / linker-plugin-lto /
 /// optimizing single-CGU compilations (clamped by assigned worker's max_job_memory_bytes).
-pub const HIGH_MEMORY_JOB_FLOOR_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const HIGH_MEMORY_JOB_FLOOR_BYTES: u64 = DEFAULT_MAX_JOB_MEMORY_BYTES; // 32 GiB
 pub const DEFAULT_BITCODE_JOB_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const DEFAULT_DTLTO_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+pub const DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+pub const DEFAULT_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER: usize = 4;
+pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT: u64 = 20_000;
+pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+pub const DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT: u64 = 4_096;
+pub const DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT: u64 =
+    16 * 1024 * 1024 * 1024; // 16 GiB
+pub const DEFAULT_MAX_CLIENT_DTLTO_STREAMS_PER_TENANT: usize = 4;
 pub const MIN_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_JOBS_MEMORY_MAX_FRACTION: f64 = 0.85;
 pub const MIN_JOBS_MEMORY_MAX_FRACTION: f64 = 0.10;
@@ -58,7 +71,7 @@ pub const DEFAULT_JOB_PIDS_PER_SLOT: u32 = 16;
 pub const DEFAULT_MAX_JOB_PIDS: u32 = 512;
 pub const DEFAULT_BITCODE_JOB_PIDS: u32 = 64;
 pub const MIN_JOB_PIDS: u32 = 8;
-pub const DEFAULT_MAX_CPU_SLOTS_PER_JOB: u32 = 16;
+pub const DEFAULT_MAX_CPU_SLOTS_PER_JOB: u32 = 48;
 pub const MAX_ALLOWED_CPU_SLOTS_PER_JOB: u32 = 64;
 pub const CGROUP_CPU_MODE_AUTO: &str = "auto";
 pub const CGROUP_CPU_MODE_REQUIRED: &str = "required";
@@ -69,6 +82,8 @@ pub const MAX_WORKER_JOB_TIMEOUT_SECS: u64 = 7200;
 pub const DEFAULT_WORKER_DRAIN_TIMEOUT_SECS: u64 = 110;
 pub const MIN_WORKER_DRAIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_WORKER_DRAIN_TIMEOUT_SECS: u64 = 3600;
+pub const DEFAULT_WORKER_DELTA_BASE_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+pub const MIN_WORKER_DELTA_BASE_CACHE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 pub const DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS: usize = 12;
 pub const DEFAULT_VM_MAX_VCPUS: u32 = 32;
 pub const MAX_FIRECRACKER_VCPUS: u32 = 32;
@@ -92,13 +107,294 @@ pub const DEFAULT_VM_FREE_RAM_WATERMARK_FRACTION: f64 = 0.20;
 pub const DEFAULT_VM_MAX_LIFETIME_SECS: u64 = 86_400;
 pub const DEFAULT_VM_MAX_JOBS: u64 = 5_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinBinariesMode {
     Off,
-    #[default]
     Tests,
     All,
+}
+
+#[allow(clippy::derivable_impls)] // Default is Off on Windows and Tests elsewhere.
+impl Default for ThinBinariesMode {
+    fn default() -> Self {
+        #[cfg(windows)]
+        {
+            Self::Off
+        }
+        #[cfg(not(windows))]
+        {
+            Self::Tests
+        }
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThinLtoScope {
+    #[serde(alias = "full_libs")]
+    #[value(alias = "full_libs")]
+    FullLibs,
+    Full,
+    Workspace,
+    #[default]
+    #[serde(alias = "workspace_libs")]
+    #[value(alias = "workspace_libs")]
+    WorkspaceLibs,
+    Allowlist,
+}
+
+impl ThinLtoScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullLibs => "full-libs",
+            Self::Full => "full",
+            Self::Workspace => "workspace",
+            Self::WorkspaceLibs => "workspace-libs",
+            Self::Allowlist => "allowlist",
+        }
+    }
+}
+
+impl std::str::FromStr for ThinLtoScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full-libs" | "full_libs" => Ok(Self::FullLibs),
+            "full" => Ok(Self::Full),
+            "workspace" => Ok(Self::Workspace),
+            "workspace-libs" | "workspace_libs" => Ok(Self::WorkspaceLibs),
+            "allowlist" => Ok(Self::Allowlist),
+            other => Err(format!(
+                "invalid thinlto_scope {other:?}: expected \"full-libs\", \"full\", \"workspace\", \"workspace-libs\", or \"allowlist\""
+            )),
+        }
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinLtoLeaderMode {
+    #[default]
+    Remote,
+    Local,
+    Auto,
+}
+
+impl ThinLtoLeaderMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Local => "local",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+impl std::str::FromStr for ThinLtoLeaderMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "remote" => Ok(Self::Remote),
+            "local" => Ok(Self::Local),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "invalid thinlto_leader {other:?}: expected \"remote\", \"local\", or \"auto\""
+            )),
+        }
+    }
+}
+
+pub const DEFAULT_AUTO_THINLTO_CODEGEN_UNITS: u32 = 32;
+pub const MIN_THINLTO_CODEGEN_UNITS: u32 = 2;
+pub const MAX_THINLTO_CODEGEN_UNITS: u32 = 256;
+
+/// Controls automatic `-C codegen-units=<N>` floor lifting on ThinLTO-enabled `lib`/`rlib` crates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThinLtoCodegenUnits {
+    #[default]
+    Auto,
+    Off,
+    Fixed(u32),
+}
+
+impl ThinLtoCodegenUnits {
+    /// Target CGU floor (`Some(32)` for `Auto`, `None` for `Off`, `Some(n)` for `Fixed(n)`).
+    pub const fn target_cgu(self) -> Option<u32> {
+        match self {
+            Self::Auto => Some(DEFAULT_AUTO_THINLTO_CODEGEN_UNITS),
+            Self::Off => None,
+            Self::Fixed(n) => Some(n),
+        }
+    }
+
+    /// Whether `rewrite_thinlto_codegen_units_args` should inject `-C codegen-units=<N>` when
+    /// the input args have no explicit `-C codegen-units=...` flag (`true` only for `Fixed(n)`).
+    pub const fn rewrite_when_absent(self) -> bool {
+        matches!(self, Self::Fixed(_))
+    }
+
+    pub fn to_env_string(self) -> String {
+        match self {
+            Self::Auto => "auto".to_string(),
+            Self::Off => "off".to_string(),
+            Self::Fixed(n) => n.to_string(),
+        }
+    }
+}
+
+impl std::str::FromStr for ThinLtoCodegenUnits {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "0" | "off" | "none" => Ok(Self::Off),
+            _ => {
+                if let Ok(n) = trimmed.parse::<u32>()
+                    && (MIN_THINLTO_CODEGEN_UNITS..=MAX_THINLTO_CODEGEN_UNITS).contains(&n)
+                {
+                    return Ok(Self::Fixed(n));
+                }
+                Err(format!(
+                    "expected \"auto\", \"off\", or an integer in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}, got {s:?}"
+                ))
+            }
+        }
+    }
+}
+
+impl serde::Serialize for ThinLtoCodegenUnits {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Off => serializer.serialize_str("off"),
+            Self::Fixed(n) => serializer.serialize_u32(n),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ThinLtoCodegenUnits {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ThinLtoCodegenUnitsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ThinLtoCodegenUnitsVisitor {
+            type Value = ThinLtoCodegenUnits;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    f,
+                    "\"auto\", \"off\", \"none\", 0, or an integer in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}"
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                v.parse::<ThinLtoCodegenUnits>().map_err(E::custom)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                if v == 0 {
+                    Ok(ThinLtoCodegenUnits::Off)
+                } else if (u64::from(MIN_THINLTO_CODEGEN_UNITS)
+                    ..=u64::from(MAX_THINLTO_CODEGEN_UNITS))
+                    .contains(&v)
+                {
+                    Ok(ThinLtoCodegenUnits::Fixed(v as u32))
+                } else {
+                    Err(E::custom(format!(
+                        "expected 0 or an integer in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}, got {v}"
+                    )))
+                }
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                if v < 0 {
+                    Err(E::custom(format!(
+                        "expected 0 or an integer in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}, got {v}"
+                    )))
+                } else {
+                    self.visit_u64(v as u64)
+                }
+            }
+        }
+
+        deserializer.deserialize_any(ThinLtoCodegenUnitsVisitor)
+    }
+}
+
+/// Controls transparent Linux `-C split-debuginfo=unpacked` activation on debuginfo builds.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitDebuginfoMode {
+    /// Transparently inject `-C split-debuginfo=unpacked` on Linux debuginfo compiles unless
+    /// an explicit `-C split-debuginfo=...` flag is present (deferring on explicit
+    /// `--thinlto-leader local|auto` linker-plugin-lto links).
+    #[default]
+    Auto,
+    /// Force transparent `-C split-debuginfo=unpacked` on Linux debuginfo compiles (routing
+    /// `--thinlto-leader local|auto` to remote leader) unless an explicit `-C split-debuginfo=...`
+    /// flag is present.
+    Unpacked,
+    /// Disable transparent split-debuginfo injection (respects explicit user flags only).
+    Off,
+}
+
+impl SplitDebuginfoMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Unpacked => "unpacked",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for SplitDebuginfoMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "unpacked" => Ok(Self::Unpacked),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid split_debuginfo mode {other:?} (expected one of: auto, unpacked, off)"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -109,7 +405,7 @@ pub struct ClientConfig {
     pub disable: bool,
     pub colocated_worker: bool,
     pub max_source_bytes: u64,
-    pub max_cargo_jobs: u32,
+    pub max_cargo_jobs: Option<u32>,
     pub max_local_jobs: Option<u32>,
     pub speculative_hedge_delay_ms: u64,
     pub daemon_idle_timeout_secs: u64,
@@ -153,6 +449,13 @@ pub struct ClientConfig {
     pub local_cas_max_bytes: u64,
     pub local_overlay_hydration: bool,
     pub thin_binaries: ThinBinariesMode,
+    pub cache_build_scripts: bool,
+    pub transparent_thinlto: bool,
+    pub thinlto_scope: ThinLtoScope,
+    pub thinlto_crates: Vec<String>,
+    pub thinlto_leader: ThinLtoLeaderMode,
+    pub thinlto_codegen_units: ThinLtoCodegenUnits,
+    pub split_debuginfo: SplitDebuginfoMode,
 }
 
 impl Default for ClientConfig {
@@ -163,7 +466,7 @@ impl Default for ClientConfig {
             disable: false,
             colocated_worker: false,
             max_source_bytes: DEFAULT_CLIENT_MAX_SOURCE_BYTES,
-            max_cargo_jobs: 512,
+            max_cargo_jobs: None,
             max_local_jobs: None,
             speculative_hedge_delay_ms: 0,
             daemon_idle_timeout_secs: 600,
@@ -184,7 +487,7 @@ impl Default for ClientConfig {
             direct_fetch_connect_timeout_ms:
                 crate::direct_fetch::DEFAULT_DIRECT_FETCH_CONNECT_TIMEOUT_MS,
             cache_linked_binaries: true,
-            parallel_frontend_threads: 0,
+            parallel_frontend_threads: DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS,
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             cache_c_compiles: true,
@@ -206,7 +509,65 @@ impl Default for ClientConfig {
             local_ac_max_bytes: 256 * 1024 * 1024,
             local_cas_max_bytes: DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES,
             local_overlay_hydration: true,
-            thin_binaries: ThinBinariesMode::Tests,
+            thin_binaries: ThinBinariesMode::default(),
+            cache_build_scripts: true,
+            transparent_thinlto: true,
+            thinlto_scope: ThinLtoScope::default(),
+            thinlto_crates: Vec::new(),
+            thinlto_leader: ThinLtoLeaderMode::default(),
+            thinlto_codegen_units: ThinLtoCodegenUnits::default(),
+            split_debuginfo: SplitDebuginfoMode::default(),
+        }
+    }
+}
+
+impl ClientConfig {
+    pub fn has_thinlto_rewrites(&self) -> bool {
+        matches!(
+            self.thinlto_scope,
+            ThinLtoScope::FullLibs | ThinLtoScope::Workspace | ThinLtoScope::Allowlist
+        ) || (self.thinlto_scope == ThinLtoScope::WorkspaceLibs
+            && self.thinlto_crates.iter().any(|s| !s.trim().is_empty()))
+            || matches!(self.thinlto_codegen_units, ThinLtoCodegenUnits::Fixed(_))
+    }
+
+    pub fn thinlto_scope_fingerprint(&self) -> String {
+        let base = match self.thinlto_scope {
+            ThinLtoScope::FullLibs => "full-libs".to_string(),
+            ThinLtoScope::Full => "full".to_string(),
+            ThinLtoScope::Workspace | ThinLtoScope::WorkspaceLibs | ThinLtoScope::Allowlist => {
+                let prefix = self.thinlto_scope.as_str();
+                let mut normalized = normalize_crate_name_list(&self.thinlto_crates);
+                normalized.sort();
+                normalized.dedup();
+                if normalized.is_empty() {
+                    prefix.to_string()
+                } else {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(b"shardc:thinlto-scope:v1\0");
+                    for name in &normalized {
+                        hasher.update(&(name.len() as u64).to_le_bytes());
+                        hasher.update(name.as_bytes());
+                    }
+                    let hex = hasher.finalize().to_hex();
+                    format!("{prefix}:{}", &hex[..8])
+                }
+            }
+        };
+        match self.thinlto_codegen_units {
+            ThinLtoCodegenUnits::Auto => base,
+            ThinLtoCodegenUnits::Off => format!("{base}:cgu-off"),
+            ThinLtoCodegenUnits::Fixed(cgu) => format!("{base}:cgu{cgu}"),
+        }
+    }
+
+    /// Canonical target-dir marker value for `.shardc-split-debuginfo` on Linux.
+    /// Independent of `thinlto_leader` so switching between `--thinlto-leader local` and `remote`
+    /// in a shared target dir never false-positives.
+    pub const fn split_debuginfo_marker_value(&self) -> &'static str {
+        match self.split_debuginfo {
+            SplitDebuginfoMode::Auto | SplitDebuginfoMode::Unpacked => "unpacked",
+            SplitDebuginfoMode::Off => "off",
         }
     }
 }
@@ -266,8 +627,11 @@ pub struct CoordinatorConfig {
     pub cold_shard_min_workspace_source_bytes: u64,
     pub cold_shard_min_registry_source_bytes: u64,
     pub parallel_frontend_threads: u32,
+    pub disable_parallel_frontend: bool,
     pub max_cached_c_object_bytes: u64,
     pub allow_client_c_cache_writes: bool,
+    pub max_cached_build_script_bytes: u64,
+    pub allow_client_build_script_cache_writes: bool,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub auth_token_file: Option<PathBuf>,
@@ -317,6 +681,13 @@ pub struct CoordinatorConfig {
     pub no_wait_workers: Vec<String>,
     /// Expected peak (MB) per crate: `name`, or `name:test` / `name:clippy` for that kind of compile only.
     pub crate_memory_mb: BTreeMap<String, u64>,
+    pub dtlto_transient_cas_max_bytes: u64,
+    pub dtlto_max_parked_leaders_per_worker: usize,
+    pub dtlto_cache_max_entries_per_tenant: u64,
+    pub dtlto_cache_max_bytes_per_tenant: u64,
+    pub rlib_split_cache_max_entries_per_tenant: u64,
+    pub rlib_split_cache_max_bytes_per_tenant: u64,
+    pub max_client_dtlto_streams_per_tenant: usize,
 }
 
 impl Default for CoordinatorConfig {
@@ -345,8 +716,11 @@ impl Default for CoordinatorConfig {
             cold_shard_min_workspace_source_bytes: DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES,
             cold_shard_min_registry_source_bytes: DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES,
             parallel_frontend_threads: 0,
+            disable_parallel_frontend: false,
             max_cached_c_object_bytes: DEFAULT_MAX_CACHED_C_OBJECT_BYTES,
             allow_client_c_cache_writes: true,
+            max_cached_build_script_bytes: DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES,
+            allow_client_build_script_cache_writes: true,
             tls_cert: None,
             tls_key: None,
             auth_token_file: None,
@@ -386,6 +760,17 @@ impl Default for CoordinatorConfig {
             no_wait_workers: Vec::new(),
             worker_memory_mb: BTreeMap::new(),
             crate_memory_mb: BTreeMap::new(),
+            dtlto_transient_cas_max_bytes: DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES,
+            dtlto_max_parked_leaders_per_worker:
+                DEFAULT_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER,
+            dtlto_cache_max_entries_per_tenant:
+                DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT,
+            dtlto_cache_max_bytes_per_tenant: DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT,
+            rlib_split_cache_max_entries_per_tenant:
+                DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT,
+            rlib_split_cache_max_bytes_per_tenant:
+                DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT,
+            max_client_dtlto_streams_per_tenant: DEFAULT_MAX_CLIENT_DTLTO_STREAMS_PER_TENANT,
         }
     }
 }
@@ -459,6 +844,7 @@ pub struct WorkerConfig {
     pub job_memory_per_slot_bytes: u64,
     pub max_job_memory_bytes: u64,
     pub bitcode_job_memory_bytes: u64,
+    pub dtlto_job_memory_bytes: u64,
     pub jobs_memory_max_fraction: f64,
     pub job_pids_base: u32,
     pub job_pids_per_slot: u32,
@@ -490,6 +876,9 @@ pub struct WorkerConfig {
     pub vm_max_jobs: u64,
     pub drain_timeout_secs: u64,
     pub imds_spot_monitor: bool,
+    /// Optional explicit byte cap for `<cas_root>/delta_bases/` (0 or < 16 MiB disables).
+    /// When `None`, resolves to `min(8 GiB, cas_max_bytes / 2)`.
+    pub delta_base_cache_max_bytes: Option<u64>,
 }
 
 impl Default for WorkerConfig {
@@ -524,6 +913,7 @@ impl Default for WorkerConfig {
             job_memory_per_slot_bytes: DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
             max_job_memory_bytes: DEFAULT_MAX_JOB_MEMORY_BYTES,
             bitcode_job_memory_bytes: DEFAULT_BITCODE_JOB_MEMORY_BYTES,
+            dtlto_job_memory_bytes: DEFAULT_DTLTO_JOB_MEMORY_BYTES,
             jobs_memory_max_fraction: DEFAULT_JOBS_MEMORY_MAX_FRACTION,
             job_pids_base: DEFAULT_JOB_PIDS_BASE,
             job_pids_per_slot: DEFAULT_JOB_PIDS_PER_SLOT,
@@ -542,7 +932,7 @@ impl Default for WorkerConfig {
             vm_max_vcpus: DEFAULT_VM_MAX_VCPUS,
             vm_max_mem_mib: 0,
             vm_scratch_size_mib: DEFAULT_VM_SCRATCH_SIZE_MIB,
-            vm_scratch_cas_max_bytes: crate::guest_proto::DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES,
+            vm_scratch_cas_max_bytes: DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES,
             max_warm_vms: DEFAULT_MAX_WARM_VMS,
             vm_idle_ttl_secs: DEFAULT_VM_IDLE_TTL_SECS,
             vm_drop_caches_grace_secs: DEFAULT_VM_DROP_CACHES_GRACE_SECS,
@@ -552,7 +942,22 @@ impl Default for WorkerConfig {
             vm_max_jobs: DEFAULT_VM_MAX_JOBS,
             drain_timeout_secs: DEFAULT_WORKER_DRAIN_TIMEOUT_SECS,
             imds_spot_monitor: false,
+            delta_base_cache_max_bytes: None,
         }
+    }
+}
+
+impl WorkerConfig {
+    /// Resolves the effective byte cap for the worker's `DeltaBaseCache`.
+    /// Values `< MIN_WORKER_DELTA_BASE_CACHE_BYTES` (including `0`) disable the cache.
+    pub fn resolved_delta_base_cache_max_bytes(&self) -> u64 {
+        self.delta_base_cache_max_bytes.unwrap_or_else(|| {
+            DEFAULT_WORKER_DELTA_BASE_CACHE_MAX_BYTES.min(self.cas_max_bytes / 2)
+        })
+    }
+
+    pub fn delta_base_cache_enabled(&self) -> bool {
+        self.resolved_delta_base_cache_max_bytes() >= MIN_WORKER_DELTA_BASE_CACHE_BYTES
     }
 }
 
@@ -561,11 +966,25 @@ impl Config {
         Self::load_with_env(cli_config_path, &|k| std::env::var(k).ok())
     }
 
+    pub fn load_without_file() -> anyhow::Result<Self> {
+        Self::load_with_env_options(None, true, &|k| std::env::var(k).ok())
+    }
+
     pub fn load_with_env(
         cli_config_path: Option<&Path>,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
-        let mut config = if let Some(path) = cli_config_path {
+        Self::load_with_env_options(cli_config_path, false, env)
+    }
+
+    pub fn load_with_env_options(
+        cli_config_path: Option<&Path>,
+        no_config: bool,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let mut config = if no_config {
+            Config::default()
+        } else if let Some(path) = cli_config_path {
             let contents = std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read config file {}", path.display()))?;
             toml::from_str(&contents)
@@ -711,6 +1130,12 @@ impl Config {
                 &val,
             )?;
         }
+        if let Some(val) = env("SHARDC_COORDINATOR_DISABLE_PARALLEL_FRONTEND") {
+            config.coordinator.disable_parallel_frontend = parse_env_bool(
+                "SHARDC_COORDINATOR_DISABLE_PARALLEL_FRONTEND",
+                &val,
+            )?;
+        }
         if let Some(val) = env("SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES") {
             config.coordinator.max_cached_c_object_bytes = parse_env_int(
                 "SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES",
@@ -723,8 +1148,26 @@ impl Config {
                 &val,
             )?;
         }
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_CACHED_BUILD_SCRIPT_BYTES") {
+            config.coordinator.max_cached_build_script_bytes = parse_env_int(
+                "SHARDC_COORDINATOR_MAX_CACHED_BUILD_SCRIPT_BYTES",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_ALLOW_CLIENT_BUILD_SCRIPT_CACHE_WRITES") {
+            config.coordinator.allow_client_build_script_cache_writes = parse_env_bool(
+                "SHARDC_COORDINATOR_ALLOW_CLIENT_BUILD_SCRIPT_CACHE_WRITES",
+                &val,
+            )?;
+        }
         if let Some(val) = env("SHARDC_WORKER_CAS_MAX_BYTES") {
             config.worker.cas_max_bytes = parse_env_int("SHARDC_WORKER_CAS_MAX_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES") {
+            config.worker.delta_base_cache_max_bytes = Some(parse_env_int::<u64>(
+                "SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES",
+                &val,
+            )?);
         }
         if let Some(val) = env("SHARDC_WORKER_MAX_JOBS") {
             config.worker.max_concurrent_jobs =
@@ -755,6 +1198,45 @@ impl Config {
         if let Some(val) = env("SHARDC_HYDRATE_CRATES") {
             config.client.thin_target_hydrate_crates = normalize_crate_name_list(val.split(','));
         }
+        config.client.thinlto_crates = normalize_crate_name_list(config.client.thinlto_crates);
+        config.client.thinlto_crates.sort();
+        config.client.thinlto_crates.dedup();
+        if let Some(val) = env("SHARDC_THINLTO_SCOPE")
+            && !val.trim().is_empty()
+        {
+            config.client.thinlto_scope = val
+                .parse::<ThinLtoScope>()
+                .map_err(|e| anyhow::anyhow!("invalid SHARDC_THINLTO_SCOPE={val:?}: {e}"))?;
+        }
+        if let Some(val) = env("SHARDC_THINLTO_LEADER")
+            && !val.trim().is_empty()
+        {
+            config.client.thinlto_leader = val
+                .parse::<ThinLtoLeaderMode>()
+                .map_err(|e| anyhow::anyhow!("invalid SHARDC_THINLTO_LEADER={val:?}: {e}"))?;
+        }
+        if let Some(val) = env("SHARDC_THINLTO_CRATES") {
+            config.client.thinlto_crates = normalize_crate_name_list(val.split(','));
+            config.client.thinlto_crates.sort();
+            config.client.thinlto_crates.dedup();
+        }
+        if let Some(val) = env("SHARDC_THINLTO_CODEGEN_UNITS") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                config.client.thinlto_codegen_units = trimmed
+                    .parse::<ThinLtoCodegenUnits>()
+                    .map_err(|e| {
+                        anyhow::anyhow!("invalid SHARDC_THINLTO_CODEGEN_UNITS={val:?}: {e}")
+                    })?;
+            }
+        }
+        if let Some(val) = env("SHARDC_SPLIT_DEBUGINFO")
+            && !val.trim().is_empty()
+        {
+            config.client.split_debuginfo = val
+                .parse::<SplitDebuginfoMode>()
+                .map_err(|e| anyhow::anyhow!("invalid SHARDC_SPLIT_DEBUGINFO={val:?}: {e}"))?;
+        }
         if let Some(val) = env("SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES") {
             config.client.thin_target_max_local_hydrate_bytes =
                 parse_env_int("SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES", &val)?;
@@ -774,7 +1256,7 @@ impl Config {
             config.client.max_local_jobs = Some(parse_env_int("SHARDC_MAX_LOCAL_JOBS", &val)?);
         }
         if let Some(val) = env("SHARDC_MAX_CARGO_JOBS") {
-            config.client.max_cargo_jobs = parse_env_int("SHARDC_MAX_CARGO_JOBS", &val)?;
+            config.client.max_cargo_jobs = Some(parse_env_int("SHARDC_MAX_CARGO_JOBS", &val)?);
         }
         if let Some(val) = env("SHARDC_HEDGE_DELAY_MS") {
             config.client.speculative_hedge_delay_ms =
@@ -813,6 +1295,19 @@ impl Config {
         if let Some(val) = env("SHARDC_CLIENT_CACHE_LINKED_BINARIES") {
             config.client.cache_linked_binaries =
                 parse_env_bool("SHARDC_CLIENT_CACHE_LINKED_BINARIES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_CLIENT_CACHE_BUILD_SCRIPTS") {
+            config.client.cache_build_scripts =
+                parse_env_bool("SHARDC_CLIENT_CACHE_BUILD_SCRIPTS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_DISABLE_BUILD_SCRIPT_CACHE")
+            && parse_env_bool("SHARDC_DISABLE_BUILD_SCRIPT_CACHE", &val)?
+        {
+            config.client.cache_build_scripts = false;
+        }
+        if let Some(val) = env("SHARDC_TRANSPARENT_THINLTO") {
+            config.client.transparent_thinlto =
+                parse_env_bool("SHARDC_TRANSPARENT_THINLTO", &val)?;
         }
         if let Some(val) = env("SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS") {
             config.client.parallel_frontend_threads =
@@ -1056,6 +1551,10 @@ impl Config {
             config.worker.bitcode_job_memory_bytes =
                 parse_env_int("SHARDC_WORKER_BITCODE_JOB_MEMORY_BYTES", &val)?;
         }
+        if let Some(val) = env("SHARDC_WORKER_DTLTO_JOB_MEMORY_BYTES") {
+            config.worker.dtlto_job_memory_bytes =
+                parse_env_int("SHARDC_WORKER_DTLTO_JOB_MEMORY_BYTES", &val)?;
+        }
         if let Some(val) = env("SHARDC_WORKER_JOBS_MEMORY_MAX_FRACTION") {
             config.worker.jobs_memory_max_fraction =
                 parse_env_f64("SHARDC_WORKER_JOBS_MEMORY_MAX_FRACTION", &val)?;
@@ -1087,6 +1586,42 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY") {
             config.coordinator.tenant_auto_install_max_per_day = parse_env_int(
                 "SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES") {
+            config.coordinator.dtlto_transient_cas_max_bytes = parse_env_int(
+                "SHARDC_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER") {
+            config.coordinator.dtlto_max_parked_leaders_per_worker = parse_env_int(
+                "SHARDC_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT") {
+            config.coordinator.dtlto_cache_max_entries_per_tenant = parse_env_int(
+                "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT") {
+            config.coordinator.dtlto_cache_max_bytes_per_tenant = parse_env_int(
+                "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT") {
+            config.coordinator.rlib_split_cache_max_entries_per_tenant = parse_env_int(
+                "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT") {
+            config.coordinator.rlib_split_cache_max_bytes_per_tenant = parse_env_int(
+                "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT",
                 &val,
             )?;
         }
@@ -1475,6 +2010,12 @@ impl Config {
             "client.wan_zstd_level must be in 0..=9, got {}",
             config.client.wan_zstd_level
         );
+        if let ThinLtoCodegenUnits::Fixed(cgu) = config.client.thinlto_codegen_units {
+            anyhow::ensure!(
+                (MIN_THINLTO_CODEGEN_UNITS..=MAX_THINLTO_CODEGEN_UNITS).contains(&cgu),
+                "client.thinlto_codegen_units must be in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}, got {cgu}"
+            );
+        }
         if let Some(listen) = &config.worker.cas_listen {
             listen.parse::<std::net::SocketAddr>().with_context(|| {
                 format!("invalid worker.cas_listen socket address {listen:?}")
@@ -1545,6 +2086,13 @@ impl Config {
                 config.worker.bitcode_job_memory_bytes
             );
         }
+        if config.worker.dtlto_job_memory_bytes > 0 {
+            anyhow::ensure!(
+                config.worker.dtlto_job_memory_bytes >= MIN_JOB_MEMORY_BYTES,
+                "worker.dtlto_job_memory_bytes ({}) must be 0 (disabled) or >= {MIN_JOB_MEMORY_BYTES} bytes",
+                config.worker.dtlto_job_memory_bytes
+            );
+        }
         let jobs_mem_frac = config.worker.jobs_memory_max_fraction;
         anyhow::ensure!(
             jobs_mem_frac.is_finite()
@@ -1605,13 +2153,19 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .or_else(dirs::cache_dir)
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .unwrap_or_else(std::env::temp_dir)
                 .join("shardc")
         })
     }
 
     pub fn coordinator_cas_dir(&self) -> PathBuf {
         self.resolved_data_dir().join("coordinator").join("cas")
+    }
+
+    pub fn coordinator_dtlto_transient_cas_dir(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("coordinator")
+            .join("dtlto-transient")
     }
 
     pub fn coordinator_action_cache_path(&self) -> PathBuf {
@@ -1732,6 +2286,12 @@ impl Config {
             .join("crate_times.json")
     }
 
+    pub fn client_binary_base_stat_path(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("client")
+            .join("binary_base_stat_v1.json")
+    }
+
     pub fn client_learned_env_path(&self) -> PathBuf {
         self.resolved_data_dir()
             .join("client")
@@ -1810,13 +2370,15 @@ impl Config {
         Self::resolved_config_dir_with_env(&|k| std::env::var(k).ok()).map(|d| d.join("token"))
     }
 
-    /// Returns `$SHARDC_SHIM_DIR` (when non-empty), else `$HOME/.shardc/shims` (when `$HOME` is non-empty).
+    /// Returns `$SHARDC_SHIM_DIR` (when non-empty), else `$HOME/.shardc/shims` (when `$HOME` is non-empty),
+    /// else `$USERPROFILE/.shardc/shims` (when `$USERPROFILE` is non-empty).
     pub fn resolved_shim_dir_with_env(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
         if let Some(dir) = env("SHARDC_SHIM_DIR").filter(|s| !s.is_empty()) {
             return Some(PathBuf::from(dir));
         }
         env("HOME")
             .filter(|s| !s.is_empty())
+            .or_else(|| env("USERPROFILE").filter(|s| !s.is_empty()))
             .map(|h| PathBuf::from(h).join(".shardc").join("shims"))
     }
 
@@ -1832,23 +2394,40 @@ impl Config {
         tmp_base: &Path,
     ) -> PathBuf {
         let default_fp = crate::transport::CoordinatorClientTransport::default();
-        let sock_name = if transport.fingerprint() == default_fp.fingerprint() {
-            "daemon.sock".to_string()
-        } else {
-            format!("daemon-{}.sock", &transport.fingerprint()[..16])
-        };
-
-        let uid = unsafe { libc::geteuid() };
-        let dir = if let Some(dir) = xdg_runtime_dir
-            && !dir.as_os_str().is_empty()
-            && dir.is_dir()
+        #[cfg(unix)]
         {
-            dir.join("shardc")
-        } else {
-            tmp_base.join(format!("shardc-{uid}"))
-        };
+            let sock_name = if transport.fingerprint() == default_fp.fingerprint() {
+                "daemon.sock".to_string()
+            } else {
+                format!("daemon-{}.sock", &transport.fingerprint()[..16])
+            };
 
-        dir.join(&sock_name)
+            let uid = unsafe { libc::geteuid() };
+            let dir = if let Some(dir) = xdg_runtime_dir
+                && !dir.as_os_str().is_empty()
+                && dir.is_dir()
+            {
+                dir.join("shardc")
+            } else {
+                tmp_base.join(format!("shardc-{uid}"))
+            };
+
+            dir.join(&sock_name)
+        }
+        #[cfg(windows)]
+        {
+            let _ = (xdg_runtime_dir, tmp_base);
+            let user_tag = crate::platform::current_user_tag();
+            let pipe_name = if transport.fingerprint() == default_fp.fingerprint() {
+                format!(r"\\.\pipe\shardc-{user_tag}")
+            } else {
+                format!(
+                    r"\\.\pipe\shardc-{user_tag}-{}",
+                    &transport.fingerprint()[..16]
+                )
+            };
+            PathBuf::from(pipe_name)
+        }
     }
 
     pub fn default_daemon_socket_for_transport(
@@ -1866,13 +2445,12 @@ impl Config {
     /// - If `lexical_normalize(actual_socket) == lexical_normalize(default_daemon_socket_for_transport(transport))`:
     ///   returns `&transport.fingerprint()[..16]` (shared across all worktrees of this account/transport).
     /// - Otherwise (explicit custom socket):
-    ///   returns the first 16 hex chars of BLAKE3 over `lexical_normalize(actual_socket)` raw Unix OS bytes
-    ///   (`std::os::unix::ffi::OsStrExt::as_bytes()`, strict 1:1 daemon <-> CasStore isolation).
+    ///   returns the first 16 hex chars of BLAKE3 over `lexical_normalize(actual_socket)` raw OS bytes
+    ///   (`OsStr::as_encoded_bytes()`, strict 1:1 daemon <-> CasStore isolation).
     pub fn resolved_client_cas_key(
         actual_socket: &Path,
         transport: &crate::transport::CoordinatorClientTransport,
     ) -> String {
-        use std::os::unix::ffi::OsStrExt;
         let normalized_actual = crate::client::classify::lexical_normalize(actual_socket);
         let normalized_default = crate::client::classify::lexical_normalize(
             &Self::default_daemon_socket_for_transport(transport),
@@ -1880,7 +2458,7 @@ impl Config {
         if normalized_actual == normalized_default {
             transport.fingerprint()[..16].to_string()
         } else {
-            let hex = blake3::hash(normalized_actual.as_os_str().as_bytes()).to_hex();
+            let hex = blake3::hash(normalized_actual.as_os_str().as_encoded_bytes()).to_hex();
             hex[..16].to_string()
         }
     }
@@ -1911,7 +2489,7 @@ impl Config {
                 xdg_runtime_dir,
                 tmp_base,
             ),
-            true,
+            cfg!(unix),
         ))
     }
 
@@ -1919,21 +2497,29 @@ impl Config {
     /// Returns `Ok(false)` if `dir` does not exist (`NotFound`), `Ok(true)` if it exists
     /// as a real directory owned by current `euid` with mode `0o700`, or `Err` if unsafe.
     pub fn inspect_private_dir_0700(dir: &Path) -> anyhow::Result<bool> {
-        let meta = match std::fs::symlink_metadata(dir) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "failed to inspect daemon socket directory {}",
-                        dir.display()
-                    )
-                });
-            }
-        };
-        let uid = unsafe { libc::geteuid() };
-        validate_private_dir_0700(dir, &meta, uid)?;
-        Ok(true)
+        #[cfg(unix)]
+        {
+            let meta = match std::fs::symlink_metadata(dir) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to inspect daemon socket directory {}",
+                            dir.display()
+                        )
+                    });
+                }
+            };
+            let uid = unsafe { libc::geteuid() };
+            validate_private_dir_0700(dir, &meta, uid)?;
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(false)
+        }
     }
 
     pub fn resolved_daemon_socket(&self) -> anyhow::Result<PathBuf> {
@@ -1948,12 +2534,18 @@ impl Config {
     ) -> anyhow::Result<PathBuf> {
         let (sock_path, needs_private_dir_check) =
             self.daemon_socket_path_readonly_with_env(xdg_runtime_dir, tmp_base)?;
+        if crate::client::ipc::is_windows_named_pipe_path(&sock_path) {
+            return Ok(sock_path);
+        }
         if needs_private_dir_check {
-            let uid = unsafe { libc::geteuid() };
-            let dir = sock_path
-                .parent()
-                .expect("default daemon socket path always has a parent directory");
-            ensure_private_dir_0700(dir, uid)?;
+            #[cfg(unix)]
+            {
+                let uid = unsafe { libc::geteuid() };
+                let dir = sock_path
+                    .parent()
+                    .expect("default daemon socket path always has a parent directory");
+                ensure_private_dir_0700(dir, uid)?;
+            }
         } else if let Some(parent) = sock_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -2043,6 +2635,7 @@ pub fn validate_and_normalize_coordinator_s3_config(
     Ok(())
 }
 
+#[cfg(unix)]
 fn validate_private_dir_0700(
     dir: &Path,
     meta: &std::fs::Metadata,
@@ -2069,6 +2662,7 @@ fn validate_private_dir_0700(
     Ok(())
 }
 
+#[cfg(unix)]
 fn ensure_private_dir_0700(dir: &Path, uid: u32) -> anyhow::Result<()> {
     create_dir_0700(dir)?;
     let meta = std::fs::symlink_metadata(dir).with_context(|| {
@@ -2080,6 +2674,7 @@ fn ensure_private_dir_0700(dir: &Path, uid: u32) -> anyhow::Result<()> {
     validate_private_dir_0700(dir, &meta, uid)
 }
 
+#[cfg(unix)]
 fn create_dir_0700(dir: &Path) -> anyhow::Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => Ok(()),
@@ -2270,7 +2865,7 @@ mod tests {
     fn config_defaults_and_role_partitioning() {
         let mut cfg = Config::default();
         assert_eq!(cfg.client.coordinator_url, "http://127.0.0.1:9876");
-        assert_eq!(cfg.client.max_cargo_jobs, 512);
+        assert_eq!(cfg.client.max_cargo_jobs, None);
         assert_eq!(cfg.client.speculative_hedge_delay_ms, 0);
         assert_eq!(cfg.worker.coordinator_url, "http://127.0.0.1:9876");
         assert_eq!(cfg.coordinator.listen_addr, "0.0.0.0:9876");
@@ -2286,7 +2881,11 @@ mod tests {
             524_288
         );
         assert_eq!(cfg.coordinator.parallel_frontend_threads, 0);
-        assert_eq!(cfg.client.parallel_frontend_threads, 0);
+        assert_eq!(DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS, 16);
+        assert_eq!(
+            cfg.client.parallel_frontend_threads,
+            DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS
+        );
         assert_eq!(cfg.client.wan_rtt_threshold_ms, 10);
         assert_eq!(cfg.client.wan_zstd_level, 5);
         assert_eq!(
@@ -2394,7 +2993,7 @@ queue_wait_ms = 5000
         assert!(cfg.worker.auto_install_toolchains);
         assert_eq!(cfg.worker.worker_id.as_deref(), Some("env-worker-01"));
         assert_eq!(cfg.client.max_local_jobs, Some(8));
-        assert_eq!(cfg.client.max_cargo_jobs, 32);
+        assert_eq!(cfg.client.max_cargo_jobs, Some(32));
         assert_eq!(cfg.client.speculative_hedge_delay_ms, 500);
         assert_eq!(cfg.worker_work_dir(), PathBuf::from("/env/work"));
 
@@ -2436,6 +3035,7 @@ queue_wait_ms = 5000
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn config_resolved_daemon_socket_verifies_tmp_permissions() {
         use std::os::unix::fs::PermissionsExt;
@@ -2575,7 +3175,7 @@ max_cargo_jobs = 24
         })
         .unwrap();
         assert_eq!(cfg.client.coordinator_url, "http://xdg-config:7777");
-        assert_eq!(cfg.client.max_cargo_jobs, 24);
+        assert_eq!(cfg.client.max_cargo_jobs, Some(24));
         assert!(cfg.data_dir.is_none());
 
         // resolved_data_dir_with_env returns <XDG_CACHE_HOME>/shardc when data_dir is None.
@@ -3368,7 +3968,7 @@ cas_listen = "0.0.0.0:9900"
         assert!(default_cfg.client.cache_linked_binaries);
         assert_eq!(
             default_cfg.coordinator.max_cached_binary_bytes,
-            2 * 1024 * 1024 * 1024
+            4 * 1024 * 1024 * 1024
         );
         assert_eq!(
             default_cfg.coordinator.max_cached_binary_bytes,
@@ -3461,7 +4061,7 @@ max_cached_binaries_per_target = 5
 
     #[test]
     fn m8d_config_env_overrides_and_validation() {
-        for valid in ["0", "2", "8"] {
+        for valid in ["0", "2", "8", "16"] {
             let cfg = Config::load_with_env(None, &|k| match k {
                 "SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
                 "SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
@@ -3473,7 +4073,8 @@ max_cached_binaries_per_target = 5
             assert_eq!(cfg.coordinator.parallel_frontend_threads, expected);
         }
 
-        for invalid in ["1", "9", "abc", "-1"] {
+        let too_high = (MAX_PARALLEL_FRONTEND_THREADS + 1).to_string();
+        for invalid in ["1", too_high.as_str(), "abc", "-1"] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
                     "SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(invalid.to_string()),
@@ -3492,8 +4093,8 @@ max_cached_binaries_per_target = 5
             );
         }
 
-        // TOML validation also rejects 1 and 9.
-        for invalid in [1u32, 9u32] {
+        // TOML validation also rejects 1 and MAX_PARALLEL_FRONTEND_THREADS + 1.
+        for invalid in [1u32, MAX_PARALLEL_FRONTEND_THREADS + 1] {
             let mut bad_client = tempfile::NamedTempFile::new().unwrap();
             writeln!(bad_client, "[client]\nparallel_frontend_threads = {invalid}\n").unwrap();
             assert!(Config::load_with_env(Some(bad_client.path()), &|_| None).is_err());
@@ -3785,53 +4386,88 @@ async_c_cache_puts = false
         let tmp = tempfile::tempdir().unwrap();
         let xdg = tempfile::tempdir().unwrap();
 
-        // Default config (daemon_socket = None, no TLS/auth) -> ends with "daemon.sock".
+        // Default config (daemon_socket = None, no TLS/auth)
         let default_cfg = Config::default();
         let default_sock = default_cfg
             .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
             .unwrap();
-        assert_eq!(
-            default_sock.file_name().and_then(|s| s.to_str()),
-            Some("daemon.sock")
-        );
         let default_sock_tmp = default_cfg
             .resolved_daemon_socket_with_env(None, tmp.path())
             .unwrap();
-        assert_eq!(
-            default_sock_tmp.file_name().and_then(|s| s.to_str()),
-            Some("daemon.sock")
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                default_sock.file_name().and_then(|s| s.to_str()),
+                Some("daemon.sock")
+            );
+            assert_eq!(
+                default_sock_tmp.file_name().and_then(|s| s.to_str()),
+                Some("daemon.sock")
+            );
+        }
+        #[cfg(windows)]
+        {
+            let expected_prefix = format!(r"\\.\pipe\shardc-{}", crate::platform::current_user_tag());
+            assert_eq!(default_sock.to_string_lossy(), expected_prefix);
+            assert_eq!(default_sock_tmp.to_string_lossy(), expected_prefix);
+        }
 
-        // Config with auth_token_env = Some(token_a) -> ends with "daemon-<16hex>.sock".
+        // Config with auth_token_env = Some(token_a)
         let token_a = crate::transport::AuthTokenSecret::new("token-alpha".to_string()).unwrap();
         let mut cfg_a = Config::default();
         cfg_a.client.auth_token_env = Some(token_a);
         let sock_a = cfg_a
             .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
             .unwrap();
-        let name_a = sock_a.file_name().and_then(|s| s.to_str()).unwrap();
-        assert_ne!(name_a, "daemon.sock");
-        let hex_a = name_a
-            .strip_prefix("daemon-")
-            .and_then(|s| s.strip_suffix(".sock"))
-            .expect("expected daemon-<16hex>.sock");
-        assert_eq!(hex_a.len(), 16);
-        assert!(hex_a.chars().all(|c| c.is_ascii_hexdigit()));
+        #[cfg(unix)]
+        {
+            let name_a = sock_a.file_name().and_then(|s| s.to_str()).unwrap();
+            assert_ne!(name_a, "daemon.sock");
+            let hex_a = name_a
+                .strip_prefix("daemon-")
+                .and_then(|s| s.strip_suffix(".sock"))
+                .expect("expected daemon-<16hex>.sock");
+            assert_eq!(hex_a.len(), 16);
+            assert!(hex_a.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        #[cfg(windows)]
+        {
+            let pipe_prefix = format!(r"\\.\pipe\shardc-{}-", crate::platform::current_user_tag());
+            let sock_a_str = sock_a.to_string_lossy();
+            let hex_a = sock_a_str
+                .strip_prefix(&pipe_prefix)
+                .expect("expected \\\\.\\pipe\\shardc-<tag>-<16hex>");
+            assert_eq!(hex_a.len(), 16);
+            assert!(hex_a.chars().all(|c| c.is_ascii_hexdigit()));
+        }
 
-        // Config with auth_token_env = Some(token_b) -> different "daemon-<16hex>.sock" than token_a.
+        // Config with auth_token_env = Some(token_b) -> different scoped endpoint than token_a.
         let token_b = crate::transport::AuthTokenSecret::new("token-beta".to_string()).unwrap();
         let mut cfg_b = Config::default();
         cfg_b.client.auth_token_env = Some(token_b);
         let sock_b = cfg_b
             .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
             .unwrap();
-        let name_b = sock_b.file_name().and_then(|s| s.to_str()).unwrap();
-        let hex_b = name_b
-            .strip_prefix("daemon-")
-            .and_then(|s| s.strip_suffix(".sock"))
-            .expect("expected daemon-<16hex>.sock");
-        assert_eq!(hex_b.len(), 16);
-        assert!(hex_b.chars().all(|c| c.is_ascii_hexdigit()));
+        #[cfg(unix)]
+        {
+            let name_b = sock_b.file_name().and_then(|s| s.to_str()).unwrap();
+            let hex_b = name_b
+                .strip_prefix("daemon-")
+                .and_then(|s| s.strip_suffix(".sock"))
+                .expect("expected daemon-<16hex>.sock");
+            assert_eq!(hex_b.len(), 16);
+            assert!(hex_b.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        #[cfg(windows)]
+        {
+            let pipe_prefix = format!(r"\\.\pipe\shardc-{}-", crate::platform::current_user_tag());
+            let sock_b_str = sock_b.to_string_lossy();
+            let hex_b = sock_b_str
+                .strip_prefix(&pipe_prefix)
+                .expect("expected \\\\.\\pipe\\shardc-<tag>-<16hex>");
+            assert_eq!(hex_b.len(), 16);
+            assert!(hex_b.chars().all(|c| c.is_ascii_hexdigit()));
+        }
         assert_ne!(sock_a, sock_b);
 
         // Explicit daemon_socket = Some(custom) -> returns custom unchanged.
@@ -4217,6 +4853,7 @@ async_c_cache_puts = false
         assert_eq!(unset, expected_fallback);
     }
 
+    #[cfg(unix)]
     #[test]
     fn daemon_socket_path_readonly_does_not_create_dirs() {
         use std::os::unix::fs::PermissionsExt;
@@ -4544,7 +5181,36 @@ async_c_cache_puts = false
     }
 
     #[test]
+    fn resolved_shim_dir_falls_back_to_userprofile_when_home_unset() {
+        let from_userprofile = Config::resolved_shim_dir_with_env(&|k| match k {
+            "USERPROFILE" => Some(r"C:\Users\alice".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            from_userprofile,
+            Some(PathBuf::from(r"C:\Users\alice").join(".shardc").join("shims"))
+        );
+
+        let empty_home_uses_userprofile = Config::resolved_shim_dir_with_env(&|k| match k {
+            "HOME" => Some(String::new()),
+            "USERPROFILE" => Some(r"C:\Users\alice".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            empty_home_uses_userprofile,
+            Some(PathBuf::from(r"C:\Users\alice").join(".shardc").join("shims"))
+        );
+
+        let empty_both = Config::resolved_shim_dir_with_env(&|k| match k {
+            "HOME" | "USERPROFILE" => Some(String::new()),
+            _ => None,
+        });
+        assert_eq!(empty_both, None);
+    }
+
+    #[test]
     fn cpu_slots_and_cgroup_config_defaults_env_and_validation() {
+        assert_eq!(DEFAULT_MAX_CPU_SLOTS_PER_JOB, 48);
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
         assert_eq!(
             default_cfg.coordinator.max_cpu_slots_per_job,
@@ -5508,7 +6174,7 @@ async_c_cache_puts = false
         assert_eq!(cfg.worker.vm_scratch_size_mib, DEFAULT_VM_SCRATCH_SIZE_MIB);
         assert_eq!(
             cfg.worker.vm_scratch_cas_max_bytes,
-            crate::guest_proto::DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES
+            DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES
         );
         assert!(cfg.worker.kvm_launcher_socket.is_none());
         assert!(cfg.worker.kvm_kernel_path.is_none());
@@ -6038,6 +6704,9 @@ async_c_cache_puts = false
     #[test]
     fn client_thin_binaries_mode_defaults_toml_and_env_overrides() {
         let default_cfg = Config::default();
+        #[cfg(windows)]
+        assert_eq!(default_cfg.client.thin_binaries, ThinBinariesMode::Off);
+        #[cfg(not(windows))]
         assert_eq!(default_cfg.client.thin_binaries, ThinBinariesMode::Tests);
 
         let dir = tempfile::tempdir().unwrap();
@@ -6076,6 +6745,921 @@ async_c_cache_puts = false
         assert!(
             err.to_string().contains("SHARDC_THIN_BINARIES"),
             "expected error to mention SHARDC_THIN_BINARIES, got: {err}"
+        );
+    }
+
+    #[test]
+    fn config_load_without_file_ignores_config_file_and_keeps_env_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_cfg = dir.path().join("shardc").join("config.toml");
+        std::fs::create_dir_all(bad_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&bad_cfg, "this is not valid toml = [").unwrap();
+        let explicit_cfg = dir.path().join("explicit.toml");
+        std::fs::write(&explicit_cfg, "this is also invalid toml = [").unwrap();
+
+        let xdg = dir.path().to_string_lossy().into_owned();
+        let cfg = Config::load_with_env_options(Some(&explicit_cfg), true, &|k| match k {
+            "XDG_CONFIG_HOME" => Some(xdg.clone()),
+            "SHARDC_COORDINATOR" => Some("http://127.0.0.1:9999".to_string()),
+            "SHARDC_DISABLE" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.client.coordinator_url, "http://127.0.0.1:9999");
+        assert!(cfg.client.disable);
+
+        // And Config::load_without_file() compiles and returns a valid Config.
+        let _ = Config::load_without_file();
+    }
+
+    #[test]
+    fn coordinator_build_script_cache_config_defaults_toml_and_env_overrides() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.coordinator.max_cached_build_script_bytes,
+            DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES
+        );
+        assert_eq!(DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES, 512 * 1024 * 1024);
+        assert!(
+            default_cfg
+                .coordinator
+                .allow_client_build_script_cache_writes
+        );
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            r#"
+[coordinator]
+max_cached_build_script_bytes = 67108864
+allow_client_build_script_cache_writes = false
+"#
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.coordinator.max_cached_build_script_bytes,
+            67_108_864
+        );
+        assert!(!toml_cfg.coordinator.allow_client_build_script_cache_writes);
+
+        let env_disabled = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "SHARDC_COORDINATOR_MAX_CACHED_BUILD_SCRIPT_BYTES" => Some("0".to_string()),
+            "SHARDC_COORDINATOR_ALLOW_CLIENT_BUILD_SCRIPT_CACHE_WRITES" => Some("true".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_disabled.coordinator.max_cached_build_script_bytes, 0);
+        assert!(
+            env_disabled
+                .coordinator
+                .allow_client_build_script_cache_writes
+        );
+
+        let env_writes_false = Config::load_with_env(None, &|k| match k {
+            "SHARDC_COORDINATOR_MAX_CACHED_BUILD_SCRIPT_BYTES" => Some("134217728".to_string()),
+            "SHARDC_COORDINATOR_ALLOW_CLIENT_BUILD_SCRIPT_CACHE_WRITES" => Some("false".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_writes_false.coordinator.max_cached_build_script_bytes,
+            134_217_728
+        );
+        assert!(
+            !env_writes_false
+                .coordinator
+                .allow_client_build_script_cache_writes
+        );
+
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_COORDINATOR_ALLOW_CLIENT_BUILD_SCRIPT_CACHE_WRITES" => {
+                    Some("invalid".to_string())
+                }
+                _ => None,
+            })
+            .is_err()
+        );
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_COORDINATOR_MAX_CACHED_BUILD_SCRIPT_BYTES" => Some("-1".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn client_cache_build_scripts_default_and_disable_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.cache_build_scripts);
+
+        let disabled_client_env = Config::load_with_env(None, &|k| match k {
+            "SHARDC_CLIENT_CACHE_BUILD_SCRIPTS" => Some("false".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!disabled_client_env.client.cache_build_scripts);
+
+        let forced_disabled = Config::load_with_env(None, &|k| match k {
+            "SHARDC_CLIENT_CACHE_BUILD_SCRIPTS" => Some("true".to_string()),
+            "SHARDC_DISABLE_BUILD_SCRIPT_CACHE" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!forced_disabled.client.cache_build_scripts);
+
+        let disable_false = Config::load_with_env(None, &|k| match k {
+            "SHARDC_DISABLE_BUILD_SCRIPT_CACHE" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(disable_false.client.cache_build_scripts);
+
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_DISABLE_BUILD_SCRIPT_CACHE" => Some("invalid".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dtlto_config_defaults_validation_and_env_overrides() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.worker.dtlto_job_memory_bytes,
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            default_cfg.coordinator.dtlto_transient_cas_max_bytes,
+            16 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            default_cfg.coordinator.dtlto_max_parked_leaders_per_worker,
+            4
+        );
+        assert_eq!(
+            default_cfg.coordinator.dtlto_cache_max_entries_per_tenant,
+            20_000
+        );
+        assert_eq!(
+            default_cfg.coordinator.dtlto_cache_max_bytes_per_tenant,
+            8 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            default_cfg
+                .coordinator
+                .rlib_split_cache_max_entries_per_tenant,
+            4_096
+        );
+        assert_eq!(
+            default_cfg.coordinator.rlib_split_cache_max_bytes_per_tenant,
+            16 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            default_cfg.coordinator_dtlto_transient_cas_dir(),
+            default_cfg
+                .resolved_data_dir()
+                .join("coordinator")
+                .join("dtlto-transient")
+        );
+
+        let overridden = Config::load_with_env(None, &|k| match k {
+            "SHARDC_DATA_DIR" => Some("/tmp/shardc-dtlto-test".to_string()),
+            "SHARDC_WORKER_DTLTO_JOB_MEMORY_BYTES" => Some("8589934592".to_string()),
+            "SHARDC_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES" => {
+                Some("17179869184".to_string())
+            }
+            "SHARDC_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER" => Some("8".to_string()),
+            "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT" => Some("5000".to_string()),
+            "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT" => {
+                Some("1073741824".to_string())
+            }
+            "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT" => {
+                Some("1024".to_string())
+            }
+            "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT" => {
+                Some("2147483648".to_string())
+            }
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(overridden.worker.dtlto_job_memory_bytes, 8_589_934_592);
+        assert_eq!(
+            overridden.coordinator.dtlto_transient_cas_max_bytes,
+            17_179_869_184
+        );
+        assert_eq!(overridden.coordinator.dtlto_max_parked_leaders_per_worker, 8);
+        assert_eq!(
+            overridden.coordinator.dtlto_cache_max_entries_per_tenant,
+            5_000
+        );
+        assert_eq!(
+            overridden.coordinator.dtlto_cache_max_bytes_per_tenant,
+            1_073_741_824
+        );
+        assert_eq!(
+            overridden
+                .coordinator
+                .rlib_split_cache_max_entries_per_tenant,
+            1_024
+        );
+        assert_eq!(
+            overridden.coordinator.rlib_split_cache_max_bytes_per_tenant,
+            2_147_483_648
+        );
+        assert_eq!(
+            overridden.coordinator_dtlto_transient_cas_dir(),
+            PathBuf::from("/tmp/shardc-dtlto-test/coordinator/dtlto-transient")
+        );
+
+        let zero_mem = Config::load_with_env(None, &|k| match k {
+            "SHARDC_WORKER_DTLTO_JOB_MEMORY_BYTES" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(zero_mem.worker.dtlto_job_memory_bytes, 0);
+
+        let too_low = Config::load_with_env(None, &|k| match k {
+            "SHARDC_WORKER_DTLTO_JOB_MEMORY_BYTES" => {
+                Some((MIN_JOB_MEMORY_BYTES - 1).to_string())
+            }
+            _ => None,
+        });
+        assert!(too_low.is_err());
+    }
+
+    #[test]
+    fn transparent_thinlto_defaults_true_and_respects_env_kill_switch() {
+        assert!(ClientConfig::default().transparent_thinlto);
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.transparent_thinlto);
+
+        for off in ["0", "false"] {
+            let disabled = Config::load_with_env(None, &|k| match k {
+                "SHARDC_TRANSPARENT_THINLTO" => Some(off.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert!(
+                !disabled.client.transparent_thinlto,
+                "expected SHARDC_TRANSPARENT_THINLTO={off} to disable"
+            );
+        }
+
+        for on in ["1", "true"] {
+            let enabled = Config::load_with_env(None, &|k| match k {
+                "SHARDC_TRANSPARENT_THINLTO" => Some(on.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert!(
+                enabled.client.transparent_thinlto,
+                "expected SHARDC_TRANSPARENT_THINLTO={on} to enable"
+            );
+        }
+
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_TRANSPARENT_THINLTO" => Some("invalid".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn thinlto_scope_defaults_toml_env_normalization_and_fingerprint() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.client.thinlto_scope, ThinLtoScope::WorkspaceLibs);
+        assert_eq!(default_cfg.client.thinlto_scope.as_str(), "workspace-libs");
+        assert!(default_cfg.client.thinlto_crates.is_empty());
+        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "workspace-libs");
+        assert_eq!("full-libs".parse::<ThinLtoScope>().unwrap(), ThinLtoScope::FullLibs);
+        assert_eq!("full_libs".parse::<ThinLtoScope>().unwrap(), ThinLtoScope::FullLibs);
+        assert_eq!("full".parse::<ThinLtoScope>().unwrap(), ThinLtoScope::Full);
+        assert_eq!(
+            serde_json::to_string(&ThinLtoScope::FullLibs).unwrap(),
+            "\"full-libs\""
+        );
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_file,
+            r#"[client]
+thinlto_scope = "workspace"
+thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
+"#
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+        assert_eq!(toml_cfg.client.thinlto_scope, ThinLtoScope::Workspace);
+        assert_eq!(
+            toml_cfg.client.thinlto_crates,
+            vec!["arrow_arith", "databend_common"]
+        );
+        let fp1 = toml_cfg.client.thinlto_scope_fingerprint();
+        assert!(
+            fp1.starts_with("workspace:") && fp1.len() == "workspace:".len() + 8,
+            "unexpected fingerprint: {fp1}"
+        );
+
+        // Fingerprint is deterministic and invariant under order, dash/underscore, and duplicates.
+        let reordered = ClientConfig {
+            thinlto_scope: ThinLtoScope::Workspace,
+            thinlto_crates: vec![
+                "databend-common".to_string(),
+                "arrow_arith".to_string(),
+                "databend_common".to_string(),
+            ],
+            ..ClientConfig::default()
+        };
+        assert_eq!(reordered.thinlto_scope_fingerprint(), fp1);
+
+        // Fingerprint returns "workspace" when allowlist has only blank entries.
+        let blank_only = ClientConfig {
+            thinlto_scope: ThinLtoScope::Workspace,
+            thinlto_crates: vec!["".to_string(), "   ".to_string()],
+            ..ClientConfig::default()
+        };
+        assert_eq!(blank_only.thinlto_scope_fingerprint(), "workspace");
+
+        // Full and FullLibs scopes ignore thinlto_crates in fingerprint.
+        let full_with_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::Full,
+            thinlto_crates: vec!["arrow_arith".to_string()],
+            ..ClientConfig::default()
+        };
+        assert_eq!(full_with_crates.thinlto_scope_fingerprint(), "full");
+        let full_libs_with_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::FullLibs,
+            thinlto_crates: vec!["arrow_arith".to_string()],
+            ..ClientConfig::default()
+        };
+        assert_eq!(
+            full_libs_with_crates.thinlto_scope_fingerprint(),
+            "full-libs"
+        );
+
+        // Env overrides: SHARDC_THINLTO_SCOPE=full overrides TOML, empty SHARDC_THINLTO_SCOPE is ignored,
+        // and SHARDC_THINLTO_CRATES="" clears TOML list.
+        let env_full = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("full".to_string()),
+            "SHARDC_THINLTO_CRATES" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_full.client.thinlto_scope, ThinLtoScope::Full);
+        assert!(env_full.client.thinlto_crates.is_empty());
+
+        let empty_scope_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            empty_scope_ignored.client.thinlto_scope,
+            ThinLtoScope::Workspace
+        );
+        assert_eq!(
+            empty_scope_ignored.client.thinlto_crates,
+            vec!["arrow_arith", "databend_common"]
+        );
+
+        let cleared_crates = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_CRATES" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cleared_crates.client.thinlto_scope, ThinLtoScope::Workspace);
+        assert!(cleared_crates.client.thinlto_crates.is_empty());
+        assert_eq!(cleared_crates.client.thinlto_scope_fingerprint(), "workspace");
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("bogus".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_THINLTO_SCOPE"),
+            "expected error to mention SHARDC_THINLTO_SCOPE, got: {err}"
+        );
+
+        // WorkspaceLibs (canonical kebab-case + underscore alias via TOML and env) and Allowlist.
+        let mut wsl_toml = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            wsl_toml,
+            "[client]\nthinlto_scope = \"workspace-libs\"\nthinlto_crates = [\"arrow-arith\"]\n"
+        )
+        .unwrap();
+        let wsl_cfg = Config::load_with_env(Some(wsl_toml.path()), &|_| None).unwrap();
+        assert_eq!(wsl_cfg.client.thinlto_scope, ThinLtoScope::WorkspaceLibs);
+        assert_eq!(wsl_cfg.client.thinlto_scope.as_str(), "workspace-libs");
+        let fp_wsl = wsl_cfg.client.thinlto_scope_fingerprint();
+        assert!(
+            fp_wsl.starts_with("workspace-libs:") && fp_wsl.len() == "workspace-libs:".len() + 8,
+            "unexpected workspace-libs fingerprint: {fp_wsl}"
+        );
+
+        let mut wsl_alias_toml = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            wsl_alias_toml,
+            "[client]\nthinlto_scope = \"workspace_libs\"\n"
+        )
+        .unwrap();
+        let wsl_alias_cfg = Config::load_with_env(Some(wsl_alias_toml.path()), &|_| None).unwrap();
+        assert_eq!(
+            wsl_alias_cfg.client.thinlto_scope,
+            ThinLtoScope::WorkspaceLibs
+        );
+        assert_eq!(
+            wsl_alias_cfg.client.thinlto_scope_fingerprint(),
+            "workspace-libs"
+        );
+
+        let env_wsl_alias = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("workspace_libs".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_wsl_alias.client.thinlto_scope,
+            ThinLtoScope::WorkspaceLibs
+        );
+
+        let env_wsl = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("workspace-libs".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_wsl.client.thinlto_scope, ThinLtoScope::WorkspaceLibs);
+
+        let env_al = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("allowlist".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_al.client.thinlto_scope, ThinLtoScope::Allowlist);
+
+        assert_eq!(
+            serde_json::to_string(&ThinLtoScope::WorkspaceLibs).unwrap(),
+            "\"workspace-libs\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThinLtoScope::Allowlist).unwrap(),
+            "\"allowlist\""
+        );
+
+        let mut al_toml = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            al_toml,
+            "[client]\nthinlto_scope = \"allowlist\"\nthinlto_crates = [\"arrow-arith\"]\n"
+        )
+        .unwrap();
+        let al_cfg = Config::load_with_env(Some(al_toml.path()), &|_| None).unwrap();
+        assert_eq!(al_cfg.client.thinlto_scope, ThinLtoScope::Allowlist);
+        assert_eq!(al_cfg.client.thinlto_scope.as_str(), "allowlist");
+        let fp_al = al_cfg.client.thinlto_scope_fingerprint();
+        assert!(
+            fp_al.starts_with("allowlist:") && fp_al.len() == "allowlist:".len() + 8,
+            "unexpected allowlist fingerprint: {fp_al}"
+        );
+
+        let al_empty = ClientConfig {
+            thinlto_scope: ThinLtoScope::Allowlist,
+            thinlto_crates: Vec::new(),
+            ..ClientConfig::default()
+        };
+        assert_eq!(al_empty.thinlto_scope_fingerprint(), "allowlist");
+
+        let ws_same_crate = ClientConfig {
+            thinlto_scope: ThinLtoScope::Workspace,
+            thinlto_crates: vec!["arrow_arith".to_string()],
+            ..ClientConfig::default()
+        };
+        let fp_ws_same = ws_same_crate.thinlto_scope_fingerprint();
+        assert_ne!(fp_ws_same, fp_wsl);
+        assert_ne!(fp_ws_same, fp_al);
+        assert_ne!(fp_wsl, fp_al);
+        assert_eq!(
+            fp_ws_same.strip_prefix("workspace:"),
+            fp_wsl.strip_prefix("workspace-libs:")
+        );
+        assert_eq!(
+            fp_ws_same.strip_prefix("workspace:"),
+            fp_al.strip_prefix("allowlist:")
+        );
+    }
+
+    #[test]
+    fn thinlto_leader_defaults_toml_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.client.thinlto_leader, ThinLtoLeaderMode::Remote);
+        assert_eq!(
+            default_cfg.coordinator.max_client_dtlto_streams_per_tenant,
+            4
+        );
+
+        for (raw, expected) in [
+            ("local", ThinLtoLeaderMode::Local),
+            ("auto", ThinLtoLeaderMode::Auto),
+            ("remote", ThinLtoLeaderMode::Remote),
+        ] {
+            let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                toml_file,
+                "[client]\nthinlto_leader = \"{raw}\"\n"
+            )
+            .unwrap();
+            let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+            assert_eq!(toml_cfg.client.thinlto_leader, expected);
+        }
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_file,
+            "[client]\nthinlto_leader = \"local\"\n"
+        )
+        .unwrap();
+
+        let env_auto = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_LEADER" => Some("auto".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_auto.client.thinlto_leader, ThinLtoLeaderMode::Auto);
+
+        let empty_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_LEADER" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(empty_ignored.client.thinlto_leader, ThinLtoLeaderMode::Local);
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_LEADER" => Some("bogus".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_THINLTO_LEADER"),
+            "expected error to mention SHARDC_THINLTO_LEADER, got: {err}"
+        );
+    }
+
+    #[test]
+    fn thinlto_codegen_units_defaults_toml_env_validation_and_fingerprint() {
+        assert_eq!(ThinLtoCodegenUnits::Auto.target_cgu(), Some(32));
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.client.thinlto_codegen_units,
+            ThinLtoCodegenUnits::Auto
+        );
+        assert!(!default_cfg.client.has_thinlto_rewrites());
+        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "workspace-libs");
+
+        let wsl_off = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+        assert!(!wsl_off.has_thinlto_rewrites());
+        assert_eq!(wsl_off.thinlto_scope_fingerprint(), "workspace-libs:cgu-off");
+
+        let wsl_blank_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_crates: vec!["  ".to_string()],
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+        assert!(!wsl_blank_crates.has_thinlto_rewrites());
+
+        let full_libs_off = ClientConfig {
+            thinlto_scope: ThinLtoScope::FullLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+        assert!(full_libs_off.has_thinlto_rewrites());
+        assert_eq!(full_libs_off.thinlto_scope_fingerprint(), "full-libs:cgu-off");
+
+        let full_auto = ClientConfig {
+            thinlto_scope: ThinLtoScope::Full,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+        assert!(!full_auto.has_thinlto_rewrites());
+        assert_eq!(full_auto.thinlto_scope_fingerprint(), "full");
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_file,
+            "[client]\nthinlto_scope = \"workspace-libs\"\nthinlto_crates = [\"arrow-arith\"]\nthinlto_codegen_units = 64\n"
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.client.thinlto_codegen_units,
+            ThinLtoCodegenUnits::Fixed(64)
+        );
+        assert!(toml_cfg.client.has_thinlto_rewrites());
+        let fp_wsl_cgu = toml_cfg.client.thinlto_scope_fingerprint();
+        assert!(
+            fp_wsl_cgu.starts_with("workspace-libs:")
+                && fp_wsl_cgu.ends_with(":cgu64")
+                && fp_wsl_cgu.len() == "workspace-libs:".len() + 8 + ":cgu64".len(),
+            "unexpected fingerprint: {fp_wsl_cgu}"
+        );
+
+        let full_libs_cgu = ClientConfig {
+            thinlto_scope: ThinLtoScope::FullLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
+            ..ClientConfig::default()
+        };
+        assert!(full_libs_cgu.has_thinlto_rewrites());
+        assert_eq!(full_libs_cgu.thinlto_scope_fingerprint(), "full-libs:cgu64");
+
+        let wsl_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_crates: vec!["foo".to_string()],
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+        assert!(wsl_crates.has_thinlto_rewrites());
+
+        let full_cgu = ClientConfig {
+            thinlto_scope: ThinLtoScope::Full,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
+            ..ClientConfig::default()
+        };
+        assert!(full_cgu.has_thinlto_rewrites());
+        assert_eq!(full_cgu.thinlto_scope_fingerprint(), "full:cgu64");
+
+        let wsl_no_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
+            ..ClientConfig::default()
+        };
+        assert!(wsl_no_crates.has_thinlto_rewrites());
+        assert_eq!(
+            wsl_no_crates.thinlto_scope_fingerprint(),
+            "workspace-libs:cgu64"
+        );
+
+        let ws_auto = ClientConfig {
+            thinlto_scope: ThinLtoScope::Workspace,
+            ..ClientConfig::default()
+        };
+        assert!(ws_auto.has_thinlto_rewrites());
+
+        let al_auto = ClientConfig {
+            thinlto_scope: ThinLtoScope::Allowlist,
+            ..ClientConfig::default()
+        };
+        assert!(al_auto.has_thinlto_rewrites());
+
+        for (toml_val, expected) in [
+            ("\"auto\"", ThinLtoCodegenUnits::Auto),
+            ("\"off\"", ThinLtoCodegenUnits::Off),
+            ("\"none\"", ThinLtoCodegenUnits::Off),
+            ("\"0\"", ThinLtoCodegenUnits::Off),
+            ("0", ThinLtoCodegenUnits::Off),
+            ("16", ThinLtoCodegenUnits::Fixed(16)),
+            ("64", ThinLtoCodegenUnits::Fixed(64)),
+        ] {
+            let mut tf = tempfile::NamedTempFile::new().unwrap();
+            writeln!(tf, "[client]\nthinlto_codegen_units = {toml_val}\n").unwrap();
+            let parsed = Config::load_with_env(Some(tf.path()), &|_| None).unwrap();
+            assert_eq!(
+                parsed.client.thinlto_codegen_units, expected,
+                "failed for TOML thinlto_codegen_units = {toml_val}"
+            );
+        }
+
+        let env_override = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_CODEGEN_UNITS" => Some("32".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_override.client.thinlto_codegen_units,
+            ThinLtoCodegenUnits::Fixed(32)
+        );
+
+        let env_empty_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_CODEGEN_UNITS" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_empty_ignored.client.thinlto_codegen_units,
+            ThinLtoCodegenUnits::Fixed(64)
+        );
+
+        for (env_val, expected) in [
+            ("auto", ThinLtoCodegenUnits::Auto),
+            ("AUTO", ThinLtoCodegenUnits::Auto),
+            ("0", ThinLtoCodegenUnits::Off),
+            ("off", ThinLtoCodegenUnits::Off),
+            ("NONE", ThinLtoCodegenUnits::Off),
+            ("Off", ThinLtoCodegenUnits::Off),
+            ("16", ThinLtoCodegenUnits::Fixed(16)),
+            ("64", ThinLtoCodegenUnits::Fixed(64)),
+        ] {
+            let overridden = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+                "SHARDC_THINLTO_CODEGEN_UNITS" => Some(env_val.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(
+                overridden.client.thinlto_codegen_units, expected,
+                "expected {env_val:?} to parse as {expected:?}"
+            );
+        }
+
+        for bad in ["1", "257", "-1", "bogus"] {
+            let err = Config::load_with_env(None, &|k| match k {
+                "SHARDC_THINLTO_CODEGEN_UNITS" => Some(bad.to_string()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("thinlto_codegen_units")
+                    || err.to_string().contains("SHARDC_THINLTO_CODEGEN_UNITS"),
+                "expected error for {bad:?} to mention thinlto_codegen_units, got: {err}"
+            );
+        }
+
+        for bad_toml_val in ["1", "257", "-1", "\"bogus\""] {
+            let mut bad_toml = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                bad_toml,
+                "[client]\nthinlto_codegen_units = {bad_toml_val}\n"
+            )
+            .unwrap();
+            let err_toml = Config::load_with_env(Some(bad_toml.path()), &|_| None).unwrap_err();
+            let msg = format!("{err_toml:#}");
+            assert!(
+                msg.contains("thinlto_codegen_units"),
+                "expected TOML error for {bad_toml_val} to mention thinlto_codegen_units, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_delta_base_cache_max_bytes_defaults_and_resolver() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.worker.cas_max_bytes, 20 * 1024 * 1024 * 1024);
+        assert_eq!(default_cfg.worker.delta_base_cache_max_bytes, None);
+        assert_eq!(
+            default_cfg.worker.resolved_delta_base_cache_max_bytes(),
+            8 * 1024 * 1024 * 1024
+        );
+        assert!(default_cfg.worker.delta_base_cache_enabled());
+
+        let cas_8g = WorkerConfig {
+            cas_max_bytes: 8 * 1024 * 1024 * 1024,
+            ..WorkerConfig::default()
+        };
+        assert_eq!(
+            cas_8g.resolved_delta_base_cache_max_bytes(),
+            4 * 1024 * 1024 * 1024
+        );
+        assert!(cas_8g.delta_base_cache_enabled());
+
+        let cas_16m = WorkerConfig {
+            cas_max_bytes: 16 * 1024 * 1024,
+            ..WorkerConfig::default()
+        };
+        assert_eq!(
+            cas_16m.resolved_delta_base_cache_max_bytes(),
+            8 * 1024 * 1024
+        );
+        assert!(!cas_16m.delta_base_cache_enabled());
+
+        let cas_zero = WorkerConfig {
+            cas_max_bytes: 0,
+            ..WorkerConfig::default()
+        };
+        assert_eq!(cas_zero.resolved_delta_base_cache_max_bytes(), 0);
+        assert!(!cas_zero.delta_base_cache_enabled());
+    }
+
+    #[test]
+    fn worker_delta_base_cache_max_bytes_toml_and_env_overrides() {
+        let mut toml_zero = tempfile::NamedTempFile::new().unwrap();
+        writeln!(toml_zero, "[worker]\ndelta_base_cache_max_bytes = 0\n").unwrap();
+        let cfg_zero = Config::load_with_env(Some(toml_zero.path()), &|_| None).unwrap();
+        assert_eq!(cfg_zero.worker.delta_base_cache_max_bytes, Some(0));
+        assert_eq!(cfg_zero.worker.resolved_delta_base_cache_max_bytes(), 0);
+        assert!(!cfg_zero.worker.delta_base_cache_enabled());
+
+        let mut toml_16g = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_16g,
+            "[worker]\ncas_max_bytes = 21474836480\ndelta_base_cache_max_bytes = 17179869184\n"
+        )
+        .unwrap();
+        let cfg_16g = Config::load_with_env(Some(toml_16g.path()), &|_| None).unwrap();
+        assert_eq!(
+            cfg_16g.worker.delta_base_cache_max_bytes,
+            Some(17_179_869_184)
+        );
+        assert_eq!(
+            cfg_16g.worker.resolved_delta_base_cache_max_bytes(),
+            17_179_869_184
+        );
+        assert!(cfg_16g.worker.delta_base_cache_enabled());
+
+        let cfg_env_override = Config::load_with_env(Some(toml_16g.path()), &|k| match k {
+            "SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES" => Some("33554432".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            cfg_env_override.worker.delta_base_cache_max_bytes,
+            Some(33_554_432)
+        );
+        assert_eq!(
+            cfg_env_override
+                .worker
+                .resolved_delta_base_cache_max_bytes(),
+            33_554_432
+        );
+        assert!(cfg_env_override.worker.delta_base_cache_enabled());
+
+        let cfg_env_disable = Config::load_with_env(Some(toml_16g.path()), &|k| match k {
+            "SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg_env_disable.worker.delta_base_cache_max_bytes, Some(0));
+        assert!(!cfg_env_disable.worker.delta_base_cache_enabled());
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES" => Some("not-a-number".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES"),
+            "expected error to mention SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES, got: {err}"
+        );
+    }
+
+    #[test]
+    fn split_debuginfo_defaults_toml_env_validation_and_marker_value() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.client.split_debuginfo, SplitDebuginfoMode::Auto);
+        assert_eq!(default_cfg.client.split_debuginfo_marker_value(), "unpacked");
+
+        for (raw, expected, expected_marker) in [
+            ("auto", SplitDebuginfoMode::Auto, "unpacked"),
+            ("unpacked", SplitDebuginfoMode::Unpacked, "unpacked"),
+            ("off", SplitDebuginfoMode::Off, "off"),
+        ] {
+            let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(toml_file, "[client]\nsplit_debuginfo = \"{raw}\"\n").unwrap();
+            let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+            assert_eq!(toml_cfg.client.split_debuginfo, expected);
+            assert_eq!(toml_cfg.client.split_debuginfo.as_str(), raw);
+            assert_eq!(
+                toml_cfg.client.split_debuginfo_marker_value(),
+                expected_marker
+            );
+        }
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(toml_file, "[client]\nsplit_debuginfo = \"off\"\n").unwrap();
+
+        let env_unpacked = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_SPLIT_DEBUGINFO" => Some("unpacked".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_unpacked.client.split_debuginfo,
+            SplitDebuginfoMode::Unpacked
+        );
+
+        let empty_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_SPLIT_DEBUGINFO" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(empty_ignored.client.split_debuginfo, SplitDebuginfoMode::Off);
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_SPLIT_DEBUGINFO" => Some("packed".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_SPLIT_DEBUGINFO"),
+            "expected error to mention SHARDC_SPLIT_DEBUGINFO, got: {err}"
         );
     }
 }

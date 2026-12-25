@@ -505,6 +505,9 @@ fn build_rustc_job_req(
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        dtlto_enabled: false,
+        dtlto_llvm_major: 0,
     }
 }
 
@@ -588,6 +591,9 @@ fn dummy_rustc_job_req(job_id: &str) -> RunRustcJobRequest {
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        dtlto_enabled: false,
+        dtlto_llvm_major: 0,
     }
 }
 
@@ -756,6 +762,7 @@ async fn b3b_e2e_live_rmeta_pipelining_streams_before_job_completion_and_dedups_
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("{case_name}: expected Completed, got {other:?}"),
         };
@@ -1055,6 +1062,7 @@ async fn b3b_e2e_bitcode_shard0_emits_cgus_runs_standalone_guest_bitcode_and_rep
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed for bitcode Shard 0 rlib, got {other:?}"),
     };
@@ -1167,6 +1175,7 @@ fn main() {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed for downstream binary, got {other:?}"),
     };
@@ -1447,6 +1456,8 @@ async fn b3b_e2e_live_slot_reclamation_and_link_boost_bridge_updates_host_slot_b
                         error_or_fallback_reason: String::new(),
                         missing_native_libs: Vec::new(),
                         duration_ms: 5,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     })),
                 },
             )
@@ -1604,6 +1615,7 @@ async fn b3b_e2e_live_slot_reclamation_and_link_boost_bridge_updates_host_slot_b
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("expected Completed for ClientVirtualSysroot link, got {other:?}"),
         };
@@ -2044,6 +2056,8 @@ async fn b3b_e2e_adversarial_malicious_guest_b3b_violations_trigger_taint() {
                         error_or_fallback_reason: String::new(),
                         missing_native_libs: Vec::new(),
                         duration_ms: 2,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     })),
                 },
             )

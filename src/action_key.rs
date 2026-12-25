@@ -25,6 +25,75 @@ pub const CANONICAL_SRC_DIR: &str = "/__shardc__/src";
 pub const CANONICAL_WS_DIR: &str = "/__shardc__/ws";
 pub const CLIPPY_ARGS_DELIMITER: &str = "__CLIPPY_HACKERY__";
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BitcodeCodeGenSpec {
+    /// "1", "2", "3", "s", or "z"
+    pub opt_level: String,
+    /// Empty string means target default CPU.
+    pub target_cpu: String,
+    /// Empty string means target default features (comma-separated if multiple `-C target-feature`).
+    pub target_features: String,
+    /// LLVMRelocMode: 0=Default, 1=Static, 2=PIC (Linux ELF default), 3=DynamicNoPic, 4=ROPI, 5=RWPI, 6=ROPI_RWPI
+    pub reloc_model: u32,
+    /// LLVMCodeModel: 0=Default, 2=Tiny, 3=Small, 4=Kernel, 5=Medium, 6=Large
+    pub code_model: u32,
+    /// When true, run `assign-guid,embed-bitcode<thinlto>` on LLVM 23+ (falling back to
+    /// `embed-bitcode<thinlto>` on LLVM 18–22 where `assign-guid` is absent) and rewrite `.llvm.lto` -> `.llvmbc`.
+    pub embed_bitcode: bool,
+}
+
+impl Default for BitcodeCodeGenSpec {
+    fn default() -> Self {
+        Self {
+            opt_level: "2".to_string(),
+            target_cpu: String::new(),
+            target_features: String::new(),
+            reloc_model: 2, // PIC
+            code_model: 0,  // Default
+            embed_bitcode: true,
+        }
+    }
+}
+
+impl BitcodeCodeGenSpec {
+    pub fn to_proto(&self) -> crate::proto::BitcodeCodeGenSpecProto {
+        crate::proto::BitcodeCodeGenSpecProto {
+            opt_level: self.opt_level.clone(),
+            target_cpu: self.target_cpu.clone(),
+            target_features: self.target_features.clone(),
+            reloc_model: self.reloc_model,
+            code_model: self.code_model,
+            embed_bitcode: self.embed_bitcode,
+        }
+    }
+
+    pub fn try_from_proto(proto: &crate::proto::BitcodeCodeGenSpecProto) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            matches!(proto.opt_level.as_str(), "1" | "2" | "3" | "s" | "z"),
+            "invalid bitcode codegen opt_level {:?}",
+            proto.opt_level
+        );
+        anyhow::ensure!(
+            proto.reloc_model <= 6,
+            "invalid bitcode reloc_model {} (must be 0..=6)",
+            proto.reloc_model
+        );
+        anyhow::ensure!(
+            proto.code_model == 0 || (2..=6).contains(&proto.code_model),
+            "invalid bitcode code_model {} (must be 0 or 2..=6)",
+            proto.code_model
+        );
+        Ok(Self {
+            opt_level: proto.opt_level.clone(),
+            target_cpu: proto.target_cpu.clone(),
+            target_features: proto.target_features.clone(),
+            reloc_model: proto.reloc_model,
+            code_model: proto.code_model,
+            embed_bitcode: proto.embed_bitcode,
+        })
+    }
+}
+
 pub fn request_driver_kind(req: &ExecuteRequest) -> crate::proto::DriverKind {
     crate::proto::DriverKind::try_from(req.driver_kind)
         .unwrap_or(crate::proto::DriverKind::Rustc)
@@ -41,6 +110,24 @@ pub fn request_requires_rustdoc(req: &ExecuteRequest) -> bool {
 pub fn request_rustdoc_merge_mode(req: &ExecuteRequest) -> crate::proto::RustdocMergeMode {
     crate::proto::RustdocMergeMode::try_from(req.rustdoc_merge_mode)
         .unwrap_or(crate::proto::RustdocMergeMode::RustdocMergeDefault)
+}
+
+pub fn request_thinlto_mode(req: &ExecuteRequest) -> crate::proto::ThinLtoMode {
+    crate::proto::ThinLtoMode::try_from(req.thinlto_mode)
+        .unwrap_or(crate::proto::ThinLtoMode::Default)
+}
+
+pub fn request_is_transparent_dtlto(req: &ExecuteRequest) -> bool {
+    request_thinlto_mode(req) == crate::proto::ThinLtoMode::TransparentDtlto
+}
+
+pub fn request_is_scoped_rlib_dtlto(req: &ExecuteRequest) -> bool {
+    request_thinlto_mode(req) == crate::proto::ThinLtoMode::ScopedRlibDtlto
+}
+
+pub fn request_requires_dtlto_leader(req: &ExecuteRequest) -> bool {
+    req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32
+        && (request_is_transparent_dtlto(req) || request_is_scoped_rlib_dtlto(req))
 }
 
 fn parse_rustc_major_minor(rustc_release: &str) -> Option<(u32, u32)> {
@@ -212,6 +299,78 @@ pub fn requested_real_ws_manifest_root(req: &ExecuteRequest) -> Option<&str> {
 pub fn request_requires_real_ws_manifest(req: &ExecuteRequest) -> bool {
     requested_real_ws_manifest_root(req).is_some()
         || (requested_manifest_dir_mount(req).is_some() && request_has_ws_manifest(req))
+}
+
+pub const WS_EXTRA_PREFIX: &str = "ws_extra/";
+pub const MAX_WS_EXTRA_FILES: usize = 64;
+pub const MAX_WS_EXTRA_PATH_DEPTH: usize = 16;
+pub const MAX_WS_EXTRA_PATH_LEN: usize = 4096;
+
+/// Returns `Some(rel)` (the workspace-root-relative path after `"ws_extra/"`) iff
+/// `canonical_path` is a valid `ws_extra/<rel>` staging path:
+/// - starts with `"ws_extra/"` with non-empty `rel` (`rel.len() <= MAX_WS_EXTRA_PATH_LEN`)
+/// - contains no NUL, backslash, ASCII control chars, or substring `"__shardc__"` (`!rel.contains("__shardc__")`, matching `workspace_relative_subdir`)
+/// - every `/`-separated segment is non-empty and not `.` or `..`
+/// - depth (segment count) `<= MAX_WS_EXTRA_PATH_DEPTH`
+/// - does not equal `"Cargo.toml"` or start with `"Cargo.toml/"`
+pub fn parse_valid_ws_extra_rel(canonical_path: &str) -> Option<&str> {
+    let rel = canonical_path.strip_prefix(WS_EXTRA_PREFIX)?;
+    if rel.is_empty() || rel.len() > MAX_WS_EXTRA_PATH_LEN {
+        return None;
+    }
+    if rel.contains('\0')
+        || rel.contains('\\')
+        || rel.chars().any(|c| c.is_ascii_control())
+        || rel.contains("__shardc__")
+    {
+        return None;
+    }
+    if rel == "Cargo.toml" || rel.starts_with("Cargo.toml/") {
+        return None;
+    }
+    let mut depth = 0usize;
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        depth += 1;
+        if depth > MAX_WS_EXTRA_PATH_DEPTH {
+            return None;
+        }
+    }
+    Some(rel)
+}
+
+/// Returns `true` iff `canonical_path` is a valid `ws_extra/<rel>` path.
+pub fn is_valid_ws_extra_canonical_path(canonical_path: &str) -> bool {
+    parse_valid_ws_extra_rel(canonical_path).is_some()
+}
+
+/// Returns `true` iff `extra_rel` (a validated path relative to workspace root)
+/// collides with `Cargo.toml` or with the member directory `ws_rel` (either equal to
+/// `ws_rel`, nested under `ws_rel/`, or an ancestor prefix of `ws_rel`).
+pub fn ws_extra_rel_conflicts_with_ws_rel(extra_rel: &str, ws_rel: &str) -> bool {
+    if extra_rel.is_empty()
+        || ws_rel.is_empty()
+        || extra_rel == "Cargo.toml"
+        || extra_rel.starts_with("Cargo.toml/")
+        || extra_rel == ws_rel
+    {
+        return true;
+    }
+    extra_rel
+        .strip_prefix(ws_rel)
+        .is_some_and(|rest| rest.starts_with('/'))
+        || ws_rel
+            .strip_prefix(extra_rel)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns `true` iff `req.input_manifest` contains any `"ws_extra"` or `"ws_extra/..."` entry.
+pub fn request_has_ws_extra_files(req: &ExecuteRequest) -> bool {
+    req.input_manifest
+        .iter()
+        .any(|f| f.canonical_path == "ws_extra" || f.canonical_path.starts_with(WS_EXTRA_PREFIX))
 }
 
 fn is_safe_rustdoc_filter_token(tok: &str) -> bool {
@@ -504,12 +663,17 @@ pub fn should_allow_overlapped_upload(req: &ExecuteRequest) -> bool {
 }
 
 /// Returns `true` when any `deps/` manifest input is a host-loaded dynamic library
-/// (`.so` or `.dylib`, e.g. a proc-macro), requiring `worker.host_triple == req.host_triple`.
+/// (`.so`, `.dylib`, or `.dll`, e.g. a proc-macro), requiring `worker.host_triple == req.host_triple`.
 pub fn request_requires_host_abi(req: &ExecuteRequest) -> bool {
     req.input_manifest.iter().any(|f| {
         f.kind == crate::proto::InputKind::Regular as i32
             && f.canonical_path.starts_with("deps/")
-            && (f.canonical_path.ends_with(".so") || f.canonical_path.ends_with(".dylib"))
+            && (f.canonical_path.ends_with(".so")
+                || f.canonical_path.ends_with(".dylib")
+                || std::path::Path::new(&f.canonical_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll")))
     })
 }
 
@@ -602,6 +766,11 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
         write_str(&mut h, &req.real_ws_manifest_root);
     }
 
+    if req.thinlto_mode != crate::proto::ThinLtoMode::Default as i32 {
+        write_str(&mut h, "thinlto-mode");
+        write_i32(&mut h, req.thinlto_mode);
+    }
+
     h.finalize().to_hex().to_string()
 }
 
@@ -622,6 +791,11 @@ pub fn compute_remote_c_action_key(
     write_str(&mut h, &worker_clang.version_banner);
     write_str(&mut h, &req.target_triple);
     write_str(&mut h, &req.deployment_target);
+    if !req.msvc_compat_version.is_empty() {
+        h.update(b"msvc_compat_version\0");
+        h.update(req.msvc_compat_version.as_bytes());
+        h.update(b"\0");
+    }
     write_str(&mut h, &req.language);
     write_u64(&mut h, req.compile_flags.len() as u64);
     for flag in &req.compile_flags {
@@ -780,7 +954,14 @@ fn scan_codegen_flags_until_dashdash(args: &[String], mut on_item: impl FnMut(Sc
             continue;
         }
         on_item(ScannedArg::Flag(arg));
-        i += 1;
+        if is_non_codegen_two_arg_flag(arg)
+            && let Some(next) = args.get(i + 1)
+            && next != "--"
+        {
+            i += 2;
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -817,13 +998,134 @@ pub fn args_request_packed_split_debuginfo(args: &[String]) -> bool {
     packed
 }
 
+/// Returns `true` when `args` (stopping at `"--"`) set `-C`/`--codegen` `split-debuginfo=unpacked`
+/// (or `split_debuginfo=unpacked`, last flag wins, case-insensitive).
+pub fn args_request_unpacked_split_debuginfo(args: &[String]) -> bool {
+    let mut unpacked = false;
+    scan_codegen_flags_until_dashdash(args, |item| {
+        if let ScannedArg::Codegen("split-debuginfo", opt_val) = item {
+            unpacked = opt_val.is_some_and(|v| v.eq_ignore_ascii_case("unpacked"));
+        }
+    });
+    unpacked
+}
+
+/// Extracts the last `--remap-path-prefix` target for `/__shardc__/emit=<target>` (stopping at
+/// `"--"`), skipping values of `-C`/`--codegen` and `is_non_codegen_two_arg_flag` (guarding
+/// `next != "--"`) so flag values cannot spoof `--remap-path-prefix`.
+/// Handles both two-token `["--remap-path-prefix", "/__shardc__/emit=<target>"]` and single-token
+/// `"--remap-path-prefix=/__shardc__/emit=<target>"`. Last matching `/__shardc__/emit=` wins; an
+/// empty target resets the result to `None`.
+pub fn extract_emit_dir_remap_target(args: &[String]) -> Option<String> {
+    let prefix = format!("{}/emit=", crate::proto::CANONICAL_PREFIX);
+    let mut out: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--remap-path-prefix" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                if let Some(target) = val.strip_prefix(&prefix) {
+                    out = (!target.is_empty()).then(|| target.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--remap-path-prefix=") {
+            if let Some(target) = val.strip_prefix(&prefix) {
+                out = (!target.is_empty()).then(|| target.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if (arg == "-C" || arg == "--codegen" || is_non_codegen_two_arg_flag(arg))
+            && args.get(i + 1).is_some_and(|next| next != "--")
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extracts the sanitized per-binary `.dwo` scope directory `<crate_name><extra_filename>` from
+/// `args` (stopping at `"--"`):
+/// - Reads last `--crate-name <v>` / `--crate-name=<v>` using the same two-arg skip loop
+///   (defaults to `"crate"` if absent).
+/// - Reads last `-C`/`--codegen` `extra-filename` (with `_` normalized to `-` by
+///   `scan_codegen_flags_until_dashdash`; `opt_val.unwrap_or("")`, defaults to `""`).
+/// - Returns `None` if the combined `<crate_name><extra_filename>` is empty, equals `"."` or
+///   `".."`, exceeds 255 bytes, or contains `/`, `\`, NUL, ASCII control characters, or
+///   whitespace.
+pub fn extract_dtlto_dwo_scope_dir(args: &[String]) -> Option<String> {
+    let mut crate_name = "crate".to_string();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--crate-name" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                crate_name = val.clone();
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-name=") {
+            crate_name = val.to_string();
+            i += 1;
+            continue;
+        }
+        if (arg == "-C" || arg == "--codegen" || is_non_codegen_two_arg_flag(arg))
+            && args.get(i + 1).is_some_and(|next| next != "--")
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut extra_filename = String::new();
+    scan_codegen_flags_until_dashdash(args, |item| {
+        if let ScannedArg::Codegen("extra-filename", opt_val) = item {
+            extra_filename = opt_val.unwrap_or("").to_string();
+        }
+    });
+
+    let scope = format!("{crate_name}{extra_filename}");
+    if scope.is_empty()
+        || scope == "."
+        || scope == ".."
+        || scope.len() > 255
+        || scope.chars().any(|c| {
+            c == '/' || c == '\\' || c == '\0' || c.is_ascii_control() || c.is_whitespace()
+        })
+    {
+        return None;
+    }
+    Some(scope)
+}
+
 /// Returns `true` when `req` is a Darwin `ClientVirtualSysroot` link invocation requesting
 /// packed split-debuginfo WITH debuginfo enabled (`args_request_packed_split_debuginfo` &&
 /// `args_enable_debuginfo`), requiring a Linux worker with `dsymutil` installed
 /// (`supports_darwin_dsymutil == true`).
 pub fn request_requires_darwin_dsymutil(req: &ExecuteRequest) -> bool {
     req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32
-        && crate::worker::toolchain::is_darwin_target(&req.target_triple)
+        && crate::toolchain::is_darwin_target(&req.target_triple)
         && args_request_packed_split_debuginfo(&req.normalized_args)
         && args_enable_debuginfo(&req.normalized_args)
 }
@@ -841,12 +1143,340 @@ fn is_off_value(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "n")
 }
 
+/// Returns `true` when `args` enables Rust/LLVM LTO (`-C lto`, `-C lto=thin`,
+/// `-C lto=yes`, `-C lto=fat`, `-C lto=true`, `-C lto=y`) or `-C linker-plugin-lto`
+/// (honoring last-flag-wins semantics, stopping at `--`).
+pub fn args_have_lto_enabled(args: &[String]) -> bool {
+    let mut lto_enabled = false;
+    let mut linker_plugin_lto = false;
+    scan_codegen_flags_until_dashdash(args, |item| match item {
+        ScannedArg::Codegen("lto", v) => {
+            lto_enabled = v.is_none_or(|s| !is_off_value(s));
+        }
+        ScannedArg::Codegen("linker-plugin-lto", v) => {
+            linker_plugin_lto = v.is_none_or(|s| !is_off_value(s));
+        }
+        _ => {}
+    });
+    lto_enabled || linker_plugin_lto
+}
+
+/// Returns `true` when normalized rustc args enable `-C linker-plugin-lto`
+/// (bare, `yes`, `true`, `y`, `on`, or any non-off value), using last-flag-wins
+/// semantics and stopping at `--`.
+pub fn args_have_linker_plugin_lto(args: &[String]) -> bool {
+    let mut enabled = false;
+    scan_codegen_flags_until_dashdash(args, |flag| {
+        if let ScannedArg::Codegen("linker-plugin-lto", v) = flag {
+            enabled = v.is_none_or(|val| !is_off_value(val));
+        }
+    });
+    enabled
+}
+
+/// Determines `extract_embedded_llvmbc` for proactively pre-unpacking a compiled `.rlib`
+/// from the crate's normalized `rustc` args (stopping at `"--"`, last-flag-wins):
+/// - `Some(false)` when `-C linker-plugin-lto` is enabled (raw LLVM bitcode members),
+/// - `None` when `-C embed-bitcode=no|off|false|n` is set without `-C linker-plugin-lto`,
+/// - `Some(true)` otherwise (standard embedded `.llvmbc` inside ELF `.o` members).
+pub fn args_rlib_extract_embedded_llvmbc(args: &[String]) -> Option<bool> {
+    let mut linker_plugin_lto = false;
+    let mut embed_bitcode = true;
+    scan_codegen_flags_until_dashdash(args, |item| match item {
+        ScannedArg::Codegen("linker-plugin-lto", v) => {
+            linker_plugin_lto = v.is_none_or(|val| !is_off_value(val));
+        }
+        ScannedArg::Codegen("embed-bitcode", v) => {
+            embed_bitcode = v.is_none_or(|val| !is_off_value(val));
+        }
+        _ => {}
+    });
+    if linker_plugin_lto {
+        Some(false)
+    } else if embed_bitcode {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when the execute request is a `ClientVirtualSysroot` link
+/// with `-C linker-plugin-lto` enabled, requiring toolchain-bundled `rust-lld`.
+pub fn request_requires_bundled_rust_lld(req: &ExecuteRequest) -> bool {
+    req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32
+        && args_have_linker_plugin_lto(&req.normalized_args)
+}
+
+pub(crate) fn is_non_codegen_two_arg_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-L" | "-l"
+            | "-A"
+            | "--allow"
+            | "-W"
+            | "--warn"
+            | "-D"
+            | "--deny"
+            | "-F"
+            | "--forbid"
+            | "--force-warn"
+            | "--cfg"
+            | "--check-cfg"
+            | "--crate-name"
+            | "--crate-type"
+            | "--out-dir"
+            | "--emit"
+            | "--extern"
+            | "--remap-path-prefix"
+            | "--remap-path-scope"
+            | "--edition"
+            | "--error-format"
+            | "--json"
+            | "--color"
+            | "--diagnostic-width"
+            | "--cap-lints"
+            | "--target"
+            | "-o"
+            | "--sysroot"
+            | "--print"
+            | "--explain"
+            | "-Z"
+    )
+}
+
+/// Returns `true` when normalized rustc args (before `--`) have an effective
+/// `-C lto=thin` setting (last-flag-wins), without `-C linker-plugin-lto`,
+/// without `-C instrument-coverage`, and without `-Z codegen-backend=cranelift`.
+/// Non-`-C` two-argument flag values (e.g. `--cfg -Clto=thin`) are skipped so
+/// flag values never spoof codegen options.
+pub fn args_have_effective_thin_lto_only(args: &[String]) -> bool {
+    let mut effective_lto: Option<&str> = None;
+    let mut linker_plugin_lto = false;
+    let mut instrument_coverage = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        let (codegen_val, step) = if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                (val.as_str(), 2usize)
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--codegen=") {
+            (val, 1usize)
+        } else if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            (val, 1usize)
+        } else if is_non_codegen_two_arg_flag(arg) {
+            if let Some(next) = args.get(i + 1)
+                && next != "--"
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let (raw_key, opt_val) = match codegen_val.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (codegen_val, None),
+        };
+        match raw_key.replace('_', "-").as_str() {
+            "lto" => {
+                effective_lto = Some(opt_val.unwrap_or("yes"));
+            }
+            "linker-plugin-lto" => {
+                linker_plugin_lto = opt_val.is_none_or(|v| !is_off_value(v));
+            }
+            "instrument-coverage" => {
+                instrument_coverage = opt_val.is_none_or(|v| !is_off_value(v));
+            }
+            _ => {}
+        }
+        i += step;
+    }
+
+    effective_lto == Some("thin")
+        && !linker_plugin_lto
+        && !instrument_coverage
+        && parse_effective_codegen_backend(args).effective != CodegenBackend::Cranelift
+}
+
+/// Returns `true` iff `args` effectively disable embedded `.rmeta` inside `.rlib` via
+/// `-Z embed-metadata=no` (or `=false`/`=off`/`=n`, last-flag-wins, stopping at `--`).
+///
+/// Used when validating or classifying `-Z embed-metadata` flags; `.rmeta` pipelining
+/// supports both embedded and `-Z embed-metadata=no` crates by preserving matching
+/// `--remap-path-prefix` flags on local fallback so SVH matches.
+pub fn args_disable_embed_metadata(args: &[String]) -> bool {
+    let mut disabled = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        let (z_val, step) = if arg == "-Z" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                (val.as_str(), 2usize)
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("-Z")
+            && !val.is_empty()
+        {
+            (val, 1usize)
+        } else if matches!(arg, "-C" | "--codegen") || is_non_codegen_two_arg_flag(arg) {
+            if let Some(next) = args.get(i + 1)
+                && next != "--"
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let (raw_key, opt_val) = match z_val.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (z_val, None),
+        };
+        if raw_key.replace('_', "-") == "embed-metadata" {
+            disabled = opt_val.is_some_and(is_off_value);
+        }
+        i += step;
+    }
+    disabled
+}
+
+/// Returns `true` when normalized rustc args (before `--`) represent a compiled
+/// `bin` or `--test` target (mirroring `client/classify.rs` crate-type and emit rules).
+pub fn args_are_compiled_bin_or_test(args: &[String]) -> bool {
+    let mut is_test = false;
+    let mut crate_types: Vec<&str> = Vec::new();
+    let mut emit_kinds: Vec<&str> = Vec::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--test" {
+            is_test = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-type" {
+            let Some(val) = args.get(i + 1) else {
+                return false;
+            };
+            if val == "--" || val.is_empty() {
+                return false;
+            }
+            for ct in val.split(',') {
+                if ct.is_empty() {
+                    return false;
+                }
+                crate_types.push(ct);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-type=") {
+            if val.is_empty() {
+                return false;
+            }
+            for ct in val.split(',') {
+                if ct.is_empty() {
+                    return false;
+                }
+                crate_types.push(ct);
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--emit" {
+            let Some(val) = args.get(i + 1) else {
+                return false;
+            };
+            if val == "--" || val.is_empty() {
+                return false;
+            }
+            for item in val.split(',') {
+                let kind = item.split_once('=').map_or(item, |(k, _)| k);
+                if kind.is_empty() {
+                    return false;
+                }
+                emit_kinds.push(kind);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--emit=") {
+            if val.is_empty() {
+                return false;
+            }
+            for item in val.split(',') {
+                let kind = item.split_once('=').map_or(item, |(k, _)| k);
+                if kind.is_empty() {
+                    return false;
+                }
+                emit_kinds.push(kind);
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" || is_non_codegen_two_arg_flag(arg) {
+            if let Some(next) = args.get(i + 1)
+                && next != "--"
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    let emit_ok = emit_kinds.is_empty()
+        || (emit_kinds
+            .iter()
+            .all(|k| matches!(*k, "dep-info" | "metadata" | "link"))
+            && emit_kinds.iter().any(|k| *k == "link"));
+    let crate_type_ok = (is_test && crate_types.iter().all(|ct| *ct == "bin"))
+        || (!is_test
+            && (crate_types.is_empty()
+                || (crate_types.len() == 1 && crate_types[0] == "bin")));
+    emit_ok && crate_type_ok
+}
+
 /// Returns `true` when normalized rustc args enable LTO, `linker-plugin-lto`, or
 /// an optimizing level (`-O` / `opt-level=2|3|s|z`) combined with `codegen-units=1`
 /// (using last-flag-wins semantics via `scan_codegen_flags_until_dashdash`).
 pub fn args_indicate_high_memory_compile(args: &[String]) -> bool {
-    let mut lto_enabled = false;
-    let mut linker_plugin_lto = false;
+    if args_have_lto_enabled(args) {
+        return true;
+    }
     let mut codegen_units: Option<u32> = None;
     let mut high_opt_level = false;
     scan_codegen_flags_until_dashdash(args, |item| match item {
@@ -856,18 +1486,12 @@ pub fn args_indicate_high_memory_compile(args: &[String]) -> bool {
         ScannedArg::Codegen("opt-level", Some(v)) => {
             high_opt_level = matches!(v, "2" | "3" | "s" | "z");
         }
-        ScannedArg::Codegen("lto", v) => {
-            lto_enabled = v.is_none_or(|s| !is_off_value(s));
-        }
-        ScannedArg::Codegen("linker-plugin-lto", v) => {
-            linker_plugin_lto = v.is_none_or(|s| !is_off_value(s));
-        }
         ScannedArg::Codegen("codegen-units", v) => {
             codegen_units = v.and_then(|s| s.parse::<u32>().ok());
         }
         _ => {}
     });
-    lto_enabled || linker_plugin_lto || (codegen_units == Some(1) && high_opt_level)
+    codegen_units == Some(1) && high_opt_level
 }
 
 pub fn request_indicates_high_memory_compile(req: &ExecuteRequest) -> bool {
@@ -1065,14 +1689,14 @@ pub const BITCODE_SHARDED_DOMAIN: &str = "shardc-action-key-v2-bitcode-sharded";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitcodeShardingAnalysis {
     pub eligible: bool,
-    pub codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec,
+    pub codegen_spec: BitcodeCodeGenSpec,
     pub explicit_codegen_units: Option<u32>,
 }
 
 pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis {
     let ineligible = || BitcodeShardingAnalysis {
         eligible: false,
-        codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec::default(),
+        codegen_spec: BitcodeCodeGenSpec::default(),
         explicit_codegen_units: None,
     };
 
@@ -1081,7 +1705,9 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
     if req.driver_kind != crate::proto::DriverKind::Rustc as i32
         || !req.allow_cgu_sharding
         || !link_mode_ok
-        || !(req.target_triple.contains("-linux-") || req.target_triple == "aarch64-apple-darwin")
+        || !(req.target_triple.contains("-linux-")
+            || req.target_triple == "aarch64-apple-darwin"
+            || req.target_triple == "x86_64-pc-windows-msvc")
         || req.rustc_commit_hash.is_empty()
         || req.rustc_commit_hash == "unknown"
         || req.llvm_version.is_empty()
@@ -1294,12 +1920,15 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
             }));
     let codegen_units_ok = !matches!(explicit_codegen_units, Some(0 | 1));
     let lto_ok = explicit_lto.as_deref().is_none_or(is_off_value);
-    let is_darwin = crate::worker::toolchain::is_darwin_target(&req.target_triple);
+    let is_darwin = crate::toolchain::is_darwin_target(&req.target_triple);
+    let is_windows_msvc = crate::toolchain::is_windows_msvc_target(&req.target_triple);
     let split_debuginfo_ok = if is_darwin {
         !matches!(split_debuginfo.as_deref(), Some("unpacked" | "packed"))
             && !(is_client_virtual_sysroot
                 && args_enable_debuginfo(&req.normalized_args)
                 && split_debuginfo.as_deref() != Some("off"))
+    } else if is_windows_msvc {
+        matches!(split_debuginfo.as_deref(), None | Some("off" | "packed"))
     } else {
         !matches!(split_debuginfo.as_deref(), Some("unpacked" | "packed"))
     };
@@ -1307,6 +1936,12 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
     let (Ok(target_cpu), Ok(reloc_model), Ok(code_model)) = (target_cpu, reloc_model, code_model)
     else {
         return ineligible();
+    };
+
+    let effective_embed_bitcode = if is_client_virtual_sysroot {
+        false
+    } else {
+        embed_bitcode
     };
 
     if !opt_level_ok
@@ -1319,23 +1954,20 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
         || !split_debuginfo_ok
         || !codegen_units_ok
         || !lto_ok
+        || (is_windows_msvc && effective_embed_bitcode)
     {
         return ineligible();
     }
 
     BitcodeShardingAnalysis {
         eligible: true,
-        codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec {
+        codegen_spec: BitcodeCodeGenSpec {
             opt_level,
             target_cpu,
             target_features: target_feature_parts.join(","),
             reloc_model,
             code_model,
-            embed_bitcode: if is_client_virtual_sysroot {
-                false
-            } else {
-                embed_bitcode
-            },
+            embed_bitcode: effective_embed_bitcode,
         },
         explicit_codegen_units,
     }
@@ -1427,6 +2059,8 @@ mod tests {
             driver_kind: crate::proto::DriverKind::Rustc as i32,
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
+            delta_base_digest: String::new(),
         }
     }
 
@@ -2869,12 +3503,14 @@ mod tests {
             session_id: "sess-a".to_string(),
             local_idle_slots: 4,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
         let clang_19 = crate::proto::ClangToolchainInfo {
             clang_version: "19.1.7".to_string(),
             version_banner: "Debian clang version 19.1.7".to_string(),
             supported_targets: vec!["aarch64-apple-darwin".to_string()],
             supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
         };
         let key_19 = compute_remote_c_action_key(&req, &clang_19);
 
@@ -2924,6 +3560,7 @@ mod tests {
             target_triple: req.target_triple.clone(),
             default_defines_digest: "b".repeat(64),
             supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
         };
         let local_args = vec![
             "-O2".to_string(),
@@ -2942,6 +3579,67 @@ mod tests {
             pp_bytes,
         );
         assert_ne!(key_19, local_key);
+    }
+
+    #[test]
+    fn remote_c_action_key_changes_with_msvc_compat_version_and_preserves_unix_key() {
+        let pp_bytes = b"int msvc_fn(void) { return 7; }\n";
+        let pp_digest = blake3::hash(pp_bytes).to_hex().to_string();
+        let clang = crate::proto::ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "Debian clang version 19.1.7".to_string(),
+            supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
+        };
+
+        // 1. Existing Unix key with empty msvc_compat_version matches the exact pre-W3a layout.
+        let unix_req = crate::proto::ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: pp_digest.clone(),
+            preprocessed_size_bytes: pp_bytes.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "m.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        let mut expected_unix = blake3::Hasher::new();
+        write_str(&mut expected_unix, REMOTE_C_CACHE_KEY_DOMAIN);
+        write_u32(&mut expected_unix, unix_req.protocol_version);
+        write_str(&mut expected_unix, &clang.clang_version);
+        write_str(&mut expected_unix, &clang.version_banner);
+        write_str(&mut expected_unix, &unix_req.target_triple);
+        write_str(&mut expected_unix, &unix_req.deployment_target);
+        write_str(&mut expected_unix, &unix_req.language);
+        write_u64(&mut expected_unix, 1);
+        write_str(&mut expected_unix, "-O2");
+        write_str(&mut expected_unix, &unix_req.preprocessed_digest);
+        assert_eq!(
+            compute_remote_c_action_key(&unix_req, &clang),
+            expected_unix.finalize().to_hex().to_string()
+        );
+
+        // 2. MSVC keys diverge when msvc_compat_version changes.
+        let msvc_a = crate::proto::ExecuteCRequest {
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            compile_flags: vec!["/O2".to_string()],
+            output_rel_path: "m.obj".to_string(),
+            msvc_compat_version: "19.44.35207".to_string(),
+            ..unix_req.clone()
+        };
+        let mut msvc_b = msvc_a.clone();
+        msvc_b.msvc_compat_version = "19.43.34808".to_string();
+        assert_ne!(
+            compute_remote_c_action_key(&msvc_a, &clang),
+            compute_remote_c_action_key(&msvc_b, &clang)
+        );
     }
 
     #[test]
@@ -3433,6 +4131,143 @@ mod tests {
     }
 
     #[test]
+    fn args_have_lto_enabled_handles_all_lto_values_and_last_flag_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert!(!args_have_lto_enabled(&s(&[])));
+
+        for args in [
+            &["-C", "lto"][..],
+            &["-Clto"][..],
+            &["-C", "lto=thin"][..],
+            &["-Clto=fat"][..],
+            &["-C", "lto=yes"][..],
+            &["-C", "lto=true"][..],
+            &["-C", "lto=y"][..],
+        ] {
+            assert!(args_have_lto_enabled(&s(args)), "expected true for {args:?}");
+        }
+
+        for args in [
+            &["-C", "lto=off"][..],
+            &["-C", "lto=no"][..],
+            &["-C", "lto=false"][..],
+            &["-C", "lto=n"][..],
+        ] {
+            assert!(
+                !args_have_lto_enabled(&s(args)),
+                "expected false for {args:?}"
+            );
+        }
+
+        assert!(!args_have_lto_enabled(&s(&[
+            "-C", "lto=thin", "-C", "lto=off"
+        ])));
+        assert!(args_have_lto_enabled(&s(&[
+            "-C", "lto=off", "-C", "lto=thin"
+        ])));
+
+        assert!(args_have_lto_enabled(&s(&["-C", "linker-plugin-lto"])));
+        assert!(!args_have_lto_enabled(&s(&[
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            "linker-plugin-lto=no"
+        ])));
+
+        assert!(!args_have_lto_enabled(&s(&["--", "-C", "lto=thin"])));
+    }
+
+    #[test]
+    fn args_have_linker_plugin_lto_handles_bare_bool_last_flag_wins_and_dashdash() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert!(!args_have_linker_plugin_lto(&s(&[])));
+        assert!(!args_have_linker_plugin_lto(&s(&["-C", "lto=thin"])));
+
+        for args in [
+            &["-C", "linker-plugin-lto"][..],
+            &["-Clinker-plugin-lto"][..],
+            &["-Clinker-plugin-lto=yes"][..],
+            &["--codegen=linker-plugin-lto=on"][..],
+            &["-C", "linker_plugin_lto=true"][..],
+            &["-C", "linker-plugin-lto=y"][..],
+        ] {
+            assert!(
+                args_have_linker_plugin_lto(&s(args)),
+                "expected true for {args:?}"
+            );
+        }
+
+        for args in [
+            &["-C", "linker-plugin-lto=off"][..],
+            &["-C", "linker-plugin-lto=no"][..],
+            &["-C", "linker-plugin-lto=false"][..],
+            &["-C", "linker-plugin-lto=n"][..],
+        ] {
+            assert!(
+                !args_have_linker_plugin_lto(&s(args)),
+                "expected false for {args:?}"
+            );
+        }
+
+        assert!(!args_have_linker_plugin_lto(&s(&[
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            "linker-plugin-lto=off"
+        ])));
+        assert!(args_have_linker_plugin_lto(&s(&[
+            "-C",
+            "linker-plugin-lto=off",
+            "-C",
+            "linker-plugin-lto=yes"
+        ])));
+        assert!(!args_have_linker_plugin_lto(&s(&[
+            "--",
+            "-C",
+            "linker-plugin-lto"
+        ])));
+        assert!(!args_have_linker_plugin_lto(&s(&[
+            "--cfg",
+            "-Clinker-plugin-lto",
+            "-C",
+            "lto=thin"
+        ])));
+        assert!(args_have_linker_plugin_lto(&s(&[
+            "-C",
+            "linker-plugin-lto",
+            "--cfg",
+            "-Clinker-plugin-lto=off"
+        ])));
+    }
+
+    #[test]
+    fn request_requires_bundled_rust_lld_only_for_client_virtual_sysroot() {
+        let mut req = sample_request();
+        req.normalized_args = vec!["-C".to_string(), "linker-plugin-lto".to_string()];
+
+        req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        assert!(request_requires_bundled_rust_lld(&req));
+
+        for link_mode in [
+            crate::proto::LinkMode::None,
+            crate::proto::LinkMode::WorkerNativeLibc,
+            crate::proto::LinkMode::SelfContained,
+        ] {
+            req.link_mode = link_mode as i32;
+            assert!(
+                !request_requires_bundled_rust_lld(&req),
+                "expected false for link_mode={link_mode:?}"
+            );
+        }
+
+        req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        req.normalized_args = vec!["-C".to_string(), "lto=thin".to_string()];
+        assert!(!request_requires_bundled_rust_lld(&req));
+    }
+
+    #[test]
     fn args_indicate_high_memory_compile_handles_lto_opt_cgu1_and_last_flag_wins() {
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
 
@@ -3491,5 +4326,746 @@ mod tests {
             ..Default::default()
         };
         assert!(request_indicates_high_memory_compile(&req));
+    }
+
+    #[test]
+    fn request_requires_host_abi_detects_windows_dll() {
+        let mut win_req = sample_request();
+        win_req.host_triple = "x86_64-pc-windows-msvc".to_string();
+        win_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+
+        let mut linux_req = sample_request();
+        linux_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        linux_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+
+        // Lowercase and uppercase `.dll`/`.DLL` under `deps/` trigger host ABI without glibc matching.
+        for dll_path in ["deps/0/pm-123.dll", "deps/0/PM-123.DLL"] {
+            let dll_input = InputFile {
+                canonical_path: dll_path.to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: true,
+                digest: "e".repeat(64),
+                symlink_target: String::new(),
+            };
+            let mut req_win = win_req.clone();
+            req_win.input_manifest.push(dll_input.clone());
+            let mut req_linux = linux_req.clone();
+            req_linux.input_manifest.push(dll_input);
+
+            assert!(request_requires_host_abi(&req_win), "path={dll_path}");
+            assert!(!request_needs_glibc(&req_win), "path={dll_path}");
+            assert_ne!(
+                compute_action_key(&req_win),
+                compute_action_key(&req_linux),
+                "path={dll_path}"
+            );
+        }
+
+        // Non-deps `.dll` (e.g. `native/` or `src/`) must not trigger host ABI.
+        let mut native_req = win_req;
+        native_req.input_manifest.push(InputFile {
+            canonical_path: "native/0/foo.dll".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "f".repeat(64),
+            symlink_target: String::new(),
+        });
+        assert!(!request_requires_host_abi(&native_req));
+        assert!(!request_needs_glibc(&native_req));
+    }
+
+    #[test]
+    fn bitcode_sharding_windows_msvc_requires_no_embed_bitcode_and_allows_packed_split_debuginfo() {
+        let mut base = sample_request();
+        base.allow_cgu_sharding = true;
+        base.rustc_release = "1.99.1".to_string();
+        base.target_triple = "x86_64-pc-windows-msvc".to_string();
+        base.link_mode = crate::proto::LinkMode::None as i32;
+        base.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-O".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+
+        // Default embed_bitcode=true on windows-msvc must be ineligible.
+        assert!(!analyze_bitcode_sharding(&base).eligible);
+
+        // `-C embed-bitcode=no` enables COFF bitcode sharding on windows-msvc.
+        let mut no_embed = base.clone();
+        no_embed
+            .normalized_args
+            .extend(["-C".to_string(), "embed-bitcode=no".to_string()]);
+        let analysis = analyze_bitcode_sharding(&no_embed);
+        assert!(analysis.eligible);
+        assert!(!analysis.codegen_spec.embed_bitcode);
+
+        // `split-debuginfo=packed` and `split-debuginfo=off` are allowed on windows-msvc.
+        for mode in ["off", "packed"] {
+            let mut req = no_embed.clone();
+            req.normalized_args
+                .extend(["-C".to_string(), format!("split-debuginfo={mode}")]);
+            assert!(
+                analyze_bitcode_sharding(&req).eligible,
+                "expected windows-msvc split-debuginfo={mode} to be eligible"
+            );
+        }
+
+        // `split-debuginfo=unpacked` is rejected on windows-msvc.
+        let mut unpacked = no_embed.clone();
+        unpacked
+            .normalized_args
+            .extend(["-C".to_string(), "split-debuginfo=unpacked".to_string()]);
+        assert!(!analyze_bitcode_sharding(&unpacked).eligible);
+
+        // `ClientVirtualSysroot` forces effective_embed_bitcode=false on windows-msvc too.
+        let mut virtual_sysroot_bin = base.clone();
+        virtual_sysroot_bin.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        virtual_sysroot_bin.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "-O".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=packed".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        let bin_analysis = analyze_bitcode_sharding(&virtual_sysroot_bin);
+        assert!(bin_analysis.eligible);
+        assert!(!bin_analysis.codegen_spec.embed_bitcode);
+
+        // Other Windows targets (e.g. aarch64-pc-windows-msvc, x86_64-pc-windows-gnu) stay ineligible.
+        for other_target in ["aarch64-pc-windows-msvc", "x86_64-pc-windows-gnu"] {
+            let mut other = no_embed.clone();
+            other.target_triple = other_target.to_string();
+            assert!(!analyze_bitcode_sharding(&other).eligible);
+        }
+    }
+
+    #[test]
+    fn ws_extra_path_validation_conflict_and_action_key_sensitivity() {
+        assert_eq!(parse_valid_ws_extra_rel("ws_extra/README.md"), Some("README.md"));
+        assert_eq!(
+            parse_valid_ws_extra_rel("ws_extra/docs/shared/info.md"),
+            Some("docs/shared/info.md")
+        );
+        assert!(is_valid_ws_extra_canonical_path("ws_extra/README.md"));
+        assert!(is_valid_ws_extra_canonical_path("ws_extra/docs/shared/info.md"));
+
+        let depth_16 = format!("ws_extra/{}", vec!["d"; MAX_WS_EXTRA_PATH_DEPTH].join("/"));
+        assert!(is_valid_ws_extra_canonical_path(&depth_16));
+        let depth_17 = format!("ws_extra/{}", vec!["d"; MAX_WS_EXTRA_PATH_DEPTH + 1].join("/"));
+        assert!(!is_valid_ws_extra_canonical_path(&depth_17));
+
+        for bad in [
+            "ws_extra",
+            "ws_extra/",
+            "ws_extra/Cargo.toml",
+            "ws_extra/Cargo.toml/x",
+            "ws_extra/../README.md",
+            "ws_extra/./README.md",
+            "ws_extra/a//b",
+            "ws_extra/a\\b",
+            "ws_extra/__shardc__/a",
+            "ws_extra/a\0b",
+            "ws_extra/a\nb",
+            &depth_17,
+        ] {
+            assert_eq!(parse_valid_ws_extra_rel(bad), None, "bad={bad:?}");
+            assert!(!is_valid_ws_extra_canonical_path(bad), "bad={bad:?}");
+        }
+
+        // Conflict checks against ws_rel = "src/cmd"
+        for conflict in ["src/cmd", "src/cmd/foo", "src", "Cargo.toml", "Cargo.toml/x", ""] {
+            assert!(
+                ws_extra_rel_conflicts_with_ws_rel(conflict, "src/cmd"),
+                "expected conflict for {conflict:?}"
+            );
+        }
+        assert!(ws_extra_rel_conflicts_with_ws_rel("README.md", ""));
+        for ok in ["README.md", "src/other/file.txt", "src2/file.txt"] {
+            assert!(
+                !ws_extra_rel_conflicts_with_ws_rel(ok, "src/cmd"),
+                "unexpected conflict for {ok:?}"
+            );
+        }
+
+        let base = sample_request();
+        assert!(!request_has_ws_extra_files(&base));
+        let base_key = compute_action_key(&base);
+
+        let mut with_extra_a = base.clone();
+        with_extra_a.input_manifest.push(InputFile {
+            canonical_path: "ws_extra/README.md".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        });
+        assert!(request_has_ws_extra_files(&with_extra_a));
+        let key_a = compute_action_key(&with_extra_a);
+        assert_ne!(base_key, key_a);
+
+        let mut with_extra_b = base.clone();
+        with_extra_b.input_manifest.push(InputFile {
+            canonical_path: "ws_extra/README.md".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "b".repeat(64),
+            symlink_target: String::new(),
+        });
+        let key_b = compute_action_key(&with_extra_b);
+        assert_ne!(key_a, key_b);
+    }
+
+    #[test]
+    fn thinlto_mode_action_key_separation_and_effective_thin_lto_parsing() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // ActionKey separation: Default preserves byte-identical key; TransparentDtlto differs.
+        let mut req_default = sample_request();
+        req_default.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        req_default.normalized_args = s(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "--out-dir",
+            "/__shardc__/emit",
+            "-C",
+            "lto=thin",
+            "/__shardc__/src/main.rs",
+        ]);
+        let key_default = compute_action_key(&req_default);
+        assert_eq!(
+            request_thinlto_mode(&req_default),
+            crate::proto::ThinLtoMode::Default
+        );
+        assert!(!request_is_transparent_dtlto(&req_default));
+        assert!(!request_requires_dtlto_leader(&req_default));
+
+        let mut req_dtlto = req_default.clone();
+        req_dtlto.thinlto_mode = crate::proto::ThinLtoMode::TransparentDtlto as i32;
+        let key_dtlto = compute_action_key(&req_dtlto);
+        assert_ne!(key_default, key_dtlto);
+        assert_eq!(
+            request_thinlto_mode(&req_dtlto),
+            crate::proto::ThinLtoMode::TransparentDtlto
+        );
+        assert!(request_is_transparent_dtlto(&req_dtlto));
+        assert!(request_requires_dtlto_leader(&req_dtlto));
+
+        let mut req_scoped = req_default.clone();
+        req_scoped.thinlto_mode = crate::proto::ThinLtoMode::ScopedRlibDtlto as i32;
+        let key_scoped = compute_action_key(&req_scoped);
+        assert_ne!(key_default, key_scoped);
+        assert_ne!(key_dtlto, key_scoped);
+        assert_eq!(
+            request_thinlto_mode(&req_scoped),
+            crate::proto::ThinLtoMode::ScopedRlibDtlto
+        );
+        assert!(!request_is_transparent_dtlto(&req_scoped));
+        assert!(request_is_scoped_rlib_dtlto(&req_scoped));
+        assert!(request_requires_dtlto_leader(&req_scoped));
+
+        let mut req_none_link = req_dtlto.clone();
+        req_none_link.link_mode = crate::proto::LinkMode::None as i32;
+        assert!(!request_requires_dtlto_leader(&req_none_link));
+
+        // args_have_effective_thin_lto_only: last-flag-wins, spoofing, coverage, cranelift, linker-plugin-lto.
+        assert!(args_have_effective_thin_lto_only(&s(&["-C", "lto=thin"])));
+        assert!(args_have_effective_thin_lto_only(&s(&["-Clto=thin"])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "--codegen=lto=thin"
+        ])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "-C", "lto=fat", "-C", "lto=thin"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "-C", "lto=thin", "-C", "lto=off"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "-C", "lto=thin", "-C", "lto"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&["-C", "lto"])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "--cfg",
+            "-Clto=thin"
+        ])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "--cfg",
+            "-Clto=off"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "-C",
+            "instrument-coverage"
+        ])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "-C",
+            "instrument-coverage",
+            "-C",
+            "instrument-coverage=off"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "-Z",
+            "codegen-backend=cranelift"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "-C",
+            "linker-plugin-lto"
+        ])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            "linker-plugin-lto=off"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "--",
+            "-C",
+            "lto=thin"
+        ])));
+        assert!(!args_have_linker_plugin_lto(&s(&[
+            "--cfg",
+            "-Clinker-plugin-lto",
+            "-C",
+            "lto=thin"
+        ])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "--cfg",
+            "-Clinker-plugin-lto",
+            "-C",
+            "lto=thin"
+        ])));
+
+        // args_are_compiled_bin_or_test: bin / --test / emit / crate-type / flag-spoof checks.
+        assert!(args_are_compiled_bin_or_test(&s(&[
+            "--crate-name",
+            "app",
+            "/__shardc__/src/main.rs"
+        ])));
+        assert!(args_are_compiled_bin_or_test(&s(&[
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link,metadata"
+        ])));
+        assert!(args_are_compiled_bin_or_test(&s(&[
+            "--test",
+            "--emit=link=/tmp/testbin"
+        ])));
+        assert!(args_are_compiled_bin_or_test(&s(&[
+            "--test",
+            "--crate-type=bin"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type",
+            "lib"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=rlib"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=cdylib"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=proc-macro"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin,rlib"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin",
+            "--emit=obj"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin",
+            "--emit=metadata"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin",
+            "--emit=llvm-bc"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin",
+            "--emit=link,obj"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin",
+            "--emit=dep-info"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=lib",
+            "--cfg",
+            "--test"
+        ])));
+    }
+
+    #[test]
+    fn args_disable_embed_metadata_handles_forms_and_last_flag_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(!args_disable_embed_metadata(&s(&["--crate-type=lib", "src/lib.rs"])));
+        assert!(args_disable_embed_metadata(&s(&["-Z", "embed-metadata=no", "src/lib.rs"])));
+        assert!(args_disable_embed_metadata(&s(&["-Zembed_metadata=false", "src/lib.rs"])));
+        assert!(!args_disable_embed_metadata(&s(&[
+            "-Z",
+            "embed-metadata=no",
+            "-Z",
+            "embed-metadata=yes",
+            "src/lib.rs"
+        ])));
+        assert!(!args_disable_embed_metadata(&s(&[
+            "-Z",
+            "embed-metadata=no",
+            "-Zembed-metadata",
+            "src/lib.rs"
+        ])));
+        assert!(!args_disable_embed_metadata(&s(&[
+            "--cfg",
+            "-Zembed-metadata=no",
+            "src/lib.rs"
+        ])));
+        assert!(!args_disable_embed_metadata(&s(&[
+            "src/lib.rs",
+            "--",
+            "-Z",
+            "embed-metadata=no"
+        ])));
+    }
+
+    #[test]
+    fn compute_action_key_ignores_delta_base_digest() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // 1. compute_action_key on a linked binary request ignores delta_base_digest.
+        let mut req_bin = sample_request();
+        req_bin.normalized_args = s(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "/__shardc__/src/main.rs",
+        ]);
+        let k_empty = compute_action_key(&req_bin);
+        let mut req_bin_with_base = req_bin.clone();
+        req_bin_with_base.delta_base_digest = "b".repeat(64);
+        assert_eq!(k_empty, compute_action_key(&req_bin_with_base));
+
+        // 2. compute_sharded_action_key on an eligible nightly rlib ignores delta_base_digest.
+        let mut req_cgu = sample_request();
+        req_cgu.rustc_release = "1.101.0-nightly".to_string();
+        req_cgu.allow_cgu_sharding = true;
+        req_cgu.normalized_args = s(&["--crate-type", "rlib", "-O", "/__shardc__/src/lib.rs"]);
+        let k_cgu = compute_sharded_action_key(&req_cgu).expect("cgu sharding eligible");
+        let mut req_cgu_with_base = req_cgu.clone();
+        req_cgu_with_base.delta_base_digest = "c".repeat(64);
+        assert_eq!(
+            Some(k_cgu),
+            compute_sharded_action_key(&req_cgu_with_base)
+        );
+
+        // 3. compute_bitcode_sharded_action_key on an eligible thin-target bin ignores delta_base_digest.
+        let mut req_bc = sample_request();
+        req_bc.rustc_release = "1.101.0-nightly".to_string();
+        req_bc.allow_cgu_sharding = true;
+        req_bc.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        req_bc.normalized_args = s(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=2",
+            "/__shardc__/src/main.rs",
+        ]);
+        let k_bc = compute_bitcode_sharded_action_key(&req_bc).expect("bitcode sharding eligible");
+        let mut req_bc_with_base = req_bc.clone();
+        req_bc_with_base.delta_base_digest = "d".repeat(64);
+        assert_eq!(
+            Some(k_bc),
+            compute_bitcode_sharded_action_key(&req_bc_with_base)
+        );
+    }
+
+    #[test]
+    fn args_rlib_extract_embedded_llvmbc_handles_all_spellings_and_last_flag_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // Default (no flags): standard embedded `.llvmbc` in ELF `.o` members.
+        assert_eq!(args_rlib_extract_embedded_llvmbc(&s(&["src/lib.rs"])), Some(true));
+
+        // `-C linker-plugin-lto` / `--codegen linker_plugin_lto=yes` -> raw bitcode members.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-C", "linker-plugin-lto", "src/lib.rs"])),
+            Some(false)
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "--codegen",
+                "linker_plugin_lto=yes",
+                "src/lib.rs"
+            ])),
+            Some(false)
+        );
+        // Even with `-C embed-bitcode=no`, `-C linker-plugin-lto` produces raw bitcode members.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "embed-bitcode=no",
+                "-Clinker-plugin-lto",
+                "src/lib.rs"
+            ])),
+            Some(false)
+        );
+
+        // `-C embed-bitcode=no|off|false|n` without linker-plugin-lto -> None.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-C", "embed-bitcode=no", "src/lib.rs"])),
+            None
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["--codegen=embed_bitcode=off", "src/lib.rs"])),
+            None
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-Cembed-bitcode=FALSE", "src/lib.rs"])),
+            None
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-Cembed_bitcode=n", "src/lib.rs"])),
+            None
+        );
+
+        // Two-arg non-codegen flag (`--cfg`) must not swallow next arg as codegen, or rather
+        // `--cfg -Cembed-bitcode=no` treats `-Cembed-bitcode=no` as `--cfg`'s value? Wait:
+        // scan_codegen_flags_until_dashdash calls on_item(Flag("--cfg")) then skips i+2,
+        // so `-Cembed-bitcode=no` after `--cfg` is ignored as cfg value.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "--cfg",
+                "-Cembed-bitcode=no",
+                "src/lib.rs"
+            ])),
+            Some(true)
+        );
+
+        // `--` stops codegen flag scanning.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "src/lib.rs",
+                "--",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "linker-plugin-lto"
+            ])),
+            Some(true)
+        );
+
+        // Last-flag-wins overrides.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "embed_bitcode=yes",
+                "src/lib.rs"
+            ])),
+            Some(true)
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "linker-plugin-lto=no",
+                "src/lib.rs"
+            ])),
+            Some(true)
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "linker-plugin-lto=off",
+                "src/lib.rs"
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn args_request_unpacked_split_debuginfo_handles_spellings_and_last_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert!(!args_request_unpacked_split_debuginfo(&s(&["src/lib.rs"])));
+        assert!(args_request_unpacked_split_debuginfo(&s(&[
+            "-C",
+            "split-debuginfo=unpacked",
+            "src/lib.rs"
+        ])));
+        assert!(args_request_unpacked_split_debuginfo(&s(&[
+            "--codegen=split_debuginfo=UNPACKED",
+            "src/lib.rs"
+        ])));
+        assert!(args_request_unpacked_split_debuginfo(&s(&[
+            "-Csplit-debuginfo=off",
+            "-C",
+            "split-debuginfo=unpacked",
+            "src/lib.rs"
+        ])));
+        assert!(!args_request_unpacked_split_debuginfo(&s(&[
+            "-C",
+            "split-debuginfo=unpacked",
+            "-C",
+            "split-debuginfo=off",
+            "src/lib.rs"
+        ])));
+        assert!(!args_request_unpacked_split_debuginfo(&s(&[
+            "src/lib.rs",
+            "--",
+            "-C",
+            "split-debuginfo=unpacked"
+        ])));
+    }
+
+    #[test]
+    fn extract_emit_dir_remap_target_handles_forms_spoofing_and_reset() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix",
+                "/__shardc__/emit=/ws/target/release/deps",
+                "src/main.rs"
+            ])),
+            Some("/ws/target/release/deps".to_string())
+        );
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix=/__shardc__/emit=/first",
+                "--remap-path-prefix",
+                "/__shardc__/emit=/second",
+                "src/main.rs"
+            ])),
+            Some("/second".to_string())
+        );
+        // Empty target resets result to None.
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix=/__shardc__/emit=/first",
+                "--remap-path-prefix=/__shardc__/emit=",
+                "src/main.rs"
+            ])),
+            None
+        );
+        // Spoofed inside `--cfg` value is ignored; unrelated remaps are ignored.
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--cfg",
+                "--remap-path-prefix=/__shardc__/emit=/evil",
+                "--remap-path-prefix=/__shardc__/src=/ws",
+                "src/main.rs"
+            ])),
+            None
+        );
+        // Stops at `--`, including `["--remap-path-prefix", "--", ...]`.
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix",
+                "--",
+                "/__shardc__/emit=/after"
+            ])),
+            None
+        );
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "src/main.rs",
+                "--",
+                "--remap-path-prefix=/__shardc__/emit=/after"
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_dtlto_dwo_scope_dir_validates_and_combines_crate_and_extra() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&[
+                "--crate-name",
+                "my_bin",
+                "-C",
+                "extra-filename=-abc123",
+                "src/main.rs"
+            ])),
+            Some("my_bin-abc123".to_string())
+        );
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=app", "src/main.rs"])),
+            Some("app".to_string())
+        );
+        // Defaults to "crate" if `--crate-name` is absent.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["-Cextra_filename=-123", "src/main.rs"])),
+            Some("crate-123".to_string())
+        );
+        // Bare `-C extra-filename` resets extra-filename to empty.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&[
+                "--crate-name",
+                "app",
+                "-C",
+                "extra-filename=-abc",
+                "-C",
+                "extra-filename",
+                "src/main.rs"
+            ])),
+            Some("app".to_string())
+        );
+        // Spoofed `--cfg --crate-name=evil` is ignored.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&[
+                "--cfg",
+                "--crate-name=evil",
+                "--crate-name",
+                "good",
+                "src/main.rs"
+            ])),
+            Some("good".to_string())
+        );
+        // Rejects unsafe scope names: `/`, `..`, whitespace, > 255 bytes.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=bad/name"])),
+            None
+        );
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=.."])),
+            None
+        );
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=has space"])),
+            None
+        );
+        let long_name = "a".repeat(256);
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&[format!("--crate-name={long_name}")]),
+            None
+        );
     }
 }

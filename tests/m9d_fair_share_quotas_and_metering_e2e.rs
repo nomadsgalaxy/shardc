@@ -61,6 +61,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "XDG_CONFIG_HOME",
     "SHARDC_DISABLE",
     "SHARDC_NO_CACHE",
+    "SHARDC_SPLIT_DEBUGINFO",
     "SHARDC_CONFIG",
     "SHARDC_WRAPPER_MODE",
     "SHARDC_COLOCATED_WORKER",
@@ -628,6 +629,7 @@ impl ClientTestEnv {
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
             .env("SHARDC_THIN_TARGET", "1")
+            .env("SHARDC_SPLIT_DEBUGINFO", "off")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -739,8 +741,11 @@ fn sample_toolchain(commit_hash: &str) -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -787,6 +792,8 @@ fn make_mock_exec_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -963,6 +970,9 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             }),
             inline_outputs: Vec::new(),
             duration_ms,
+            dtlto_telemetry: None,
+            dtlto_fallback: false,
+            binary_delta: None,
         })),
     }
 }
@@ -1498,6 +1508,9 @@ async fn m9d_e2e_soft_private_cas_lru_eviction_never_fails_builds_and_preserves_
             }),
             inline_outputs: Vec::new(),
             duration_ms: 15,
+            dtlto_telemetry: None,
+            dtlto_fallback: false,
+            binary_delta: None,
         })),
     })
     .await

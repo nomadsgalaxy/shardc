@@ -23,6 +23,7 @@ pub struct CgroupResourcePolicy {
     pub job_memory_per_slot_bytes: u64,
     pub max_job_memory_bytes: u64,
     pub bitcode_job_memory_bytes: u64,
+    pub dtlto_job_memory_bytes: u64,
     /// Parent `<root>/jobs/memory.max` fraction in basis points (`0` = disabled, `1000..=9500` = `10%..=95%`).
     pub jobs_memory_max_bps: u16,
     pub job_pids_base: u32,
@@ -38,6 +39,7 @@ impl Default for CgroupResourcePolicy {
             job_memory_per_slot_bytes: crate::config::DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
             max_job_memory_bytes: crate::config::DEFAULT_MAX_JOB_MEMORY_BYTES,
             bitcode_job_memory_bytes: crate::config::DEFAULT_BITCODE_JOB_MEMORY_BYTES,
+            dtlto_job_memory_bytes: crate::config::DEFAULT_DTLTO_JOB_MEMORY_BYTES,
             jobs_memory_max_bps: 8500,
             job_pids_base: crate::config::DEFAULT_JOB_PIDS_BASE,
             job_pids_per_slot: crate::config::DEFAULT_JOB_PIDS_PER_SLOT,
@@ -76,6 +78,7 @@ impl CgroupResourcePolicy {
             job_memory_per_slot_bytes: cfg.job_memory_per_slot_bytes,
             max_job_memory_bytes: cfg.max_job_memory_bytes,
             bitcode_job_memory_bytes: cfg.bitcode_job_memory_bytes,
+            dtlto_job_memory_bytes: cfg.dtlto_job_memory_bytes,
             jobs_memory_max_bps,
             job_pids_base: cfg.job_pids_base,
             job_pids_per_slot: cfg.job_pids_per_slot,
@@ -85,7 +88,9 @@ impl CgroupResourcePolicy {
     }
 
     pub fn has_per_job_memory_limits(&self) -> bool {
-        self.max_job_memory_bytes > 0 || self.bitcode_job_memory_bytes > 0
+        self.max_job_memory_bytes > 0
+            || self.bitcode_job_memory_bytes > 0
+            || self.dtlto_job_memory_bytes > 0
     }
 
     pub fn wants_memory_controller(&self) -> bool {
@@ -170,6 +175,33 @@ impl CgroupResourcePolicy {
                 _ => u64::MAX,
             };
             align_memory_limit_down(self.bitcode_job_memory_bytes, ceiling)
+        };
+        let pids_max = self.bitcode_job_pids;
+        CgroupJobLimits {
+            memory_max_bytes,
+            pids_max,
+        }
+    }
+
+    pub fn compute_dtlto_limits(
+        &self,
+        jobs_memory_max_bytes: Option<u64>,
+        min_memory_bytes: u64,
+    ) -> CgroupJobLimits {
+        let memory_max_bytes = if self.dtlto_job_memory_bytes == 0 {
+            0
+        } else {
+            let base = self.dtlto_job_memory_bytes.max(min_memory_bytes);
+            let requested = if self.max_job_memory_bytes > 0 {
+                base.min(self.max_job_memory_bytes)
+            } else {
+                base
+            };
+            let ceiling = match jobs_memory_max_bytes {
+                Some(p) if p > 0 => p,
+                _ => u64::MAX,
+            };
+            align_memory_limit_down(requested, ceiling)
         };
         let pids_max = self.bitcode_job_pids;
         CgroupJobLimits {
@@ -876,10 +908,15 @@ mod linux_impl {
                     let b = policy
                         .compute_bitcode_limits(jobs_memory_max_bytes)
                         .memory_max_bytes;
+                    let d = policy
+                        .compute_dtlto_limits(jobs_memory_max_bytes, 0)
+                        .memory_max_bytes;
                     if r > 0 {
                         r
                     } else if b > 0 {
                         b
+                    } else if d > 0 {
+                        d
                     } else {
                         crate::config::MIN_JOB_MEMORY_BYTES
                     }
@@ -1494,6 +1531,61 @@ impl CgroupCpuController {
             }
         }
     }
+
+    /// Wraps `bwrap_bin` + `bwrap_args` with `.env_clear()` and dedicated DTLTO backend limits
+    /// (`cpu_slots = 1` plus `dtlto_job_memory_bytes` floored at `min_memory_bytes` and
+    /// `bitcode_job_pids`).
+    pub fn wrap_bwrap_dtlto_command(
+        &self,
+        bwrap_bin: &Path,
+        bwrap_args: &[std::ffi::OsString],
+        min_memory_bytes: u64,
+    ) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
+        match self {
+            Self::Disabled => {
+                #[cfg(not(target_os = "linux"))]
+                let _ = min_memory_bytes;
+                let mut cmd = tokio::process::Command::new(bwrap_bin);
+                cmd.args(bwrap_args).env_clear();
+                Ok((cmd, None))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Direct {
+                jobs_dir,
+                policy,
+                jobs_memory_max_bytes,
+            } => {
+                let limits =
+                    policy.compute_dtlto_limits(*jobs_memory_max_bytes, min_memory_bytes);
+                let cfg = linux_impl::DirectWrapConfig {
+                    jobs_dir,
+                    policy: *policy,
+                    jobs_memory_max_bytes: *jobs_memory_max_bytes,
+                };
+                linux_impl::wrap_direct(&cfg, 1, limits, bwrap_bin, bwrap_args)
+            }
+            #[cfg(target_os = "linux")]
+            Self::SystemdUserScope {
+                systemd_run_bin,
+                systemctl_bin,
+                policy,
+                supports_memory_swap_max,
+                supports_oom_policy,
+            } => {
+                let limits = policy.compute_dtlto_limits(None, min_memory_bytes);
+                let cfg = linux_impl::SystemdWrapConfig {
+                    systemd_run_bin,
+                    systemctl_bin: systemctl_bin.as_deref(),
+                    policy: *policy,
+                    supports_memory_swap_max: *supports_memory_swap_max,
+                    supports_oom_policy: *supports_oom_policy,
+                };
+                Ok(linux_impl::wrap_systemd_user_scope(
+                    &cfg, 1, limits, bwrap_bin, bwrap_args,
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1525,15 +1617,20 @@ mod tests {
         assert_eq!(l8.memory_max_bytes, 14 * GIB);
         assert_eq!(l8.pids_max, 192);
 
-        // 12 slots: 2 GiB + 18 GiB -> clamped to 16 GiB, 64 + 192 = 256.
+        // 12 slots: 2 GiB + 18 GiB = 20 GiB (< 32 GiB cap), 64 + 192 = 256.
         let l12 = policy.compute_rustc_limits(12, None);
-        assert_eq!(l12.memory_max_bytes, 16 * GIB);
+        assert_eq!(l12.memory_max_bytes, 20 * GIB);
         assert_eq!(l12.pids_max, 256);
 
-        // 16 slots: 16 GiB, 64 + 256 = 320.
+        // 16 slots: 2 GiB + 24 GiB = 26 GiB (< 32 GiB cap), 64 + 256 = 320.
         let l16 = policy.compute_rustc_limits(16, None);
-        assert_eq!(l16.memory_max_bytes, 16 * GIB);
+        assert_eq!(l16.memory_max_bytes, 26 * GIB);
         assert_eq!(l16.pids_max, 320);
+
+        // 24 slots: 2 GiB + 36 GiB -> clamped to 32 GiB cap, 64 + 384 = 448.
+        let l24 = policy.compute_rustc_limits(24, None);
+        assert_eq!(l24.memory_max_bytes, 32 * GIB);
+        assert_eq!(l24.pids_max, 448);
 
         // Parent jobs/memory.max cap clamps and aligns down to 4 KiB page boundary.
         let capped = policy.compute_rustc_limits(12, Some(6 * GIB + 1234));
@@ -1635,12 +1732,12 @@ mod tests {
             8 * GIB
         );
 
-        // 1 slot with 32 GiB floor -> clamped to 16 GiB policy max.
+        // 1 slot with 48 GiB floor -> clamped to 32 GiB policy max.
         assert_eq!(
             policy
-                .compute_rustc_limits_with_floor(1, None, 32 * GIB)
+                .compute_rustc_limits_with_floor(1, None, 48 * GIB)
                 .memory_max_bytes,
-            16 * GIB
+            32 * GIB
         );
 
         // Parent cap 6 GiB + 1234 -> clamped and page-aligned down to 6 GiB.
@@ -1667,11 +1764,15 @@ mod tests {
     #[test]
     fn effective_max_job_memory_bytes_clamps_to_parent_and_handles_disabled() {
         let policy = CgroupResourcePolicy::default();
-        assert_eq!(policy.effective_max_job_memory_bytes(None), 16 * GIB);
-        assert_eq!(policy.effective_max_job_memory_bytes(Some(0)), 16 * GIB);
+        assert_eq!(policy.effective_max_job_memory_bytes(None), 32 * GIB);
+        assert_eq!(policy.effective_max_job_memory_bytes(Some(0)), 32 * GIB);
+        assert_eq!(
+            policy.effective_max_job_memory_bytes(Some(48 * GIB)),
+            32 * GIB
+        );
         assert_eq!(
             policy.effective_max_job_memory_bytes(Some(24 * GIB)),
-            16 * GIB
+            24 * GIB
         );
         assert_eq!(
             policy.effective_max_job_memory_bytes(Some(6 * GIB + 1234)),
@@ -1705,7 +1806,7 @@ mod tests {
                 supports_memory_swap_max: true,
                 supports_oom_policy: true,
             };
-            assert_eq!(systemd.effective_max_job_memory_bytes(), 16 * GIB);
+            assert_eq!(systemd.effective_max_job_memory_bytes(), 32 * GIB);
         }
     }
 
@@ -2335,5 +2436,84 @@ print(f"fork_blocked_at={len(pids)}")
                 panic!("probe(required) must not return Disabled");
             }
         }
+    }
+
+    #[test]
+    fn compute_dtlto_limits_honors_zero_disabled_default_floor_and_max_cap() {
+        let policy = CgroupResourcePolicy::default();
+        assert!(policy.has_per_job_memory_limits());
+
+        // Default 4 GiB with bitcode_job_pids = 64.
+        assert_eq!(
+            policy.compute_dtlto_limits(None, 0),
+            CgroupJobLimits {
+                memory_max_bytes: 4 * GIB,
+                pids_max: 64,
+            }
+        );
+
+        // min_memory_bytes = 8 GiB OOM retry escalation.
+        assert_eq!(
+            policy.compute_dtlto_limits(None, 8 * GIB),
+            CgroupJobLimits {
+                memory_max_bytes: 8 * GIB,
+                pids_max: 64,
+            }
+        );
+
+        // Escalation above max_job_memory_bytes (32 GiB) clamps to max_job_memory_bytes.
+        assert_eq!(
+            policy.compute_dtlto_limits(None, 48 * GIB),
+            CgroupJobLimits {
+                memory_max_bytes: 32 * GIB,
+                pids_max: 64,
+            }
+        );
+
+        // Parent jobs/memory.max cap clamps and aligns down to 4 KiB page boundary.
+        assert_eq!(
+            policy.compute_dtlto_limits(Some(6 * GIB + 1234), 8 * GIB),
+            CgroupJobLimits {
+                memory_max_bytes: 6 * GIB,
+                pids_max: 64,
+            }
+        );
+
+        // dtlto_job_memory_bytes == 0 disables DTLTO memory limit regardless of floor or parent cap.
+        let disabled_dtlto = CgroupResourcePolicy {
+            dtlto_job_memory_bytes: 0,
+            ..policy
+        };
+        assert_eq!(
+            disabled_dtlto.compute_dtlto_limits(Some(6 * GIB), 8 * GIB),
+            CgroupJobLimits {
+                memory_max_bytes: 0,
+                pids_max: 64,
+            }
+        );
+
+        // Only dtlto_job_memory_bytes > 0 still reports has_per_job_memory_limits() == true,
+        // and max_job_memory_bytes == 0 leaves floor uncapped except for jobs_memory_max_bytes.
+        let dtlto_only = CgroupResourcePolicy {
+            max_job_memory_bytes: 0,
+            bitcode_job_memory_bytes: 0,
+            dtlto_job_memory_bytes: 4 * GIB,
+            ..policy
+        };
+        assert!(dtlto_only.has_per_job_memory_limits());
+        assert_eq!(
+            dtlto_only.compute_dtlto_limits(None, 24 * GIB),
+            CgroupJobLimits {
+                memory_max_bytes: 24 * GIB,
+                pids_max: 64,
+            }
+        );
+        assert_eq!(
+            dtlto_only.compute_dtlto_limits(Some(10 * GIB + 512), 24 * GIB),
+            CgroupJobLimits {
+                memory_max_bytes: 10 * GIB,
+                pids_max: 64,
+            }
+        );
     }
 }

@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::client::classify::{ClassifiedRemote, DirectExtern, RemoteLinkKind, SearchDir};
+use crate::client::classify::{
+    ClassifiedRemote, DirectExtern, RemoteLinkKind, SearchDir, lexical_normalize,
+};
 use crate::client::collect::detect_crates_io_hint;
 use crate::client::daemon::{CachedBaseSysrootMeta, ClusterCapabilities, DaemonClient};
 use crate::client::dag::{
@@ -60,10 +62,15 @@ pub(crate) fn should_prefer_remote_queue(
 /// Returns `true` if `split_debuginfo` is supported for remote execution on `target_triple`.
 ///
 /// - `None | Some("off")`: supported everywhere.
-/// - `Some("packed" | "unpacked")`:
+/// - `Some("packed")`:
+///   - Always supported for metadata-only (`cargo check`), Apple (`-apple-`), and
+///     Windows MSVC (`-windows-msvc`) targets.
+///   - Supported on Linux targets when `allow_linux_normalize_to_off` is `true` (the remote
+///     client rewrites `-C split-debuginfo=packed` to `-C split-debuginfo=off`).
+/// - `Some("unpacked")`:
 ///   - Always supported for metadata-only (`cargo check`) and Apple (`-apple-`) targets.
 ///   - Supported on Linux targets when `allow_linux_normalize_to_off` is `true` (the remote
-///     client rewrites `-C split-debuginfo=unpacked|packed` to `-C split-debuginfo=off`).
+///     client rewrites `-C split-debuginfo=unpacked` to `-C split-debuginfo=off`).
 ///   - Rejected for `ShardableLocalLink` (`allow_linux_normalize_to_off == false`), where
 ///     local `rustc` links remote object shards directly.
 pub(crate) fn is_split_debuginfo_remote_supported(
@@ -74,7 +81,13 @@ pub(crate) fn is_split_debuginfo_remote_supported(
 ) -> bool {
     match mode {
         None | Some("off") => true,
-        Some("packed" | "unpacked") => {
+        Some("packed") => {
+            is_metadata_only
+                || target_triple.contains("-apple-")
+                || crate::toolchain::is_windows_msvc_target(target_triple)
+                || (allow_linux_normalize_to_off && target_triple.contains("linux"))
+        }
+        Some("unpacked") => {
             is_metadata_only
                 || target_triple.contains("-apple-")
                 || (allow_linux_normalize_to_off && target_triple.contains("linux"))
@@ -83,30 +96,63 @@ pub(crate) fn is_split_debuginfo_remote_supported(
     }
 }
 
+/// Validates and returns the client's canonical absolute `out_dir` string suitable for
+/// `--remap-path-prefix /__shardc__/emit=<abs_out_dir>` under Linux `-C split-debuginfo=unpacked`.
+/// Returns `None` if `client_out_dir` is not absolute (after lexical normalization against `cwd`),
+/// non-UTF-8, empty, or contains `'='`, NUL/ASCII control chars, or `"__shardc__"`.
+pub(crate) fn validated_linux_split_dwarf_emit_remap_target(
+    client_out_dir: &Path,
+    cwd: &Path,
+) -> Option<String> {
+    let abs = if client_out_dir.is_absolute() {
+        lexical_normalize(client_out_dir)
+    } else {
+        lexical_normalize(&cwd.join(client_out_dir))
+    };
+    if !abs.is_absolute() {
+        return None;
+    }
+    let s = abs.to_str()?;
+    if s.is_empty()
+        || s.contains('=')
+        || s.chars().any(|c| c.is_ascii_control())
+        || s.contains("__shardc__")
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
 /// Computes the `-C split-debuginfo=<mode>` override to force on remote normalized args, if any.
 ///
 /// - Darwin remote-link builds with debuginfo enabled force `"packed"` (so `dsymutil` bundles).
-/// - Non-metadata Linux builds requesting `"unpacked"` or `"packed"` force `"off"` so remote
-///   compiles embed self-contained DWARF, keep bitcode CGU sharding eligible, and avoid broken
-///   worker-local `/__shardc__/emit/*.dwo` references.
+/// - Non-metadata Linux builds requesting `"packed"` force `"off"`.
+/// - Non-metadata Linux builds requesting `"unpacked"` pass through (`None`) when
+///   `debuginfo_enabled && allow_linux_unpacked`, otherwise force `"off"`.
 pub(crate) fn forced_remote_split_debuginfo_mode(
     split_debuginfo: Option<&str>,
     target_triple: &str,
     is_metadata_only: bool,
     is_remote_link: bool,
     debuginfo_enabled: bool,
+    allow_linux_unpacked: bool,
 ) -> Option<&'static str> {
     if is_remote_link
-        && crate::worker::toolchain::is_darwin_target(target_triple)
+        && crate::toolchain::is_darwin_target(target_triple)
         && debuginfo_enabled
     {
         return Some("packed");
     }
-    if !is_metadata_only
-        && target_triple.contains("linux")
-        && matches!(split_debuginfo, Some("unpacked" | "packed"))
-    {
-        return Some("off");
+    if !is_metadata_only && target_triple.contains("linux") {
+        match split_debuginfo {
+            Some("packed") => return Some("off"),
+            Some("unpacked") => {
+                if !(debuginfo_enabled && allow_linux_unpacked) {
+                    return Some("off");
+                }
+            }
+            _ => {}
+        }
     }
     None
 }
@@ -169,7 +215,9 @@ impl SysrootManifestDigests {
 /// - Linux glibc: native `target == host`, `client_glibc.is_some()`, non-musl Linux.
 /// - Apple Silicon macOS: native `aarch64-apple-darwin`, only `bin`/`--test` (NOT `proc-macro` or `cdylib`),
 ///   and either `debuginfo_enabled == false` OR (`split_debuginfo != Some("off")` && `has_darwin_dsymutil_worker`).
+/// - Windows MSVC: native `x86_64-pc-windows-msvc`, only `bin`/`--test`/`cdylib` (NOT `proc-macro`).
 /// - Self-contained wasm (`wasm32-unknown-unknown`): only `bin`/`cdylib` from any host (no glibc needed).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn is_remote_link_target_eligible(
     host_triple: &str,
     target_triple: &str,
@@ -178,11 +226,18 @@ pub(crate) fn is_remote_link_target_eligible(
     debuginfo_enabled: bool,
     split_debuginfo: Option<&str>,
     has_darwin_dsymutil_worker: bool,
+    linker_plugin_lto: bool,
 ) -> Result<(), &'static str> {
     if remote_link_kind == RemoteLinkKind::None {
         return Err("ineligible_remote_link_target");
     }
-    if crate::worker::toolchain::is_darwin_target(target_triple) {
+    if linker_plugin_lto && remote_link_kind == RemoteLinkKind::ProcMacro {
+        return Err("ineligible_remote_link_target");
+    }
+    if crate::toolchain::is_darwin_target(target_triple) {
+        if linker_plugin_lto {
+            return Err("ineligible_remote_link_target");
+        }
         if target_triple != "aarch64-apple-darwin" || host_triple != "aarch64-apple-darwin" {
             return Err("ineligible_remote_link_target");
         }
@@ -194,7 +249,25 @@ pub(crate) fn is_remote_link_target_eligible(
         }
         return Ok(());
     }
-    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+    if crate::toolchain::is_windows_msvc_target(target_triple) {
+        if linker_plugin_lto {
+            return Err("ineligible_remote_link_target");
+        }
+        if target_triple != "x86_64-pc-windows-msvc" || host_triple != "x86_64-pc-windows-msvc" {
+            return Err("ineligible_remote_link_target");
+        }
+        if !matches!(
+            remote_link_kind,
+            RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib
+        ) {
+            return Err("ineligible_remote_link_target");
+        }
+        return Ok(());
+    }
+    if crate::toolchain::is_self_contained_wasm_target(target_triple) {
+        if linker_plugin_lto {
+            return Err("ineligible_remote_link_target");
+        }
         return if matches!(remote_link_kind, RemoteLinkKind::Bin | RemoteLinkKind::Cdylib) {
             Ok(())
         } else {
@@ -214,7 +287,7 @@ pub(crate) fn is_remote_link_target_eligible(
 
 fn is_native_worker_glibc_compatible(
     client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
+    caps: &ClusterCapabilities,
 ) -> bool {
     let Some(cg) = client_glibc else {
         return false;
@@ -228,26 +301,36 @@ pub(crate) fn should_prepare_base_sysroot(
     is_proc_macro: bool,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
+    caps: &ClusterCapabilities,
     requires_virtual_sysroot: bool,
+    requires_bundled_rust_lld: bool,
 ) -> bool {
-    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+    if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         return false;
     }
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let is_darwin = crate::toolchain::is_darwin_target(target_triple);
+    let is_msvc = crate::toolchain::is_windows_msvc_target(target_triple);
+    if requires_bundled_rust_lld && (is_darwin || is_msvc || is_proc_macro) {
+        return false;
+    }
     let has_lld = if is_darwin {
         caps.has_darwin_lld_worker
+    } else if is_msvc {
+        caps.has_msvc_lld_worker
+    } else if requires_bundled_rust_lld {
+        caps.has_bundled_rust_lld_worker
     } else {
         caps.has_sysroot_lld_worker
     };
     if !caps.has_tree_bundle_worker || !has_lld {
         return false;
     }
-    if is_darwin {
+    if is_darwin || is_msvc {
         return !is_proc_macro;
     }
     client_glibc.is_some()
         && (requires_virtual_sysroot
+            || requires_bundled_rust_lld
             || !is_proc_macro
             || !is_native_worker_glibc_compatible(client_glibc, caps))
 }
@@ -256,27 +339,37 @@ pub(crate) fn select_remote_link_mode(
     is_proc_macro: bool,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
+    caps: &ClusterCapabilities,
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
+    requires_bundled_rust_lld: bool,
 ) -> Option<LinkMode> {
-    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+    if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         return (!is_proc_macro
             && !requires_virtual_sysroot
+            && !requires_bundled_rust_lld
             && caps.has_self_contained_linking_worker)
             .then_some(LinkMode::SelfContained);
     }
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let is_darwin = crate::toolchain::is_darwin_target(target_triple);
+    let is_msvc = crate::toolchain::is_windows_msvc_target(target_triple);
+    if requires_bundled_rust_lld && (is_darwin || is_msvc || is_proc_macro) {
+        return None;
+    }
     let has_lld = if is_darwin {
         caps.has_darwin_lld_worker
+    } else if is_msvc {
+        caps.has_msvc_lld_worker
+    } else if requires_bundled_rust_lld {
+        caps.has_bundled_rust_lld_worker
     } else {
         caps.has_sysroot_lld_worker
     };
     let sysroot_compatible = caps.has_tree_bundle_worker && has_lld && has_base_sysroot;
-    if is_darwin {
+    if is_darwin || is_msvc {
         return (!is_proc_macro && sysroot_compatible).then_some(LinkMode::ClientVirtualSysroot);
     }
-    if requires_virtual_sysroot {
+    if requires_virtual_sysroot || requires_bundled_rust_lld {
         return (client_glibc.is_some() && sysroot_compatible)
             .then_some(LinkMode::ClientVirtualSysroot);
     }
@@ -302,10 +395,11 @@ pub(crate) fn should_prepare_base_sysroot_opt(
     is_proc_macro: bool,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
-    caps: Option<ClusterCapabilities>,
+    caps: Option<&ClusterCapabilities>,
     requires_virtual_sysroot: bool,
+    requires_bundled_rust_lld: bool,
 ) -> bool {
-    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+    if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         return false;
     }
     match caps {
@@ -315,9 +409,15 @@ pub(crate) fn should_prepare_base_sysroot_opt(
             client_glibc,
             c,
             requires_virtual_sysroot,
+            requires_bundled_rust_lld,
         ),
         None => {
-            if crate::worker::toolchain::is_darwin_target(target_triple) {
+            let is_darwin_or_msvc = crate::toolchain::is_darwin_target(target_triple)
+                || crate::toolchain::is_windows_msvc_target(target_triple);
+            if requires_bundled_rust_lld && (is_darwin_or_msvc || is_proc_macro) {
+                return false;
+            }
+            if is_darwin_or_msvc {
                 !is_proc_macro
             } else {
                 client_glibc.is_some()
@@ -330,9 +430,10 @@ pub(crate) fn select_remote_link_mode_opt(
     is_proc_macro: bool,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
-    caps: Option<ClusterCapabilities>,
+    caps: Option<&ClusterCapabilities>,
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
+    requires_bundled_rust_lld: bool,
 ) -> Option<LinkMode> {
     match caps {
         Some(c) => select_remote_link_mode(
@@ -342,16 +443,30 @@ pub(crate) fn select_remote_link_mode_opt(
             c,
             has_base_sysroot,
             requires_virtual_sysroot,
+            requires_bundled_rust_lld,
         ),
         None => {
-            if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
-                return (!is_proc_macro && !requires_virtual_sysroot)
+            if crate::toolchain::is_self_contained_wasm_target(target_triple) {
+                return (!is_proc_macro
+                    && !requires_virtual_sysroot
+                    && !requires_bundled_rust_lld)
                     .then_some(LinkMode::SelfContained);
             }
-            let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
-            if has_base_sysroot && (is_darwin || client_glibc.is_some()) && (!is_darwin || !is_proc_macro) {
+            let is_virtual_only = crate::toolchain::is_darwin_target(target_triple)
+                || crate::toolchain::is_windows_msvc_target(target_triple);
+            if requires_bundled_rust_lld && (is_virtual_only || is_proc_macro) {
+                return None;
+            }
+            if has_base_sysroot
+                && (is_virtual_only || client_glibc.is_some())
+                && (!is_virtual_only || !is_proc_macro)
+            {
                 Some(LinkMode::ClientVirtualSysroot)
-            } else if !is_darwin && !requires_virtual_sysroot && client_glibc.is_some() {
+            } else if !is_virtual_only
+                && !requires_virtual_sysroot
+                && !requires_bundled_rust_lld
+                && client_glibc.is_some()
+            {
                 Some(LinkMode::WorkerNativeLibc)
             } else {
                 None
@@ -402,19 +517,17 @@ pub(crate) fn compute_needs_external_sysroot(
             ExternalLibKind::Dylib => {
                 l.verbatim || !is_standard_os_runtime_lib_for_target(&l.name, target_triple)
             }
-            ExternalLibKind::Static => {
-                let filename = if l.verbatim {
-                    l.name.clone()
-                } else {
-                    format!("lib{}.a", l.name)
-                };
-                !classified
-                    .native_search_dirs
-                    .iter()
-                    .any(|d| d.path.join(&filename).is_file())
-            }
+            ExternalLibKind::Static => !classified.native_search_dirs.iter().any(|d| {
+                crate::toolchain::find_static_lib_in_dir(
+                    &d.path,
+                    &l.name,
+                    l.verbatim,
+                    target_triple,
+                )
+                .is_some()
+            }),
             ExternalLibKind::Framework => {
-                !crate::worker::toolchain::is_darwin_target(target_triple)
+                !crate::toolchain::is_darwin_target(target_triple)
                     || !classified.external_framework_search_dirs.is_empty()
             }
             ExternalLibKind::AnyHint => true,
@@ -606,11 +719,129 @@ pub(crate) async fn build_augmented_sysroot_direct(
     Ok(res)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_request_thinlto_mode(
+    transparent_thinlto_enabled: bool,
+    transparent_thinlto_eligible_args: bool,
+    stripped_linker_plugin_lto: bool,
+    scoped_bin_native: bool,
+    selected_link_mode: Option<LinkMode>,
+    target_triple: &str,
+    llvm_version: &str,
+    caps: Option<&ClusterCapabilities>,
+) -> i32 {
+    if selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
+        || !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple)
+    {
+        return crate::proto::ThinLtoMode::Default as i32;
+    }
+    let llvm_major = crate::dtlto_validate::parse_llvm_major(llvm_version);
+    if stripped_linker_plugin_lto {
+        return if llvm_major >= 22
+            && caps.is_some_and(|c| c.supports_transparent_dtlto_for(llvm_major, target_triple))
+        {
+            crate::proto::ThinLtoMode::ScopedRlibDtlto as i32
+        } else {
+            crate::proto::ThinLtoMode::Default as i32
+        };
+    }
+    if !transparent_thinlto_enabled || !transparent_thinlto_eligible_args {
+        return crate::proto::ThinLtoMode::Default as i32;
+    }
+    if llvm_major >= 22
+        && caps.is_some_and(|c| c.supports_transparent_dtlto_for(llvm_major, target_triple))
+    {
+        if scoped_bin_native {
+            crate::proto::ThinLtoMode::ScopedRlibDtlto as i32
+        } else {
+            crate::proto::ThinLtoMode::TransparentDtlto as i32
+        }
+    } else {
+        crate::proto::ThinLtoMode::Default as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalDtltoDecision {
+    UseLocalLeader { hydrate_stubs: bool },
+    UseRemoteLeader(&'static str),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_local_dtlto_leader(
+    mode: crate::config::ThinLtoLeaderMode,
+    is_linux_host: bool,
+    is_remote_link: bool,
+    is_proc_macro: bool,
+    linker_plugin_lto: bool,
+    linux_split_debuginfo_unpacked: bool,
+    host_triple: &str,
+    target_triple: &str,
+    llvm_version: &str,
+    has_stub_inputs: bool,
+    caps: Option<&ClusterCapabilities>,
+) -> LocalDtltoDecision {
+    use crate::config::ThinLtoLeaderMode;
+
+    if mode == ThinLtoLeaderMode::Remote {
+        return LocalDtltoDecision::UseRemoteLeader("mode_remote");
+    }
+    if !is_linux_host {
+        return LocalDtltoDecision::UseRemoteLeader("non_linux_host");
+    }
+    if !is_remote_link || is_proc_macro {
+        return LocalDtltoDecision::UseRemoteLeader("not_eligible_link");
+    }
+    if !linker_plugin_lto {
+        return LocalDtltoDecision::UseRemoteLeader("no_linker_plugin_lto");
+    }
+    if linux_split_debuginfo_unpacked {
+        return LocalDtltoDecision::UseRemoteLeader("linux_split_debuginfo_unpacked");
+    }
+    if target_triple != host_triple
+        || !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple)
+    {
+        return LocalDtltoDecision::UseRemoteLeader("unsupported_target");
+    }
+    let llvm_major = crate::dtlto_validate::parse_llvm_major(llvm_version);
+    if llvm_major < 22 {
+        return LocalDtltoDecision::UseRemoteLeader("llvm_too_old");
+    }
+    let Some(c) = caps else {
+        return LocalDtltoDecision::UseRemoteLeader("coordinator_no_client_dtlto");
+    };
+    if !c.supports_client_dtlto {
+        return LocalDtltoDecision::UseRemoteLeader("coordinator_no_client_dtlto");
+    }
+    if !c
+        .dtlto_peer_targets
+        .iter()
+        .any(|(m, t)| *m == llvm_major && t == target_triple)
+    {
+        return LocalDtltoDecision::UseRemoteLeader("no_matching_dtlto_peers");
+    }
+    if has_stub_inputs {
+        match mode {
+            ThinLtoLeaderMode::Auto => {
+                LocalDtltoDecision::UseRemoteLeader("thin_target_stubs_auto")
+            }
+            ThinLtoLeaderMode::Local => LocalDtltoDecision::UseLocalLeader {
+                hydrate_stubs: true,
+            },
+            ThinLtoLeaderMode::Remote => LocalDtltoDecision::UseRemoteLeader("mode_remote"),
+        }
+    } else {
+        LocalDtltoDecision::UseLocalLeader {
+            hydrate_stubs: false,
+        }
+    }
+}
+
 /// Parameter bundle for daemon-assisted remote-link sysroot preparation and reactive upgrade
 /// (keeps helper arity <= 5 under `clippy::too_many_arguments`).
 pub(crate) struct DaemonSysrootRequest<'a> {
     pub(crate) daemon: &'a DaemonClient,
-    pub(crate) caps: Option<ClusterCapabilities>,
+    pub(crate) caps: Option<&'a ClusterCapabilities>,
     pub(crate) client_glibc: Option<GlibcVersion>,
     pub(crate) is_proc_macro_crate: bool,
     pub(crate) target_triple: &'a str,
@@ -618,6 +849,7 @@ pub(crate) struct DaemonSysrootRequest<'a> {
     pub(crate) external_framework_search_dirs: &'a [PathBuf],
     pub(crate) in_target_native_dirs: &'a [PathBuf],
     pub(crate) needs_external_sysroot: bool,
+    pub(crate) requires_bundled_rust_lld: bool,
     pub(crate) proactive_libs: &'a [ExternalLibRequest],
     pub(crate) max_external_static_bytes: u64,
     pub(crate) min_macos_version_override: Option<&'a str>,
@@ -639,6 +871,7 @@ pub(crate) async fn prepare_daemon_remote_link_sysroot(
         req.client_glibc,
         req.caps,
         req.needs_external_sysroot,
+        req.requires_bundled_rust_lld,
     ) {
         if req.needs_external_sysroot {
             match req
@@ -691,6 +924,7 @@ pub(crate) async fn prepare_daemon_remote_link_sysroot(
         req.caps,
         base_sysroot_meta.is_some(),
         req.needs_external_sysroot,
+        req.requires_bundled_rust_lld,
     );
     let Some(link_mode) = selected else {
         tracing::debug!(
@@ -833,4 +1067,581 @@ pub(crate) fn collect_mapping_dep_dirs(
         .collect();
     dep_dirs.extend(extra_dep_dirs.iter().map(|d| (d.idx, d.path.clone())));
     dep_dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linker_plugin_lto_requires_bundled_rust_lld_and_never_falls_back_to_native() {
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let client_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 35,
+        });
+
+        let bundled_caps = ClusterCapabilities {
+            has_tree_bundle_worker: true,
+            has_bundled_rust_lld_worker: true,
+            has_sysroot_lld_worker: true,
+            has_native_linking_worker: true,
+            min_native_linking_glibc: Some((2, 35)),
+            ..ClusterCapabilities::default()
+        };
+        let sysroot_lld_only_caps = ClusterCapabilities {
+            has_tree_bundle_worker: true,
+            has_bundled_rust_lld_worker: false,
+            has_sysroot_lld_worker: true,
+            has_native_linking_worker: true,
+            min_native_linking_glibc: Some((2, 35)),
+            ..ClusterCapabilities::default()
+        };
+        let native_only_caps = ClusterCapabilities {
+            has_tree_bundle_worker: false,
+            has_bundled_rust_lld_worker: false,
+            has_sysroot_lld_worker: false,
+            has_native_linking_worker: true,
+            min_native_linking_glibc: Some((2, 35)),
+            ..ClusterCapabilities::default()
+        };
+
+        assert!(should_prepare_base_sysroot(
+            false,
+            linux_target,
+            client_glibc,
+            &bundled_caps,
+            false,
+            true,
+        ));
+        assert!(!should_prepare_base_sysroot(
+            false,
+            linux_target,
+            client_glibc,
+            &sysroot_lld_only_caps,
+            false,
+            true,
+        ));
+        assert!(!should_prepare_base_sysroot(
+            false,
+            linux_target,
+            client_glibc,
+            &native_only_caps,
+            false,
+            true,
+        ));
+
+        assert_eq!(
+            select_remote_link_mode(false, linux_target, client_glibc, &bundled_caps, true, false, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, linux_target, client_glibc, &bundled_caps, false, false, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(
+                false,
+                linux_target,
+                client_glibc,
+                &sysroot_lld_only_caps,
+                true,
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(
+                false,
+                linux_target,
+                client_glibc,
+                &native_only_caps,
+                true,
+                false,
+                true,
+            ),
+            None
+        );
+
+        // Fail-closed in caps == None branches: never returns WorkerNativeLibc or SelfContained,
+        // and rejects Darwin / MSVC / Wasm / ProcMacro.
+        assert_eq!(
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, false, false, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, true, false, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert!(!should_prepare_base_sysroot_opt(
+            true,
+            linux_target,
+            client_glibc,
+            None,
+            false,
+            true,
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, true, false, true),
+            None
+        );
+        assert!(!should_prepare_base_sysroot_opt(
+            false,
+            "aarch64-apple-darwin",
+            None,
+            None,
+            false,
+            true,
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(false, "aarch64-apple-darwin", None, None, true, false, true),
+            None
+        );
+        assert!(!should_prepare_base_sysroot_opt(
+            false,
+            "x86_64-pc-windows-msvc",
+            None,
+            None,
+            false,
+            true,
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(
+                false,
+                "x86_64-pc-windows-msvc",
+                None,
+                None,
+                true,
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, "wasm32-unknown-unknown", None, None, false, false, true),
+            None
+        );
+
+        // is_remote_link_target_eligible rejects Darwin, MSVC, Wasm, ProcMacro, musl when linker_plugin_lto = true.
+        assert_eq!(
+            is_remote_link_target_eligible(
+                linux_target,
+                linux_target,
+                client_glibc,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false,
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                linux_target,
+                linux_target,
+                client_glibc,
+                RemoteLinkKind::ProcMacro,
+                false,
+                None,
+                false,
+                true,
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                "aarch64-apple-darwin",
+                "aarch64-apple-darwin",
+                None,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false,
+                true,
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                "x86_64-pc-windows-msvc",
+                "x86_64-pc-windows-msvc",
+                None,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false,
+                true,
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                linux_target,
+                "wasm32-unknown-unknown",
+                None,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false,
+                true,
+            ),
+            Err("ineligible_remote_link_target")
+        );
+    }
+
+    #[test]
+    fn decide_local_dtlto_leader_matrix() {
+        use crate::config::ThinLtoLeaderMode;
+
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let ready_caps = ClusterCapabilities {
+            supports_client_dtlto: true,
+            dtlto_peer_targets: vec![(22, linux_target.to_string())],
+            ..ClusterCapabilities::default()
+        };
+
+        // 1. Remote mode always chooses remote leader.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Remote,
+                true,
+                true,
+                false,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("mode_remote")
+        );
+
+        // 2. Non-Linux host chooses remote leader.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                false,
+                true,
+                false,
+                true,
+                false,
+                "aarch64-apple-darwin",
+                "aarch64-apple-darwin",
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("non_linux_host")
+        );
+
+        // 3. Not remote link or proc-macro -> not_eligible_link.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                false,
+                false,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("not_eligible_link")
+        );
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                true,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("not_eligible_link")
+        );
+
+        // 4. Missing linker-plugin-lto.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                false,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("no_linker_plugin_lto")
+        );
+
+        // 4b. Linux split-debuginfo=unpacked selects remote leader.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("linux_split_debuginfo_unpacked")
+        );
+
+        // 5. Unsupported target (mismatch or non-DTLTO target).
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                false,
+                linux_target,
+                "aarch64-unknown-linux-gnu",
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("unsupported_target")
+        );
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                false,
+                "x86_64-unknown-linux-musl",
+                "x86_64-unknown-linux-musl",
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("unsupported_target")
+        );
+
+        // 6. LLVM < 22.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "21.1.8",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("llvm_too_old")
+        );
+
+        // 7a. None caps or !supports_client_dtlto -> coordinator_no_client_dtlto.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                None,
+            ),
+            LocalDtltoDecision::UseRemoteLeader("coordinator_no_client_dtlto")
+        );
+        let no_client_dtlto_caps = ClusterCapabilities {
+            supports_client_dtlto: false,
+            dtlto_peer_targets: vec![(22, linux_target.to_string())],
+            ..ClusterCapabilities::default()
+        };
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&no_client_dtlto_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("coordinator_no_client_dtlto")
+        );
+
+        // 7b. No matching DTLTO peer targets (wrong major or wrong arch).
+        let wrong_peer_caps = ClusterCapabilities {
+            supports_client_dtlto: true,
+            dtlto_peer_targets: vec![
+                (21, linux_target.to_string()),
+                (22, "aarch64-unknown-linux-gnu".to_string()),
+            ],
+            ..ClusterCapabilities::default()
+        };
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&wrong_peer_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("no_matching_dtlto_peers")
+        );
+
+        // 8a. Auto + stubs -> remote leader.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Auto,
+                true,
+                true,
+                false,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                true,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("thin_target_stubs_auto")
+        );
+
+        // 8b. Local + stubs -> UseLocalLeader { hydrate_stubs: true }.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                true,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseLocalLeader {
+                hydrate_stubs: true
+            }
+        );
+
+        // 8c. Auto + materialized -> UseLocalLeader { hydrate_stubs: false }.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Auto,
+                true,
+                true,
+                false,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseLocalLeader {
+                hydrate_stubs: false
+            }
+        );
+
+        // 8d. Local + materialized -> UseLocalLeader { hydrate_stubs: false }.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseLocalLeader {
+                hydrate_stubs: false
+            }
+        );
+    }
+
+    #[test]
+    fn validated_linux_split_dwarf_emit_remap_target_rejects_unsafe_and_resolves_relative() {
+        let cwd = Path::new("/work/repo");
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(
+                Path::new("target/debug/../debug/deps"),
+                cwd,
+            ),
+            Some("/work/repo/target/debug/deps".to_string())
+        );
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(
+                Path::new("/abs/out/deps"),
+                cwd,
+            ),
+            Some("/abs/out/deps".to_string())
+        );
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(
+                Path::new("rel/deps"),
+                Path::new("relative_cwd"),
+            ),
+            None
+        );
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(Path::new("/abs/a=b/deps"), cwd),
+            None
+        );
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(Path::new("/abs/bad\ndir/deps"), cwd),
+            None
+        );
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(
+                Path::new("/abs/__shardc__/deps"),
+                cwd,
+            ),
+            None
+        );
+    }
 }

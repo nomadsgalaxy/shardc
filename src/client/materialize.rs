@@ -1,6 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -19,7 +18,8 @@ use std::path::Path;
 /// 4. Optional `set_times(FileTimes::new().set_modified(mtime))` AFTER `codesign`.
 /// 5. Atomic `rename`/`persist` to `dest`.
 ///
-/// Returns `Ok(true)` if CoW reflink succeeded, `Ok(false)` if streaming copy fallback was used.
+/// Returns `Ok(mutated_by_postprocess)` (whether post-processing such as macOS ad-hoc
+/// `codesign` mutated the materialized temp file prior to `rename`/`persist`).
 pub(crate) fn reflink_or_copy_to_dest_atomic(
     src_path: &Path,
     dest: &Path,
@@ -38,10 +38,8 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
         let mut src = fs::File::open(src_path)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
         let rc = unsafe { libc::ioctl(tmp.as_file().as_raw_fd(), FICLONE, src.as_raw_fd()) };
-        let used_reflink = if rc == 0 {
-            true
-        } else {
-            let err = io::Error::last_os_error();
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
             if matches!(
                 err.raw_os_error(),
                 Some(
@@ -57,17 +55,16 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
             ) {
                 std::io::copy(&mut src, &mut tmp)?;
                 tmp.as_file().flush()?;
-                false
             } else {
                 return Err(err.into());
             }
-        };
+        }
 
         let mode = if is_executable { 0o755 } else { 0o644 };
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))?;
+        crate::platform::set_file_unix_mode(tmp.as_file(), mode)?;
         let tmp_path = tmp.into_temp_path();
-        crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, is_executable)?;
+        let mutated_by_postprocess =
+            crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, is_executable)?;
         if let Some(mtime) = preserve_mtime {
             fs::OpenOptions::new()
                 .write(true)
@@ -75,7 +72,7 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
                 .set_times(fs::FileTimes::new().set_modified(mtime))?;
         }
         tmp_path.persist(dest).map_err(|e| e.error)?;
-        Ok(used_reflink)
+        Ok(mutated_by_postprocess)
     }
 
     #[cfg(target_os = "macos")]
@@ -118,8 +115,9 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
         if rc == 0 {
             let mut guard = UnlinkOnDrop(Some(tmp_path.clone()));
             let mode = if is_executable { 0o755 } else { 0o644 };
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
-            crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, is_executable)?;
+            crate::platform::set_unix_mode(&tmp_path, mode)?;
+            let mutated_by_postprocess =
+                crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, is_executable)?;
             if let Some(mtime) = preserve_mtime {
                 fs::OpenOptions::new()
                     .write(true)
@@ -128,10 +126,10 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
             }
             fs::rename(&tmp_path, dest)?;
             guard.0 = None;
-            return Ok(true);
+            return Ok(mutated_by_postprocess);
         }
 
-        let err = io::Error::last_os_error();
+        let err = std::io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
             Some(
@@ -145,14 +143,13 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
                     | libc::EEXIST
             )
         ) {
-            streaming_copy_to_dest_atomic(
+            return streaming_copy_to_dest_atomic(
                 src_path,
                 dest,
                 dest_parent,
                 is_executable,
                 preserve_mtime,
-            )?;
-            return Ok(false);
+            );
         }
         Err(err.into())
     }
@@ -165,8 +162,7 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
             dest_parent,
             is_executable,
             preserve_mtime,
-        )?;
-        Ok(false)
+        )
     }
 }
 
@@ -177,16 +173,16 @@ fn streaming_copy_to_dest_atomic(
     dest_parent: &Path,
     is_executable: bool,
     preserve_mtime: Option<std::time::SystemTime>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let mut src = fs::File::open(src_path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
     std::io::copy(&mut src, &mut tmp)?;
     tmp.as_file().flush()?;
     let mode = if is_executable { 0o755 } else { 0o644 };
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
+    crate::platform::set_file_unix_mode(tmp.as_file(), mode)?;
     let tmp_path = tmp.into_temp_path();
-    crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, is_executable)?;
+    let mutated_by_postprocess =
+        crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, is_executable)?;
     if let Some(mtime) = preserve_mtime {
         fs::OpenOptions::new()
             .write(true)
@@ -194,13 +190,13 @@ fn streaming_copy_to_dest_atomic(
             .set_times(fs::FileTimes::new().set_modified(mtime))?;
     }
     tmp_path.persist(dest).map_err(|e| e.error)?;
-    Ok(())
+    Ok(mutated_by_postprocess)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::time::{Duration, UNIX_EPOCH};
     use tempfile::TempDir;
 
@@ -243,9 +239,10 @@ mod tests {
 
             let src_meta_before = fs::symlink_metadata(&src_path).unwrap();
             let dest_path = out_dir.join(name);
-            let _used_reflink =
+            let mutated =
                 reflink_or_copy_to_dest_atomic(&src_path, &dest_path, is_exec, Some(dest_mtime))
                     .unwrap();
+            assert!(!mutated);
 
             let src_meta_after = fs::symlink_metadata(&src_path).unwrap();
             assert_eq!(src_meta_after.ino(), src_meta_before.ino());
@@ -278,8 +275,8 @@ mod tests {
         fs::write(&dest_path, b"stale-old-content").unwrap();
         fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o444)).unwrap();
 
-        let _used_reflink =
-            reflink_or_copy_to_dest_atomic(&src_path, &dest_path, false, None).unwrap();
+        let mutated = reflink_or_copy_to_dest_atomic(&src_path, &dest_path, false, None).unwrap();
+        assert!(!mutated);
 
         assert_eq!(fs::read(&dest_path).unwrap(), new_bytes);
         assert_eq!(

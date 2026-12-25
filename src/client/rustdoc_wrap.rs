@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
@@ -11,15 +10,17 @@ use anyhow::Context;
 use tempfile::NamedTempFile;
 
 use crate::client::classify::{
-    ClassifiedRemote, CrateTimeKind, DirectExtern, RemoteLinkKind, SearchDir,
-    apply_remote_link_codegen_action, check_codegen_value, expand_response_files,
-    intern_search_dir, lexical_normalize, maybe_update_debuginfo, maybe_update_opt_level,
-    maybe_update_split_debuginfo, push_remap_for_root, strip_indices_and_remap, take_eq_or_next,
+    ClassifiedRemote, CrateTimeKind, DirectExtern, LinuxLinkArgNormalizer, RemoteLinkKind,
+    SearchDir, TargetLinkArgValidator, apply_remote_link_codegen_action, check_codegen_value,
+    expand_response_files, intern_search_dir, lexical_normalize, maybe_update_debuginfo,
+    maybe_update_opt_level, maybe_update_split_debuginfo, push_remap_for_root,
+    strip_indices_and_remap, take_eq_or_next,
 };
 use crate::client::collect::{
-    CollectOptions, WorkspaceRootManifest, append_in_target_native_so_stubs_daemon,
-    attach_ws_manifest_entry, detect_is_workspace_crate, discover_workspace_root_manifest,
-    try_collect_cargo_inputs_with_daemon_options,
+    CollectOptions, WorkspaceExtraFile, WorkspaceRootManifest,
+    append_in_target_native_so_stubs_daemon, attach_ws_extra_entries, attach_ws_manifest_entry,
+    detect_is_workspace_crate, discover_workspace_extra_files, discover_workspace_root_manifest,
+    remove_ws_extra_entries, try_collect_cargo_inputs_with_daemon_options,
 };
 use crate::client::daemon::{DaemonClient, RemoteDaemonOutcome};
 use crate::client::dag::DagStore;
@@ -252,7 +253,7 @@ pub(crate) fn classify_rustdoc_test_args(
             };
             if val.is_empty()
                 || val.to_ascii_lowercase().ends_with(".json")
-                || !crate::worker::toolchain::validate_toolchain_spec(val)
+                || !crate::toolchain::validate_toolchain_spec(val)
             {
                 return RustdocClassification::LocalOnly("custom or empty target");
             }
@@ -301,9 +302,7 @@ pub(crate) fn classify_rustdoc_test_args(
 
     let derived_target_root = first_dep_dir
         .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .filter(|p| *p != Path::new("/"))
+        .and_then(crate::client::classify::derive_target_root_from_out_dir)
         .or_else(|| {
             cargo_target_dir_norm
                 .clone()
@@ -327,6 +326,9 @@ pub(crate) fn classify_rustdoc_test_args(
     };
 
     let effective_target = pre_target_triple.as_deref().unwrap_or(host_triple);
+    if crate::toolchain::is_windows_msvc_target(effective_target) {
+        return RustdocClassification::LocalOnly("windows_rustdoc_local");
+    }
     if let Err(reason) = is_remote_link_target_eligible(
         host_triple,
         effective_target,
@@ -335,13 +337,15 @@ pub(crate) fn classify_rustdoc_test_args(
         false,
         None,
         false,
+        false,
     ) {
         return RustdocClassification::LocalOnly(reason);
     }
 
-    let is_darwin = crate::worker::toolchain::is_darwin_target(effective_target);
+    let is_darwin = crate::toolchain::is_darwin_target(effective_target);
     let mut darwin_link_arg_validator =
         crate::coordinator::validate::DarwinLinkArgValidator::default();
+    let mut linux_link_arg_normalizer = LinuxLinkArgNormalizer::new(None);
     let mut external_framework_search_dirs: Vec<PathBuf> = Vec::new();
 
     // Pass 2: validate and normalize rustdoc --test args.
@@ -355,6 +359,7 @@ pub(crate) fn classify_rustdoc_test_args(
     let mut split_debuginfo: Option<String> = None;
     let mut debuginfo_enabled = false;
     let mut has_user_src_remap = false;
+    let mut has_any_user_remap_prefix = false;
     let mut input_rs_abs: Option<PathBuf> = None;
     let mut input_rs_arg_idx: Option<usize> = None;
     let mut input_rs_is_relative = false;
@@ -654,6 +659,7 @@ pub(crate) fn classify_rustdoc_test_args(
             let Some((from_raw, to_raw)) = val.rsplit_once('=') else {
                 local_only!("malformed --remap-path-prefix");
             };
+            has_any_user_remap_prefix = true;
             if from_raw.is_empty() {
                 local_only!("empty --remap-path-prefix source");
             }
@@ -750,7 +756,11 @@ pub(crate) fn classify_rustdoc_test_args(
                 &mut remote_link_disqualified,
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
-                is_darwin.then_some(&mut darwin_link_arg_validator),
+                if is_darwin {
+                    TargetLinkArgValidator::Darwin(&mut darwin_link_arg_validator)
+                } else {
+                    TargetLinkArgValidator::Linux(&mut linux_link_arg_normalizer)
+                },
                 false,
             );
             normalized_args.push(arg.clone());
@@ -948,6 +958,10 @@ pub(crate) fn classify_rustdoc_test_args(
         None,
     );
 
+    if !is_darwin && linux_link_arg_normalizer.finish().is_err() {
+        local_only!("unsupported codegen flag");
+    }
+
     if is_darwin {
         if darwin_link_arg_validator.finish().is_err() {
             local_only!("unsupported codegen flag");
@@ -1005,7 +1019,10 @@ pub(crate) fn classify_rustdoc_test_args(
         external_framework_search_dirs,
         requires_external_native_linking,
         has_user_src_remap,
+        has_any_user_remap_prefix,
         debuginfo_enabled,
+        linker_plugin_lto: false,
+        transparent_thinlto_eligible_args: false,
         extra_filename: None,
         normalized_args,
     };
@@ -1145,8 +1162,7 @@ fn materialize_single_doctest_exe(
         let mut tmp = NamedTempFile::new_in(bin_dir)?;
         tmp.write_all(raw)?;
         tmp.as_file().flush()?;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o700))?;
+        crate::platform::set_file_unix_mode(tmp.as_file(), 0o700)?;
         let tmp_path = tmp.into_temp_path();
         maybe_codesign_staged_macho(&tmp_path, true)?;
         tmp_path.persist(dest).map_err(|e| e.error)?;
@@ -1218,8 +1234,7 @@ fn materialize_single_doctest_exe(
             );
         }
         tmp.as_file().flush()?;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o700))?;
+        crate::platform::set_file_unix_mode(tmp.as_file(), 0o700)?;
         let tmp_path = tmp.into_temp_path();
         maybe_codesign_staged_macho(&tmp_path, true)?;
         tmp_path.persist(dest).map_err(|e| e.error)?;
@@ -1588,7 +1603,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     }
 
     let real_rustdoc = resolve_real_rustdoc(config, cwd);
-    if real_rustdoc.file_name().and_then(|n| n.to_str()) != Some("rustdoc") {
+    if !crate::toolchain::driver_basename_matches(&real_rustdoc, "rustdoc") {
         return finish_rustdoc_local_fallback(
             trace,
             config,
@@ -1624,7 +1639,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     }
     let client_glibc = daemon_glibc
         .flatten()
-        .or_else(crate::worker::toolchain::detect_glibc_version);
+        .or_else(crate::toolchain::detect_glibc_version);
 
     let classified = match classify_rustdoc_test_args(
         args,
@@ -1666,7 +1681,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         .await
         .ok()
         .flatten();
-    if caps.is_some_and(|c| !c.has_rustdoc_worker) {
+    if caps.as_ref().is_some_and(|c| !c.has_rustdoc_worker) {
         return finish_rustdoc_local_fallback(
             trace,
             config,
@@ -1720,7 +1735,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     let mut shadow_fallback_reason: Option<String> = None;
 
     if resolved_deps.has_dylib_inputs
-        && crate::worker::toolchain::is_darwin_target(effective_target)
+        && crate::toolchain::is_darwin_target(effective_target)
         && matches!(
             dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
                 .await,
@@ -1734,6 +1749,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                 &toolchain.llvm_version,
                 effective_target,
                 true,  // require_darwin_lld
+                false, // require_msvc_lld
                 false, // require_darwin_dsymutil
                 false, // require_self_contained_linking
                 false, // require_clippy
@@ -1826,7 +1842,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     }
 
     let min_macos_version_override: Option<String> =
-        if crate::worker::toolchain::is_darwin_target(effective_target) {
+        if crate::toolchain::is_darwin_target(effective_target) {
             client_env
                 .get("MACOSX_DEPLOYMENT_TARGET")
                 .map(|s| s.trim().to_string())
@@ -1846,7 +1862,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         .collect();
     let sysroot_req = DaemonSysrootRequest {
         daemon: &dc,
-        caps,
+        caps: caps.as_ref(),
         client_glibc,
         is_proc_macro_crate: false,
         target_triple: effective_target,
@@ -1854,6 +1870,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         external_framework_search_dirs: &remote.external_framework_search_dirs,
         in_target_native_dirs: &in_target_native_dirs,
         needs_external_sysroot,
+        requires_bundled_rust_lld: false,
         proactive_libs: &proactive_libs,
         max_external_static_bytes: config.client.thin_target_max_external_static_bytes,
         min_macos_version_override: min_macos_version_override.as_deref(),
@@ -1948,14 +1965,14 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         &remote.input_rs_abs,
         true,
     );
-    let daemon_can_mount_real_manifest = caps.is_some_and(|c| {
+    let daemon_can_mount_real_manifest = caps.as_ref().is_some_and(|c| {
         can_use_real_manifest_dir_mount(manifest_dir, &client_env) && c.has_manifest_dir_mount_worker
     });
-    let daemon_can_mount_real_manifest_any_crate = caps.is_some_and(|c| {
+    let daemon_can_mount_real_manifest_any_crate = caps.as_ref().is_some_and(|c| {
         can_use_real_manifest_dir_mount_any_crate(manifest_dir, &client_env)
             && c.has_manifest_dir_mount_worker
     });
-    let daemon_can_mount_real_out_dir = caps.is_some_and(|c| {
+    let daemon_can_mount_real_out_dir = caps.as_ref().is_some_and(|c| {
         can_use_real_out_dir_mount(out_dir_env, &client_env) && c.has_out_dir_mount_worker
     });
     if proactive_manifest_env_key.is_some() && !daemon_can_mount_real_manifest {
@@ -1981,21 +1998,22 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         && learned_out_dir_env
         && !(preserve_manifest_env_paths
             && real_manifest_and_out_dir_mounts_overlap(manifest_dir, out_dir_env));
-    let daemon_has_ws_layout_worker = caps.is_some_and(|c| c.has_workspace_layout_worker);
-    let daemon_has_ws_manifest_worker = caps.is_some_and(|c| c.has_ws_manifest_worker);
-    let daemon_has_real_ws_manifest_worker = caps.is_some_and(|c| c.has_real_ws_manifest_worker);
+    let daemon_has_ws_layout_worker = caps.as_ref().is_some_and(|c| c.has_workspace_layout_worker);
+    let daemon_has_ws_manifest_worker = caps.as_ref().is_some_and(|c| c.has_ws_manifest_worker);
+    let daemon_has_ws_extra_files_worker = caps.as_ref().is_some_and(|c| c.has_ws_extra_files_worker);
+    let daemon_has_real_ws_manifest_worker = caps.as_ref().is_some_and(|c| c.has_real_ws_manifest_worker);
 
     let temp_root = tempfile::Builder::new()
         .prefix("shardc-rustdoc-")
         .tempdir()
         .context("failed creating temporary directory for rustdoc doctests")?;
-    fs::set_permissions(temp_root.path(), fs::Permissions::from_mode(0o700))?;
+    crate::platform::set_unix_mode(temp_root.path(), 0o700)?;
     let stage_dir = temp_root.path().join("stage");
     let bin_dir = temp_root.path().join("bin");
     fs::create_dir(&stage_dir)?;
     fs::create_dir(&bin_dir)?;
-    fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700))?;
-    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700))?;
+    crate::platform::set_unix_mode(&stage_dir, 0o700)?;
+    crate::platform::set_unix_mode(&bin_dir, 0o700)?;
 
     let rustup_toolchain_hint = client_env
         .get("RUSTUP_TOOLCHAIN")
@@ -2008,14 +2026,16 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         false,
         false,
         remote.debuginfo_enabled,
+        false,
     );
 
     let mut fallback_reason = String::from("daemon_execute_error");
     let mut cached_ws_manifest: Option<Option<WorkspaceRootManifest>> = None;
+    let mut cached_ws_extra_files: Option<Vec<WorkspaceExtraFile>> = None;
 
     'bundle: for bundle_attempt in 0..2 {
         let use_bundles_this_attempt =
-            caps.is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
+            caps.as_ref().is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
         let mut collected = match try_collect_cargo_inputs_with_daemon_options(
             remote,
             &resolved_deps,
@@ -2069,7 +2089,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             &collected.input_manifest,
             &client_env,
             config.client.max_source_bytes,
-            use_bundles_this_attempt && caps.is_some_and(|c| c.supports_crates_io_fetch),
+            use_bundles_this_attempt && caps.as_ref().is_some_and(|c| c.supports_crates_io_fetch),
         );
 
         let mut ws_rel = if !preserve_manifest_env_paths
@@ -2089,6 +2109,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         let mut ws_manifest_bytes_len: Option<u64> = None;
         let mut ws_manifest_host_path: Option<PathBuf> = None;
         let mut real_ws_manifest_root = String::new();
+        let mut ws_extra_bytes_len: u64 = 0;
         if preserve_manifest_env_paths {
             sync_preserved_real_ws_manifest(
                 &mut collected.input_manifest,
@@ -2133,6 +2154,50 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             }
             ws_manifest_bytes_len = Some(wm.bytes.len() as u64);
             ws_manifest_host_path = Some(wm.host_path.clone());
+        }
+        if !preserve_manifest_env_paths
+            && daemon_has_ws_extra_files_worker
+            && let Some(rel) = ws_rel.as_deref().filter(|r| !r.is_empty())
+            && let Some(mdir) = manifest_dir
+        {
+            let cached = cached_ws_extra_files.get_or_insert_with(|| {
+                discover_workspace_extra_files(
+                    mdir,
+                    cwd,
+                    rel,
+                    Some(&remote.input_rs_abs),
+                    config.client.max_source_bytes,
+                )
+            });
+            let mut remaining_budget = config
+                .client
+                .max_source_bytes
+                .saturating_sub(collected.source_bytes);
+            let mut selected_count = 0usize;
+            let mut added_bytes = 0u64;
+            for f in cached.iter() {
+                let len = f.bytes.len() as u64;
+                if len > remaining_budget {
+                    break;
+                }
+                remaining_budget -= len;
+                added_bytes = added_bytes.saturating_add(len);
+                selected_count += 1;
+            }
+            if selected_count > 0 {
+                let selected = &cached[..selected_count];
+                for f in selected {
+                    collected
+                        .blob_paths
+                        .insert(f.digest.clone(), f.host_path.clone());
+                }
+                collected.source_bytes = collected.source_bytes.saturating_add(added_bytes);
+                ws_extra_bytes_len = added_bytes;
+                attach_ws_extra_entries(&mut collected.input_manifest, selected);
+                if let Some(t) = trace.as_mut() {
+                    t.set_input_files(collected.input_manifest.len() as u32);
+                }
+            }
         }
 
         let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
@@ -2232,6 +2297,8 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             driver_kind: DriverKind::RustdocTest as i32,
             rustdoc_merge_mode: classified.merge_mode as i32,
             real_ws_manifest_root,
+            thinlto_mode: 0,
+            delta_base_digest: String::new(),
         };
 
         let mut reactive_retry_count: u8 = 0;
@@ -2624,6 +2691,14 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
+                            if remove_ws_extra_entries(&mut req.input_manifest) {
+                                req.source_bytes =
+                                    req.source_bytes.saturating_sub(ws_extra_bytes_len);
+                                ws_extra_bytes_len = 0;
+                                if let Some(t) = trace.as_mut() {
+                                    t.set_input_files(req.input_manifest.len() as u32);
+                                }
+                            }
                             sync_preserved_real_ws_manifest(
                                 &mut req.input_manifest,
                                 &mut req.source_bytes,
@@ -2744,9 +2819,10 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use crate::doctest::DoctestExecutableEntry;
     use tempfile::TempDir;
 
@@ -3578,6 +3654,7 @@ mod tests {
                 false,
                 false,
                 c.remote.debuginfo_enabled,
+                false,
             );
             assert_eq!(forced, Some("off"));
             let normalized = build_rustdoc_normalized_args(
@@ -3599,5 +3676,112 @@ mod tests {
                 &[s("-C"), s("split-debuginfo=off")]
             );
         }
+    }
+
+    #[test]
+    fn classify_rustdoc_windows_msvc_returns_local_only_windows_rustdoc_local() {
+        let dir = TempDir::new().unwrap();
+        let mdir = dir.path();
+        let args = vec![s("--edition"), s("2024"), s("--test"), s("src/lib.rs")];
+        assert!(matches!(
+            classify_rustdoc_test_args(
+                &args,
+                mdir,
+                Some(mdir),
+                None,
+                None,
+                &[],
+                "x86_64-pc-windows-msvc",
+                "1.99.1",
+                None,
+                false,
+            ),
+            RustdocClassification::LocalOnly("windows_rustdoc_local")
+        ));
+
+        let cross_args = vec![
+            s("--edition"),
+            s("2024"),
+            s("--test"),
+            s("--target"),
+            s("x86_64-pc-windows-msvc"),
+            s("src/lib.rs"),
+        ];
+        assert!(matches!(
+            classify_rustdoc_test_args(
+                &cross_args,
+                mdir,
+                Some(mdir),
+                None,
+                None,
+                &[],
+                "x86_64-unknown-linux-gnu",
+                "1.99.1",
+                linux_glibc(),
+                false,
+            ),
+            RustdocClassification::LocalOnly("windows_rustdoc_local")
+        ));
+    }
+
+    #[test]
+    fn rustdoc_new_build_dir_layout_keeps_sibling_native_dir_in_target() {
+        let dir = TempDir::new().unwrap();
+        let mdir = dir.path();
+        let profile_root = lexical_normalize(&mdir.join("target").join("shardc").join("release"));
+        let dep_dir = profile_root
+            .join("build")
+            .join("foo")
+            .join("532ce5775b25f75f")
+            .join("out");
+        let native_dir = profile_root
+            .join("build")
+            .join("sys")
+            .join("01a66baf870cb78c")
+            .join("out");
+
+        let args = vec![
+            s("--edition"),
+            s("2024"),
+            s("--crate-type"),
+            s("lib"),
+            s("--crate-name"),
+            s("foo"),
+            s("--test"),
+            s("-L"),
+            format!("dependency={}", dep_dir.display()),
+            s("-L"),
+            format!("native={}", native_dir.display()),
+            s("src/lib.rs"),
+        ];
+
+        let classified = match classify_rustdoc_test_args(
+            &args,
+            mdir,
+            Some(mdir),
+            None,
+            None,
+            &[],
+            "x86_64-unknown-linux-gnu",
+            "1.99.1",
+            linux_glibc(),
+            false,
+        ) {
+            RustdocClassification::Remote(c) => c,
+            RustdocClassification::LocalOnly(r) => panic!("expected Remote, got LocalOnly({r})"),
+        };
+
+        assert_eq!(classified.remote.derived_target_root, Some(profile_root));
+        assert!(!classified.remote.requires_external_native_linking);
+        assert!(classified.remote.external_native_search_dirs.is_empty());
+        assert!(
+            classified
+                .remote
+                .native_search_dirs
+                .iter()
+                .any(|d| d.path == native_dir),
+            "expected sibling native dir in native_search_dirs: {:?}",
+            classified.remote.native_search_dirs
+        );
     }
 }

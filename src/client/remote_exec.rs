@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +14,9 @@ use crate::cas::{
 };
 use crate::client::classify::{SearchDir, lexical_normalize};
 use crate::client::collect::{
-    WorkspaceRootManifest, append_in_target_native_so_stubs_sync, attach_ws_manifest_entry,
-    discover_workspace_root_manifest, remove_ws_manifest_entry,
+    WorkspaceExtraFile, WorkspaceRootManifest, append_in_target_native_so_stubs_sync,
+    attach_ws_extra_entries, attach_ws_manifest_entry, discover_workspace_root_manifest,
+    remove_ws_extra_entries, remove_ws_manifest_entry,
 };
 use crate::client::daemon::{
     ClusterCapabilities, PipelinedMetadataDelivery, RemoteDaemonOutcome,
@@ -35,8 +35,9 @@ use crate::client::remote_link::{
     upsert_sysroot_manifest_entries,
 };
 use crate::client::rewrite::{
-    PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep,
-    rewrite_dep_info_and_verify_env, rewrite_stderr, should_fallback_on_compile_error,
+    EnvDepMismatch, PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep,
+    rewrite_dep_info_and_verify_env_collecting_mismatches, rewrite_stderr,
+    should_fallback_on_compile_error,
 };
 use crate::client::sysroot::{
     BaseSysrootCacheData, ElfStubCache, ExternalLibRequest, SysrootFlavor,
@@ -53,12 +54,13 @@ use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
     ActionResult, BlobChunk, CANONICAL_PREFIX, DownloadBlobRequest, ExecuteRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, LinkMode,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, execute_event,
+    GetPresignedDownloadUrlsRequest, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
+    InlineBlob, InputFile, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    MAX_PRESIGNED_RPC_ITEMS, execute_event,
 };
 use crate::stub::{
-    ExecStubMetadata, StubArtifactKind, StubMetadata, is_exec_stub_eligible_output,
-    is_stub_eligible_output, write_exec_stub_atomic, write_stub_atomic,
+    ExecStubMetadata, ExecStubTarget, StubArtifactKind, StubMetadata, is_exec_stub_eligible_output,
+    is_stub_eligible_output, write_exec_stub_atomic, write_pe_exec_stub_atomic, write_stub_atomic,
 };
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 
@@ -345,8 +347,73 @@ pub(crate) struct EmittedPipelinedMetadata {
     pub(crate) rel_path: PathBuf,
     pub(crate) digest: String,
     pub(crate) rewritten_artifact_path: String,
-    /// See [`PathMapping::local_remap_args`].
-    pub(crate) local_remap_args: Vec<String>,
+    pub(crate) local_fallback_remap_args: Vec<String>,
+    pub(crate) forced_split_debuginfo: Option<&'static str>,
+    pub(crate) stripped_user_remap_prefixes: Vec<String>,
+}
+
+/// Translates canonical remote `--remap-path-prefix` flags (`/__shardc__/ws=...`,
+/// `/__shardc__/src=...`, `/__shardc__/out=...`) into host-equivalent `--remap-path-prefix`
+/// flags so a local `staged_fallback` build produces the exact same SVH as the pipelined
+/// remote `.rmeta`.
+pub(crate) fn host_equivalent_remap_args(
+    remote_remap_args: &[String],
+    mapping: &PathMapping,
+    cwd: &Path,
+) -> Vec<String> {
+    let cwd_norm = lexical_normalize(cwd);
+    let mut main_out = Vec::new();
+    let mut out_dir_out = Vec::new();
+    let mut seen_main: HashSet<(String, String)> = HashSet::new();
+    let mut seen_out_dir: HashSet<(String, String)> = HashSet::new();
+
+    let push_pair = |buf: &mut Vec<String>,
+                     seen: &mut HashSet<(String, String)>,
+                     from: &Path,
+                     to: &str| {
+        let from_str = from.display().to_string();
+        if seen.insert((from_str.clone(), to.to_string())) {
+            buf.push("--remap-path-prefix".to_string());
+            buf.push(format!("{from_str}={to}"));
+        }
+        if let Ok(canon) = std::fs::canonicalize(from)
+            && canon != from
+        {
+            let canon_str = canon.display().to_string();
+            if seen.insert((canon_str.clone(), to.to_string())) {
+                buf.push("--remap-path-prefix".to_string());
+                buf.push(format!("{canon_str}={to}"));
+            }
+        }
+    };
+
+    let mut i = 0usize;
+    while i < remote_remap_args.len() {
+        if remote_remap_args[i] == "--remap-path-prefix"
+            && let Some(spec) = remote_remap_args.get(i + 1)
+        {
+            if let Some(to) = spec.strip_prefix("/__shardc__/ws=") {
+                let host_root = mapping.canonical_ws_root.as_deref().unwrap_or(&cwd_norm);
+                push_pair(&mut main_out, &mut seen_main, host_root, to);
+            } else if let Some(to) = spec.strip_prefix("/__shardc__/src=") {
+                // Remap local cwd to <to> first so working_directory matches remote
+                // `/__shardc__/src=<to>`, then remap src_root=<to> last-match-wins.
+                push_pair(&mut main_out, &mut seen_main, &cwd_norm, to);
+                push_pair(&mut main_out, &mut seen_main, &mapping.src_root, to);
+            } else if let Some(to) = spec.strip_prefix("/__shardc__/out=")
+                && let Some(out_root) = mapping.out_dir_root.as_deref()
+            {
+                // Emit out_dir_root last so OUT_DIR under cwd wins over cwd=<to>.
+                push_pair(&mut out_dir_out, &mut seen_out_dir, out_root, to);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    main_out.extend(out_dir_out);
+    main_out
 }
 
 pub(crate) fn strip_emitted_metadata_json_line(
@@ -373,14 +440,13 @@ pub(crate) fn strip_emitted_metadata_json_line(
 pub(crate) fn handle_pipelined_metadata(
     delivery: PipelinedMetadataDelivery,
     mapping: &PathMapping,
-    normalized_args: &[String],
-    cwd: &Path,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
     dag_native_libs: &[NativeLibSpec],
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
     stream_stdio: bool,
+    local_fallback_remap_args: Vec<String>,
 ) -> Option<EmittedPipelinedMetadata> {
     // Not delivered early, so the finished result can still be refused for it.
     if !delivery.is_stub
@@ -429,10 +495,8 @@ pub(crate) fn handle_pipelined_metadata(
         let mut tmp = tempfile::NamedTempFile::new_in(dest_parent).ok()?;
         tmp.write_all(&delivery.data).ok()?;
         tmp.as_file().flush().ok()?;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))
-            .ok()?;
-        tmp.persist(&dest).ok()?;
+        crate::platform::set_file_unix_mode(tmp.as_file(), 0o644).ok()?;
+        tmp.into_temp_path().persist(&dest).ok()?;
     }
 
     if let Err(err) = dag_store.record(&delivery.digest, direct_dep_entries) {
@@ -475,7 +539,9 @@ pub(crate) fn handle_pipelined_metadata(
         rel_path,
         digest: delivery.digest,
         rewritten_artifact_path,
-        local_remap_args: mapping.local_remap_args(normalized_args, cwd),
+        local_fallback_remap_args,
+        forced_split_debuginfo: None,
+        stripped_user_remap_prefixes: Vec::new(),
     })
 }
 
@@ -523,6 +589,15 @@ pub(crate) fn materialize_remote_outputs(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedOutputInfo {
+    pub dest_path: PathBuf,
+    pub digest: String,
+    pub size_bytes: u64,
+    pub is_executable: bool,
+    pub mutated_by_postprocess: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn materialize_remote_outputs_with_cas_pins(
     result: &ActionResult,
@@ -536,7 +611,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
     emit_stubs: bool,
-    exec_stub_target: Option<(&Path, &str)>,
+    exec_stub_target: Option<ExecStubTarget<'_>>,
     is_proc_macro_crate: bool,
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
@@ -545,9 +620,61 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
 ) -> Result<WrapOutput, MaterializeError> {
+    materialize_remote_outputs_with_cas_pins_inner(
+        result,
+        output_blobs,
+        staged_output_files,
+        cas_pinned_digests,
+        &HashSet::new(),
+        mapping,
+        client_env,
+        dag_store,
+        direct_dep_entries,
+        pipelined_emitted,
+        stream_stdio,
+        emit_stubs,
+        exec_stub_target,
+        is_proc_macro_crate,
+        reject_manifest_path_env_dep,
+        reject_canonical_src_path_leak,
+        reject_canonical_out_path_leak,
+        dag_native_libs,
+        host_build_recipe,
+        shadow_taint_record,
+        None,
+    )
+    .map(|(out, _)| out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_remote_outputs_with_cas_pins_inner(
+    result: &ActionResult,
+    output_blobs: &HashMap<String, Vec<u8>>,
+    staged_output_files: &HashMap<String, PathBuf>,
+    cas_pinned_digests: &HashSet<String>,
+    disk_skipped_rel_paths: &HashSet<String>,
+    mapping: &PathMapping,
+    client_env: &HashMap<String, String>,
+    dag_store: &DagStore,
+    direct_dep_entries: &[DepEntry],
+    pipelined_emitted: Option<&EmittedPipelinedMetadata>,
+    stream_stdio: bool,
+    emit_stubs: bool,
+    exec_stub_target: Option<ExecStubTarget<'_>>,
+    is_proc_macro_crate: bool,
+    reject_manifest_path_env_dep: bool,
+    reject_canonical_src_path_leak: bool,
+    reject_canonical_out_path_leak: bool,
+    dag_native_libs: &[NativeLibSpec],
+    host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
+    mut env_dep_mismatches_out: Option<&mut Vec<EnvDepMismatch>>,
+) -> Result<(WrapOutput, Vec<MaterializedOutputInfo>), MaterializeError> {
     enum StagedContent<'a> {
         Stub(StubMetadata),
         ExecStub(ExecStubMetadata),
+        Omitted,
+        AlreadyOnDisk,
         Real {
             data: std::borrow::Cow<'a, [u8]>,
             is_executable: bool,
@@ -562,6 +689,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
         rel_path: PathBuf,
         content: StagedContent<'a>,
         digest: &'a str,
+        size_bytes: u64,
         kind: ArtifactKind,
     }
 
@@ -589,7 +717,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                 artifact_kind: StubArtifactKind::from_path(&rel_path),
                 linked_glibc,
             })
-        } else if let Some((_shebang, coord_url)) = exec_stub_target
+        } else if let Some(target) = exec_stub_target
             && is_exec_stub_eligible_output(&output.rel_path, output.is_executable)
         {
             CasStore::validate_digest(&output.digest)
@@ -597,8 +725,14 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
             StagedContent::ExecStub(ExecStubMetadata {
                 digest: output.digest.clone(),
                 size_bytes: output.size_bytes,
-                coordinator_url: coord_url.to_string(),
+                coordinator_url: target.coordinator_url().to_string(),
             })
+        } else if exec_stub_target.is_some() && crate::stub::is_dwo_output(&output.rel_path) {
+            StagedContent::Omitted
+        } else if disk_skipped_rel_paths.contains(&output.rel_path)
+            && crate::stub::is_dwo_output(&output.rel_path)
+        {
+            StagedContent::AlreadyOnDisk
         } else if let Some(raw) = output_blobs.get(&output.digest) {
             if raw.len() as u64 != output.size_bytes {
                 return Err(MaterializeError::Other(anyhow::anyhow!(
@@ -614,10 +748,18 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                 {
                     return Err(MaterializeError::ManifestEnvDep(key));
                 }
-                std::borrow::Cow::Owned(
-                    rewrite_dep_info_and_verify_env(raw, mapping, client_env)
-                        .map_err(MaterializeError::EnvDepMismatch)?,
-                )
+                let (rewritten, mismatches) =
+                    rewrite_dep_info_and_verify_env_collecting_mismatches(
+                        raw,
+                        mapping,
+                        client_env,
+                        env_dep_mismatches_out.is_some(),
+                    )
+                    .map_err(MaterializeError::EnvDepMismatch)?;
+                if let Some(out_vec) = env_dep_mismatches_out.as_deref_mut() {
+                    out_vec.extend(mismatches);
+                }
+                std::borrow::Cow::Owned(rewritten)
             } else {
                 std::borrow::Cow::Borrowed(raw.as_slice())
             };
@@ -649,8 +791,17 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                 {
                     return Err(MaterializeError::ManifestEnvDep(key));
                 }
-                let rewritten = rewrite_dep_info_and_verify_env(&raw, mapping, client_env)
+                let (rewritten, mismatches) =
+                    rewrite_dep_info_and_verify_env_collecting_mismatches(
+                        &raw,
+                        mapping,
+                        client_env,
+                        env_dep_mismatches_out.is_some(),
+                    )
                     .map_err(MaterializeError::EnvDepMismatch)?;
+                if let Some(out_vec) = env_dep_mismatches_out.as_deref_mut() {
+                    out_vec.extend(mismatches);
+                }
                 StagedContent::Real {
                     data: std::borrow::Cow::Owned(rewritten),
                     is_executable: output.is_executable,
@@ -671,6 +822,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
             rel_path,
             content,
             digest: &output.digest,
+            size_bytes: output.size_bytes,
             kind,
         });
     }
@@ -690,7 +842,11 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                 let data = fs::read(path).map_err(|e| MaterializeError::Other(e.into()))?;
                 crate::path_leak::scan_metadata_for_worker_job_paths(&data)
             }
-            StagedContent::Stub(_) | StagedContent::ExecStub(_) => Default::default(),
+            // The last two are only ever split debug info.
+            StagedContent::Stub(_)
+            | StagedContent::ExecStub(_)
+            | StagedContent::Omitted
+            | StagedContent::AlreadyOnDisk => Default::default(),
         });
     }
     if leaks.embeds_out && reject_canonical_out_path_leak {
@@ -756,6 +912,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
         }
     }
 
+    let mut materialized_outputs: Vec<MaterializedOutputInfo> = Vec::with_capacity(staged.len());
     for entry in &staged {
         if skip_tainted_rlib_rmeta_overwrite
             && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
@@ -770,13 +927,27 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
         }
         let dest = mapping.emit_root.join(&entry.rel_path);
         match &entry.content {
+            StagedContent::Omitted | StagedContent::AlreadyOnDisk => continue,
             StagedContent::Stub(meta) => {
                 write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
             }
             StagedContent::ExecStub(meta) => {
-                let (shebang, _) = exec_stub_target
+                let target = exec_stub_target
                     .expect("ExecStub content requires exec_stub_target");
-                write_exec_stub_atomic(&dest, shebang, meta).map_err(MaterializeError::Other)?;
+                match target {
+                    ExecStubTarget::UnixShebang { shebang, .. } => {
+                        write_exec_stub_atomic(&dest, shebang, meta)
+                            .map_err(MaterializeError::Other)?;
+                    }
+                    ExecStubTarget::WindowsPe {
+                        trampoline,
+                        target_hint,
+                        ..
+                    } => {
+                        write_pe_exec_stub_atomic(&dest, trampoline, meta, target_hint)
+                            .map_err(MaterializeError::Other)?;
+                    }
+                }
             }
             StagedContent::Real {
                 data,
@@ -795,15 +966,21 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                     .flush()
                     .map_err(|e| MaterializeError::Other(e.into()))?;
                 let mode = if *is_executable { 0o755 } else { 0o644 };
-                tmp.as_file()
-                    .set_permissions(fs::Permissions::from_mode(mode))
+                crate::platform::set_file_unix_mode(tmp.as_file(), mode)
                     .map_err(|e| MaterializeError::Other(e.into()))?;
                 let tmp_path = tmp.into_temp_path();
-                maybe_codesign_staged_macho(&tmp_path, *is_executable)
+                let mutated_by_postprocess = maybe_codesign_staged_macho(&tmp_path, *is_executable)
                     .map_err(MaterializeError::Other)?;
                 tmp_path
                     .persist(&dest)
                     .map_err(|e| MaterializeError::Other(e.error.into()))?;
+                materialized_outputs.push(MaterializedOutputInfo {
+                    dest_path: dest,
+                    digest: entry.digest.to_string(),
+                    size_bytes: entry.size_bytes,
+                    is_executable: *is_executable,
+                    mutated_by_postprocess,
+                });
             }
             StagedContent::StagedFile {
                 path,
@@ -813,14 +990,14 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                     anyhow::anyhow!("output path {} has no parent", dest.display())
                 })?;
                 fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
-                if cas_pinned_digests.contains(entry.digest) {
+                let mutated_by_postprocess = if cas_pinned_digests.contains(entry.digest) {
                     crate::client::materialize::reflink_or_copy_to_dest_atomic(
                         path,
                         &dest,
                         *is_executable,
                         None,
                     )
-                    .map_err(MaterializeError::Other)?;
+                    .map_err(MaterializeError::Other)?
                 } else {
                     let rem = staged_digest_uses.get_mut(entry.digest).ok_or_else(|| {
                         anyhow::anyhow!("missing staged digest count for {}", entry.digest)
@@ -828,23 +1005,32 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                     if *rem > 1 {
                         *rem -= 1;
                         copy_staged_to_dest_atomic(path, &dest, *is_executable, false)
-                            .map_err(MaterializeError::Other)?;
+                            .map_err(MaterializeError::Other)?
                     } else {
                         let mode = if *is_executable { 0o755 } else { 0o644 };
-                        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                        crate::platform::set_unix_mode(path, mode)
                             .map_err(|e| MaterializeError::Other(e.into()))?;
-                        maybe_codesign_staged_macho(path, *is_executable)
+                        let mut mutated = maybe_codesign_staged_macho(path, *is_executable)
                             .map_err(MaterializeError::Other)?;
                         match fs::rename(path, &dest) {
                             Ok(()) => {}
-                            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                                copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
-                                    .map_err(MaterializeError::Other)?;
+                            Err(e) if crate::platform::is_cross_device_link_error(&e) => {
+                                mutated |=
+                                    copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
+                                        .map_err(MaterializeError::Other)?;
                             }
                             Err(e) => return Err(MaterializeError::Other(e.into())),
                         }
+                        mutated
                     }
-                }
+                };
+                materialized_outputs.push(MaterializedOutputInfo {
+                    dest_path: dest,
+                    digest: entry.digest.to_string(),
+                    size_bytes: entry.size_bytes,
+                    is_executable: *is_executable,
+                    mutated_by_postprocess,
+                });
             }
         }
     }
@@ -887,9 +1073,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                     "failed to record remote DAG native_libs"
                 );
             }
-        } else if is_proc_macro_crate
-            && matches!(entry.kind, ArtifactKind::So | ArtifactKind::Dylib)
-        {
+        } else if is_proc_macro_crate && entry.kind.is_host_dylib() {
             if let Err(err) = dag_store.record(entry.digest, &[]) {
                 tracing::warn!(
                     error = %err,
@@ -929,7 +1113,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
             }
             if matches!(
                 entry.kind,
-                ArtifactKind::Rlib | ArtifactKind::Rmeta | ArtifactKind::Dylib
+                ArtifactKind::Rlib | ArtifactKind::Rmeta | ArtifactKind::Dylib | ArtifactKind::Dll
             ) && let Err(err) = dag_store.record_build_recipe(entry.digest, recipe)
             {
                 tracing::warn!(
@@ -949,12 +1133,17 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
     {
         stderr = strip_emitted_metadata_json_line(&stderr, &pm.rewritten_artifact_path);
     }
-    Ok(WrapOutput {
-        exit_code: result.exit_code,
-        stdout: result.stdout.clone(),
-        stderr,
-    })
+    Ok((
+        WrapOutput {
+            exit_code: result.exit_code,
+            stdout: result.stdout.clone(),
+            stderr,
+        },
+        materialized_outputs,
+    ))
 }
+
+const DIRECT_DOWNLOAD_STAGE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_remote_success(
@@ -991,23 +1180,88 @@ pub(crate) async fn finalize_remote_success(
     .into_iter()
     .collect();
 
-    let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut requested: HashSet<&str> = HashSet::new();
+    let mut missing_remote_digests: Vec<String> = Vec::new();
     for output in &result.outputs {
         if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
             continue;
         }
-        if let Some(existing) = output_blobs.get(&output.digest) {
-            if existing.len() as u64 != output.size_bytes {
+        if preloaded.contains_key(&output.digest) {
+            continue;
+        }
+        if requested.insert(output.digest.as_str()) {
+            missing_remote_digests.push(output.digest.clone());
+        }
+    }
+
+    let mut presigned_urls: HashMap<String, String> = HashMap::new();
+    if !missing_remote_digests.is_empty() {
+        for chunk in missing_remote_digests.chunks(MAX_PRESIGNED_RPC_ITEMS) {
+            let mut client = cas_client.clone();
+            match client
+                .get_presigned_download_urls(GetPresignedDownloadUrlsRequest {
+                    digests: chunk.to_vec(),
+                })
+                .await
+            {
+                Ok(resp) => {
+                    for entry in resp.into_inner().urls {
+                        if !requested.contains(entry.digest.as_str()) {
+                            continue;
+                        }
+                        if let Err(err) =
+                            crate::client::daemon::validate_presigned_download_url(&entry.url)
+                        {
+                            tracing::debug!(
+                                digest = %entry.digest,
+                                error = %err,
+                                "ignoring invalid presigned download URL"
+                            );
+                            continue;
+                        }
+                        presigned_urls.insert(entry.digest, entry.url);
+                    }
+                }
+                Err(status) if status.code() == Code::Unimplemented => {
+                    tracing::debug!(
+                        "GetPresignedDownloadUrls unimplemented; falling back to gRPC CAS"
+                    );
+                    break;
+                }
+                Err(status) => {
+                    tracing::debug!(
+                        code = ?status.code(),
+                        message = %status.message(),
+                        "GetPresignedDownloadUrls failed; falling back to gRPC CAS"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut staged_output_files: HashMap<String, PathBuf> = HashMap::new();
+    let mut seen_sizes: HashMap<String, u64> = HashMap::new();
+    let mut staging_dir: Option<tempfile::TempDir> = None;
+    let mut http_client: Option<reqwest::Client> = None;
+
+    for output in &result.outputs {
+        if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
+            continue;
+        }
+        if let Some(&existing_size) = seen_sizes.get(&output.digest) {
+            if existing_size != output.size_bytes {
                 return Err(MaterializeError::Other(anyhow::anyhow!(
                     "duplicate output digest {} size mismatch: cached {} vs {}",
                     output.digest,
-                    existing.len(),
+                    existing_size,
                     output.size_bytes
                 )));
             }
             continue;
         }
-        let data = if let Some(inlined) = preloaded.remove(&output.digest) {
+        if let Some(inlined) = preloaded.remove(&output.digest) {
             if inlined.len() as u64 != output.size_bytes {
                 return Err(MaterializeError::Other(anyhow::anyhow!(
                     "inline output digest {} size mismatch: expected {}, got {}",
@@ -1016,18 +1270,98 @@ pub(crate) async fn finalize_remote_success(
                     inlined.len()
                 )));
             }
-            inlined
+            seen_sizes.insert(output.digest.clone(), output.size_bytes);
+            output_blobs.insert(output.digest.clone(), inlined);
+            continue;
+        }
+
+        let presigned_url: Option<&str> = presigned_urls.get(&output.digest).map(String::as_str);
+        let use_staged =
+            presigned_url.is_some() || output.size_bytes > DIRECT_DOWNLOAD_STAGE_THRESHOLD_BYTES;
+
+        if use_staged {
+            let stage_dir_path = match staging_dir.as_ref() {
+                Some(dir) => dir.path(),
+                None => {
+                    fs::create_dir_all(&mapping.emit_root)
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                    let dir = tempfile::Builder::new()
+                        .prefix(".mr-direct-stage-")
+                        .tempdir_in(&mapping.emit_root)
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                    staging_dir.insert(dir).path()
+                }
+            };
+
+            let mut staged_path: Option<PathBuf> = None;
+            if let Some(url) = presigned_url {
+                let http = http_client
+                    .get_or_insert_with(crate::client::daemon::build_presigned_http_client);
+                match crate::client::daemon::download_verified_blob_from_presigned_url_to_staging(
+                    http,
+                    url,
+                    &output.digest,
+                    output.size_bytes,
+                    stage_dir_path,
+                    None,
+                )
+                .await
+                {
+                    Ok(path) => {
+                        staged_path = Some(path);
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            digest = %output.digest,
+                            error = %err,
+                            "presigned download failed; falling back to gRPC CAS"
+                        );
+                    }
+                }
+            }
+
+            let staged_path = match staged_path {
+                Some(path) => path,
+                None => {
+                    crate::client::daemon::download_verified_blob_to_file_with_options(
+                        cas_client,
+                        &output.digest,
+                        output.size_bytes,
+                        stage_dir_path,
+                        None,
+                        None,
+                        None,
+                        0,
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        crate::client::daemon::OutputDownloadError::NotFound(d) => {
+                            MaterializeError::NotFound(d)
+                        }
+                        crate::client::daemon::OutputDownloadError::Transport(s) => {
+                            MaterializeError::Other(s.into())
+                        }
+                        crate::client::daemon::OutputDownloadError::Other(e) => {
+                            MaterializeError::Other(e)
+                        }
+                    })?
+                }
+            };
+
+            seen_sizes.insert(output.digest.clone(), output.size_bytes);
+            staged_output_files.insert(output.digest.clone(), staged_path);
         } else {
-            download_verified_blob(cas_client, &output.digest, output.size_bytes).await?
-        };
-        output_blobs.insert(output.digest.clone(), data);
+            let data =
+                download_verified_blob(cas_client, &output.digest, output.size_bytes).await?;
+            seen_sizes.insert(output.digest.clone(), output.size_bytes);
+            output_blobs.insert(output.digest.clone(), data);
+        }
     }
 
-    let empty_staged = HashMap::new();
-    materialize_remote_outputs(
+    let out = materialize_remote_outputs(
         result,
         &output_blobs,
-        &empty_staged,
+        &staged_output_files,
         mapping,
         client_env,
         dag_store,
@@ -1042,7 +1376,9 @@ pub(crate) async fn finalize_remote_success(
         dag_native_libs,
         host_build_recipe,
         shadow_taint_record,
-    )
+    );
+    drop(staging_dir);
+    out
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1050,12 +1386,17 @@ pub(crate) struct PipelinedLearnedHints {
     pub manifest_env_key: Option<&'static str>,
     pub canonical_src_path_leak: bool,
     pub canonical_out_path_leak: bool,
+    /// Sorted, deduplicated env keys that hit `EnvDepMismatch` after pipelined `.rmeta`
+    /// had already been emitted (kept SVH-consistent remote `.rlib` for this build;
+    /// recorded in daemon `learned_env` so subsequent builds forward or defer pipelining).
+    pub env_dep_mismatch_keys: Vec<String>,
 }
 
 pub(crate) enum FinalizeRemoteOutcome {
     Completed {
         output: WrapOutput,
         pipelined_learned_hints: PipelinedLearnedHints,
+        materialized_outputs: Vec<MaterializedOutputInfo>,
     },
     RetryWithoutTreeBundles,
     Fallback {
@@ -1083,7 +1424,7 @@ pub(crate) fn try_finalize_remote(
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
     emit_stubs: bool,
-    exec_stub_target: Option<(&Path, &str)>,
+    exec_stub_target: Option<ExecStubTarget<'_>>,
     is_proc_macro_crate: bool,
     is_test_crate: bool,
     reject_manifest_path_env_dep: bool,
@@ -1111,6 +1452,7 @@ pub(crate) fn try_finalize_remote(
             was_sharded,
             cas_retained,
             stats,
+            disk_skipped_rel_paths,
         }) => {
             if let Some(t) = trace.as_deref_mut() {
                 t.merge_remote_stats(&stats);
@@ -1126,11 +1468,13 @@ pub(crate) fn try_finalize_remote(
                 let effective_reject_out_leak =
                     reject_canonical_out_path_leak && !pipelined_already_emitted;
                 let effective_exec_stub = if cas_retained { exec_stub_target } else { None };
-                let mat_res = materialize_remote_outputs_with_cas_pins(
+                let mut env_dep_mismatches: Vec<EnvDepMismatch> = Vec::new();
+                let mat_res = materialize_remote_outputs_with_cas_pins_inner(
                     &result,
                     &output_blobs,
                     &staged_output_files,
                     &cas_pinned_digests,
+                    &disk_skipped_rel_paths,
                     mapping,
                     client_env,
                     dag_store,
@@ -1146,6 +1490,11 @@ pub(crate) fn try_finalize_remote(
                     dag_native_libs,
                     host_build_recipe,
                     shadow_taint_record,
+                    if pipelined_already_emitted {
+                        Some(&mut env_dep_mismatches)
+                    } else {
+                        None
+                    },
                 );
                 let pipelined_learned_hints = if mat_res.is_ok() && pipelined_already_emitted {
                     let manifest_env_key = if reject_manifest_path_env_dep {
@@ -1168,21 +1517,28 @@ pub(crate) fn try_finalize_remote(
                     } else {
                         None
                     };
+                    let mut env_dep_mismatch_keys: Vec<String> =
+                        env_dep_mismatches.into_iter().map(|m| m.key).collect();
+                    env_dep_mismatch_keys.sort();
+                    env_dep_mismatch_keys.dedup();
                     let hints = PipelinedLearnedHints {
                         manifest_env_key,
                         canonical_src_path_leak: reject_canonical_src_path_leak
                             && result.embeds_canonical_src_path,
                         canonical_out_path_leak: reject_canonical_out_path_leak
                             && result.embeds_canonical_out_path,
+                        env_dep_mismatch_keys,
                     };
                     if hints.manifest_env_key.is_some()
                         || hints.canonical_src_path_leak
                         || hints.canonical_out_path_leak
+                        || !hints.env_dep_mismatch_keys.is_empty()
                     {
                         tracing::warn!(
                             manifest_env_key = ?hints.manifest_env_key,
                             canonical_src_path_leak = hints.canonical_src_path_leak,
                             canonical_out_path_leak = hints.canonical_out_path_leak,
+                            env_dep_mismatch_keys = ?hints.env_dep_mismatch_keys,
                             "pipelined .rmeta was already emitted; keeping SVH-consistent remote .rlib and recording learned env keys for subsequent builds"
                         );
                     }
@@ -1192,7 +1548,7 @@ pub(crate) fn try_finalize_remote(
                 };
                 drop(uds_claim_guard);
                 match mat_res {
-                    Ok(out) => {
+                    Ok((out, materialized_outputs)) => {
                         if let Some(t) = trace {
                             let outcome = if from_action_cache {
                                 "remote_hit"
@@ -1206,6 +1562,7 @@ pub(crate) fn try_finalize_remote(
                         return FinalizeRemoteOutcome::Completed {
                             output: out,
                             pipelined_learned_hints,
+                            materialized_outputs,
                         };
                     }
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
@@ -1214,7 +1571,8 @@ pub(crate) fn try_finalize_remote(
                             "remote output failed # env-dep verification; falling back locally"
                         );
                         if mismatch.expected_local != mismatch.observed_remote
-                            && client_env.contains_key(&mismatch.key)
+                            && crate::client::env::get_env_for_platform(client_env, &mismatch.key)
+                                .is_some()
                         {
                             fallback_missing_env_keys = vec![mismatch.key.clone()];
                         }
@@ -1403,6 +1761,7 @@ pub(crate) fn try_finalize_remote(
                             stderr,
                         },
                         pipelined_learned_hints: PipelinedLearnedHints::default(),
+                        materialized_outputs: Vec::new(),
                     };
                 }
             }
@@ -1475,6 +1834,7 @@ pub(crate) fn try_finalize_remote(
             return FinalizeRemoteOutcome::Completed {
                 output: missing_stub_wrap_output(&missing_stubs, dag_store, stream_stdio),
                 pipelined_learned_hints: PipelinedLearnedHints::default(),
+                materialized_outputs: Vec::new(),
             };
         }
         Err(err) => {
@@ -1623,6 +1983,16 @@ pub(crate) fn portable_canonical_remap_args(
     args
 }
 
+pub(crate) fn append_emit_dir_remap_arg(
+    remap_args: &mut Vec<String>,
+    emit_remap_target: Option<&str>,
+) {
+    if let Some(target) = emit_remap_target {
+        remap_args.push("--remap-path-prefix".to_string());
+        remap_args.push(format!("{CANONICAL_PREFIX}/emit={target}"));
+    }
+}
+
 fn is_split_debuginfo_codegen_kv(val: &str) -> bool {
     let key = match val.split_once('=') {
         Some((k, _)) => k,
@@ -1735,6 +2105,10 @@ pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) forced_split_debuginfo: Option<&'static str>,
     pub(crate) clippy_env_options: Option<ClippyEnvOptions<'a>>,
     pub(crate) ws_manifest: Option<&'a WorkspaceRootManifest>,
+    pub(crate) ws_extra_files: &'a [WorkspaceExtraFile],
+    pub(crate) transparent_thinlto_eligible_args: bool,
+    pub(crate) stripped_linker_plugin_lto: bool,
+    pub(crate) emit_remap_target: Option<&'a str>,
 }
 
 /// Returns `Some(real_ws_root_string)` iff `wm.host_path.parent()` is a valid strict
@@ -1846,6 +2220,7 @@ fn apply_direct_layout_and_env(
     preserve_out_dir_env_path: bool,
     has_workspace_layout_worker: bool,
     has_ws_manifest_worker: bool,
+    has_ws_extra_files_worker: bool,
     has_real_ws_manifest_worker: bool,
 ) {
     let ws_rel = if preserve_manifest_env_paths
@@ -1881,7 +2256,7 @@ fn apply_direct_layout_and_env(
         manifest_env_ctx.clippy_env_options,
     )
     .env_vars;
-    let remap_args = portable_canonical_remap_args(
+    let mut remap_args = portable_canonical_remap_args(
         manifest_dir,
         manifest_env_ctx.input_rs_is_relative,
         manifest_env_ctx.is_workspace_crate,
@@ -1890,6 +2265,7 @@ fn apply_direct_layout_and_env(
         ws_rel.is_some(),
         manifest_env_ctx.out_dir_env.is_some() && !preserve_out_dir_env_path,
     );
+    append_emit_dir_remap_arg(&mut remap_args, manifest_env_ctx.emit_remap_target);
     req.normalized_args = finalize_remote_normalized_args(
         manifest_env_ctx.base_normalized_args.to_vec(),
         manifest_env_ctx.input_rs_arg_idx,
@@ -1899,6 +2275,20 @@ fn apply_direct_layout_and_env(
         manifest_env_ctx.extra_dep_args,
         manifest_env_ctx.forced_split_debuginfo,
     );
+    let removed_ws_extra_bytes: u64 = manifest_env_ctx
+        .ws_extra_files
+        .iter()
+        .filter(|f| {
+            let canon = format!("{}{}", crate::action_key::WS_EXTRA_PREFIX, f.ws_rel_path);
+            req.input_manifest
+                .iter()
+                .any(|entry| entry.canonical_path == canon)
+        })
+        .map(|f| f.bytes.len() as u64)
+        .sum();
+    if remove_ws_extra_entries(&mut req.input_manifest) {
+        req.source_bytes = req.source_bytes.saturating_sub(removed_ws_extra_bytes);
+    }
     let want_canonical_ws = !preserve_manifest_env_paths
         && has_ws_manifest_worker
         && ws_rel
@@ -1950,6 +2340,34 @@ fn apply_direct_layout_and_env(
         }
         req.real_ws_manifest_root.clear();
         mapping.ws_manifest_host_path = None;
+    }
+    if !preserve_manifest_env_paths
+        && has_ws_extra_files_worker
+        && ws_rel.as_deref().is_some_and(|r| !r.is_empty())
+        && !manifest_env_ctx.ws_extra_files.is_empty()
+    {
+        let mut remaining_budget = config
+            .client
+            .max_source_bytes
+            .saturating_sub(req.source_bytes);
+        let mut fitting_count = 0usize;
+        let mut added_bytes = 0u64;
+        for f in manifest_env_ctx.ws_extra_files {
+            let len = f.bytes.len() as u64;
+            if len > remaining_budget {
+                break;
+            }
+            remaining_budget -= len;
+            added_bytes = added_bytes.saturating_add(len);
+            fitting_count += 1;
+        }
+        if fitting_count > 0 {
+            attach_ws_extra_entries(
+                &mut req.input_manifest,
+                &manifest_env_ctx.ws_extra_files[..fitting_count],
+            );
+            req.source_bytes = req.source_bytes.saturating_add(added_bytes);
+        }
     }
     mapping.canonical_manifest_dir = canon_mdir;
     mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(cwd));
@@ -2058,7 +2476,7 @@ pub(crate) async fn try_remote_execute(
     };
 
     if is_remote_link
-        && crate::worker::toolchain::is_darwin_target(&req.target_triple)
+        && crate::toolchain::is_darwin_target(&req.target_triple)
         && debuginfo_enabled
         && !caps.has_darwin_dsymutil_worker
     {
@@ -2101,16 +2519,21 @@ pub(crate) async fn try_remote_execute(
         preserve_out_dir_env_path,
         caps.has_workspace_layout_worker,
         caps.has_ws_manifest_worker,
+        caps.has_ws_extra_files_worker,
         caps.has_real_ws_manifest_worker,
     );
 
     if is_remote_link {
+        let requires_bundled_rust_lld =
+            crate::action_key::args_have_linker_plugin_lto(&req.normalized_args)
+                || manifest_env_ctx.stripped_linker_plugin_lto;
         base_data = if should_prepare_base_sysroot(
             is_proc_macro_crate,
             &req.target_triple,
             req.client_glibc,
-            caps,
+            &caps,
             needs_external_sysroot,
+            requires_bundled_rust_lld,
         ) {
             let target = req.target_triple.clone();
             tokio::task::spawn_blocking(move || build_client_base_sysroot_with_data(&target))
@@ -2185,9 +2608,10 @@ pub(crate) async fn try_remote_execute(
             is_proc_macro_crate,
             &req.target_triple,
             req.client_glibc,
-            caps,
+            &caps,
             initial_sysroot_bundle.is_some(),
             needs_external_sysroot,
+            requires_bundled_rust_lld,
         ) else {
             tracing::debug!(
                 is_proc_macro = is_proc_macro_crate,
@@ -2218,8 +2642,9 @@ pub(crate) async fn try_remote_execute(
         };
         if selected == LinkMode::ClientVirtualSysroot {
             if !is_proc_macro_crate
-                && (!crate::worker::toolchain::is_darwin_target(&req.target_triple)
+                && (!crate::toolchain::is_darwin_target(&req.target_triple)
                     || !debuginfo_enabled)
+                && manifest_env_ctx.emit_remap_target.is_none()
             {
                 req.allow_cgu_sharding =
                     should_allow_cgu_sharding(config.client.cgu_sharding, false);
@@ -2249,10 +2674,35 @@ pub(crate) async fn try_remote_execute(
                     reason: Some("in_target_native_stubs_failed".to_string()),
                 });
             }
+            req.thinlto_mode = crate::client::remote_link::select_request_thinlto_mode(
+                config.client.transparent_thinlto,
+                manifest_env_ctx.transparent_thinlto_eligible_args,
+                manifest_env_ctx.stripped_linker_plugin_lto,
+                matches!(
+                    config.client.thinlto_scope,
+                    crate::config::ThinLtoScope::FullLibs
+                        | crate::config::ThinLtoScope::WorkspaceLibs
+                        | crate::config::ThinLtoScope::Allowlist
+                ),
+                selected_mode,
+                &req.target_triple,
+                &req.llvm_version,
+                Some(&caps),
+            );
+            if manifest_env_ctx.stripped_linker_plugin_lto
+                && req.thinlto_mode == crate::proto::ThinLtoMode::Default as i32
+            {
+                return Ok(RemoteExecuteOutcome::Fallback {
+                    disable_shardable_fallback: preserve_manifest_env_paths
+                        || preserve_out_dir_env_path,
+                    reason: Some("stripped_linker_plugin_lto_requires_dtlto_leader".to_string()),
+                });
+            }
         }
     }
 
     let mut reactive_retry_count: u8 = 0;
+    let mut transparent_dtlto_retry_done = false;
     'reactive: loop {
         let reject_manifest_path_env_dep =
             !preserve_manifest_env_paths && (is_test_crate || can_mount_real_manifest);
@@ -2342,6 +2792,7 @@ pub(crate) async fn try_remote_execute(
                                 preserve_out_dir_env_path,
                                 caps.has_workspace_layout_worker,
                                 caps.has_ws_manifest_worker,
+                                caps.has_ws_extra_files_worker,
                                 caps.has_real_ws_manifest_worker,
                             );
                             continue 'reactive;
@@ -2385,6 +2836,7 @@ pub(crate) async fn try_remote_execute(
                                 true,
                                 caps.has_workspace_layout_worker,
                                 caps.has_ws_manifest_worker,
+                                caps.has_ws_extra_files_worker,
                                 caps.has_real_ws_manifest_worker,
                             );
                             continue 'reactive;
@@ -2421,6 +2873,7 @@ pub(crate) async fn try_remote_execute(
                                 preserve_out_dir_env_path,
                                 caps.has_workspace_layout_worker,
                                 caps.has_ws_manifest_worker,
+                                caps.has_ws_extra_files_worker,
                                 caps.has_real_ws_manifest_worker,
                             );
                             continue 'reactive;
@@ -2442,6 +2895,18 @@ pub(crate) async fn try_remote_execute(
             && let Some(wm) = manifest_env_ctx.ws_manifest
         {
             blobs.insert(wm.digest.clone(), wm.bytes.clone());
+        }
+        if crate::action_key::request_has_ws_extra_files(&req) {
+            for f in manifest_env_ctx.ws_extra_files {
+                let canon = format!("{}{}", crate::action_key::WS_EXTRA_PREFIX, f.ws_rel_path);
+                if req
+                    .input_manifest
+                    .iter()
+                    .any(|entry| entry.canonical_path == canon)
+                {
+                    blobs.insert(f.digest.clone(), f.bytes.clone());
+                }
+            }
         }
 
         let mut all_digests: Vec<String> = Vec::with_capacity(blobs.len() + stub_input_paths.len());
@@ -2593,6 +3058,7 @@ pub(crate) async fn try_remote_execute(
                                             preserve_out_dir_env_path,
                                             caps.has_workspace_layout_worker,
                                             caps.has_ws_manifest_worker,
+                                            caps.has_ws_extra_files_worker,
                                             caps.has_real_ws_manifest_worker,
                                         );
                                         continue 'reactive;
@@ -2636,6 +3102,7 @@ pub(crate) async fn try_remote_execute(
                                             true,
                                             caps.has_workspace_layout_worker,
                                             caps.has_ws_manifest_worker,
+                                            caps.has_ws_extra_files_worker,
                                             caps.has_real_ws_manifest_worker,
                                         );
                                         continue 'reactive;
@@ -2672,6 +3139,7 @@ pub(crate) async fn try_remote_execute(
                                             preserve_out_dir_env_path,
                                             caps.has_workspace_layout_worker,
                                             caps.has_ws_manifest_worker,
+                                            caps.has_ws_extra_files_worker,
                                             caps.has_real_ws_manifest_worker,
                                         );
                                         continue 'reactive;
@@ -2753,6 +3221,22 @@ pub(crate) async fn try_remote_execute(
                         });
                     }
                     Some(execute_event::Event::UnavailableReason(reason)) => {
+                        if matches!(
+                            req.thinlto_mode,
+                            x if x == crate::proto::ThinLtoMode::TransparentDtlto as i32
+                                || x == crate::proto::ThinLtoMode::ScopedRlibDtlto as i32
+                        ) && !transparent_dtlto_retry_done
+                            && !manifest_env_ctx.stripped_linker_plugin_lto
+                            && reason.to_ascii_lowercase().contains("no eligible")
+                        {
+                            tracing::debug!(
+                                %reason,
+                                "transparent DTLTO had no eligible worker; retrying once with ThinLtoMode::Default"
+                            );
+                            req.thinlto_mode = crate::proto::ThinLtoMode::Default as i32;
+                            transparent_dtlto_retry_done = true;
+                            continue 'reactive;
+                        }
                         tracing::warn!(%reason, "coordinator unavailable for job");
                         return Ok(RemoteExecuteOutcome::Fallback {
                             disable_shardable_fallback: preserve_manifest_env_paths
@@ -2865,5 +3349,1222 @@ pub(crate) async fn try_remote_execute(
                 || preserve_out_dir_env_path,
             reason: Some("direct_remote_fallback".to_string()),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::transport::Endpoint;
+    use tonic::transport::server::TcpIncoming;
+
+    use crate::proto::cas_service_server::{CasService, CasServiceServer};
+    use crate::proto::{
+        BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+        ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse, FindMissingBlobsResponse,
+        GetPresignedDownloadUrlsResponse, OutputFile, PresignedBlobUrl,
+        ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse, RenewSessionLeaseRequest,
+        RenewSessionLeaseResponse, RequestPresignedUploadUrlsRequest,
+        RequestPresignedUploadUrlsResponse, UploadBlobResponse,
+    };
+
+    #[derive(Clone)]
+    enum MockHttpRoute {
+        Ok(Vec<u8>),
+        Status(u16),
+    }
+
+    async fn spawn_mock_http_server(
+        routes: HashMap<String, MockHttpRoute>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Arc::new(routes);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&req_buf);
+                    let raw_target = req_line
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path = raw_target.split('?').next().unwrap_or(raw_target);
+                    match routes.get(path) {
+                        Some(MockHttpRoute::Ok(body)) => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        Some(MockHttpRoute::Status(code)) => {
+                            let header = format!(
+                                "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        None => {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+        (base_url, task)
+    }
+
+    struct DirectMockCas {
+        blobs: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        presigned_urls: Arc<std::sync::Mutex<HashMap<String, String>>>,
+        presigned_unimplemented: Arc<AtomicBool>,
+        download_calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl CasService for DirectMockCas {
+        async fn find_missing_blobs(
+            &self,
+            _request: tonic::Request<FindMissingBlobsRequest>,
+        ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn upload_blob(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type UploadBlobLiveStream = ReceiverStream<Result<crate::proto::UploadBlobLiveAck, tonic::Status>>;
+
+        async fn upload_blob_live(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+        async fn download_blob(
+            &self,
+            request: tonic::Request<DownloadBlobRequest>,
+        ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+            self.download_calls.fetch_add(1, Ordering::SeqCst);
+            let digest = request.into_inner().digest;
+            let bytes = {
+                let guard = self.blobs.lock().unwrap();
+                guard.get(&digest).cloned()
+            };
+            let Some(bytes) = bytes else {
+                return Err(tonic::Status::not_found(digest));
+            };
+            let chunks = encode_blob_chunks(&digest, &bytes)
+                .map_err(|e| tonic::Status::internal(e.to_string()))?;
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                for c in chunks {
+                    let _ = tx.send(Ok(c)).await;
+                }
+            });
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+        }
+
+        async fn batch_upload_blobs(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type BatchDownloadBlobsStream =
+            ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+
+        async fn batch_download_blobs(
+            &self,
+            _request: tonic::Request<BatchDownloadBlobsRequest>,
+        ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn renew_session_lease(
+            &self,
+            _request: tonic::Request<RenewSessionLeaseRequest>,
+        ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn release_session_lease(
+            &self,
+            _request: tonic::Request<ReleaseSessionLeaseRequest>,
+        ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn get_presigned_download_urls(
+            &self,
+            request: tonic::Request<GetPresignedDownloadUrlsRequest>,
+        ) -> Result<tonic::Response<GetPresignedDownloadUrlsResponse>, tonic::Status> {
+            if self.presigned_unimplemented.load(Ordering::SeqCst) {
+                return Err(tonic::Status::unimplemented("presigned disabled"));
+            }
+            let urls_map = self.presigned_urls.lock().unwrap();
+            let blobs_map = self.blobs.lock().unwrap();
+            let mut urls = Vec::new();
+            for digest in request.into_inner().digests {
+                if let Some(url) = urls_map.get(&digest) {
+                    let raw_size_bytes = blobs_map.get(&digest).map_or(0, |b| b.len() as u64);
+                    urls.push(PresignedBlobUrl {
+                        digest,
+                        url: url.clone(),
+                        raw_size_bytes,
+                        expires_at_unix_secs: 0,
+                    });
+                }
+            }
+            Ok(tonic::Response::new(GetPresignedDownloadUrlsResponse { urls }))
+        }
+
+        async fn request_presigned_upload_urls(
+            &self,
+            _request: tonic::Request<RequestPresignedUploadUrlsRequest>,
+        ) -> Result<tonic::Response<RequestPresignedUploadUrlsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn confirm_presigned_uploads(
+            &self,
+            _request: tonic::Request<ConfirmPresignedUploadsRequest>,
+        ) -> Result<tonic::Response<ConfirmPresignedUploadsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    fn assert_no_direct_stage_dirs(emit_root: &Path) {
+        if !emit_root.exists() {
+            return;
+        }
+        let leftovers: Vec<_> = fs::read_dir(emit_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".mr-direct-stage-"))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected zero .mr-direct-stage-* dirs in {}, found {:?}",
+            emit_root.display(),
+            leftovers
+        );
+    }
+
+    fn make_action_result(outputs: Vec<OutputFile>) -> ActionResult {
+        ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs,
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        }
+    }
+
+    fn describe_materialize_err(err: &MaterializeError) -> String {
+        match err {
+            MaterializeError::NotFound(d) => format!("NotFound({d})"),
+            MaterializeError::EnvDepMismatch(e) => format!("EnvDepMismatch({})", e.key),
+            MaterializeError::ManifestEnvDep(k) => format!("ManifestEnvDep({k})"),
+            MaterializeError::CanonicalOutPathLeak => "CanonicalOutPathLeak".to_string(),
+            MaterializeError::CanonicalSrcPathLeak => "CanonicalSrcPathLeak".to_string(),
+            MaterializeError::Other(e) => format!("Other({e:#})"),
+        }
+    }
+
+    fn unwrap_materialize(res: Result<WrapOutput, MaterializeError>) -> WrapOutput {
+        match res {
+            Ok(out) => out,
+            Err(err) => panic!("unexpected MaterializeError: {}", describe_materialize_err(&err)),
+        }
+    }
+
+    fn unwrap_materialize_err(res: Result<WrapOutput, MaterializeError>) -> MaterializeError {
+        match res {
+            Ok(out) => panic!("expected MaterializeError, got Ok(exit={})", out.exit_code),
+            Err(err) => err,
+        }
+    }
+
+    #[tokio::test]
+    async fn finalize_remote_success_streams_presigned_download_and_falls_back_to_grpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("src");
+        fs::create_dir_all(&src_root).unwrap();
+        let dag_store = DagStore::new(dir.path().join("dag"));
+        let env = HashMap::new();
+
+        // Prepare payloads for all sub-cases.
+        let ok_bin = b"#!/bin/sh\necho hello-presigned\n".to_vec();
+        let ok_bin_digest = blake3::hash(&ok_bin).to_hex().to_string();
+        let ok_bin_zstd = zstd::encode_all(ok_bin.as_slice(), 0).unwrap();
+
+        let fallback_bytes = b"fallback-grpc-rlib-payload".to_vec();
+        let fallback_digest = blake3::hash(&fallback_bytes).to_hex().to_string();
+
+        let large_len = DIRECT_DOWNLOAD_STAGE_THRESHOLD_BYTES as usize + 4096;
+        let large_bytes: Vec<u8> = (0..large_len).map(|i| (i % 251) as u8).collect();
+        let large_digest = blake3::hash(&large_bytes).to_hex().to_string();
+
+        let dup_bytes = b"duplicate-staged-payload".to_vec();
+        let dup_digest = blake3::hash(&dup_bytes).to_hex().to_string();
+        let dup_zstd = zstd::encode_all(dup_bytes.as_slice(), 0).unwrap();
+
+        let env_dep_rlib = b"staged-rlib-for-env-dep".to_vec();
+        let env_dep_rlib_digest = blake3::hash(&env_dep_rlib).to_hex().to_string();
+        let env_dep_rlib_zstd = zstd::encode_all(env_dep_rlib.as_slice(), 0).unwrap();
+
+        let env_dep_d =
+            b"/__shardc__/emit/libenvdep.rlib: /__shardc__/src/lib.rs\n# env-dep:MISSING_UNIT_TEST_ENV_VAR=remote_val\n"
+                .to_vec();
+        let env_dep_d_digest = blake3::hash(&env_dep_d).to_hex().to_string();
+        let env_dep_d_zstd = zstd::encode_all(env_dep_d.as_slice(), 0).unwrap();
+
+        let not_found_digest = blake3::hash(b"missing-blob").to_hex().to_string();
+
+        let mut routes = HashMap::new();
+        routes.insert("/ok-bin".to_string(), MockHttpRoute::Ok(ok_bin_zstd));
+        routes.insert("/err500".to_string(), MockHttpRoute::Status(500));
+        routes.insert("/dup".to_string(), MockHttpRoute::Ok(dup_zstd));
+        routes.insert(
+            "/envdep-rlib".to_string(),
+            MockHttpRoute::Ok(env_dep_rlib_zstd),
+        );
+        routes.insert("/envdep-d".to_string(), MockHttpRoute::Ok(env_dep_d_zstd));
+        let (http_base, http_task) = spawn_mock_http_server(routes).await;
+
+        let blobs = Arc::new(std::sync::Mutex::new(HashMap::from([
+            (ok_bin_digest.clone(), ok_bin.clone()),
+            (fallback_digest.clone(), fallback_bytes.clone()),
+            (large_digest.clone(), large_bytes.clone()),
+            (dup_digest.clone(), dup_bytes.clone()),
+            (env_dep_rlib_digest.clone(), env_dep_rlib.clone()),
+            (env_dep_d_digest.clone(), env_dep_d.clone()),
+        ])));
+        let presigned_urls = Arc::new(std::sync::Mutex::new(HashMap::from([
+            (
+                ok_bin_digest.clone(),
+                format!("{http_base}/ok-bin?X-Amz-Signature=secret123"),
+            ),
+            (fallback_digest.clone(), format!("{http_base}/err500")),
+            (dup_digest.clone(), format!("{http_base}/dup")),
+            (
+                env_dep_rlib_digest.clone(),
+                format!("{http_base}/envdep-rlib"),
+            ),
+            (env_dep_d_digest.clone(), format!("{http_base}/envdep-d")),
+            (not_found_digest.clone(), format!("{http_base}/err500")),
+        ])));
+        let presigned_unimplemented = Arc::new(AtomicBool::new(false));
+        let download_calls = Arc::new(AtomicUsize::new(0));
+
+        let mock_cas = DirectMockCas {
+            blobs: Arc::clone(&blobs),
+            presigned_urls: Arc::clone(&presigned_urls),
+            presigned_unimplemented: Arc::clone(&presigned_unimplemented),
+            download_calls: Arc::clone(&download_calls),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    CasServiceServer::new(mock_cas)
+                        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client =
+            CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(channel))
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let make_mapping = |name: &str| PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: dir.path().join(name),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        // 1. Presigned HTTP download succeeds with 0 gRPC DownloadBlob calls, preserves exec mode,
+        //    and leaves zero staging directories.
+        let mapping_1 = make_mapping("emit_1");
+        let res_1 = make_action_result(vec![OutputFile {
+            rel_path: "my_bin".to_string(),
+            digest: ok_bin_digest.clone(),
+            size_bytes: ok_bin.len() as u64,
+            is_executable: true,
+        }]);
+        unwrap_materialize(
+            finalize_remote_success(
+                &cas_client,
+                &res_1,
+                &[],
+                &mapping_1,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(download_calls.load(Ordering::SeqCst), 0);
+        let bin_path = mapping_1.emit_root.join("my_bin");
+        assert_eq!(fs::read(&bin_path).unwrap(), ok_bin);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&bin_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        assert_no_direct_stage_dirs(&mapping_1.emit_root);
+
+        // 2. SigV4 redaction check on closed port + HTTP 500 presigned fallback to streaming gRPC.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let http = crate::client::daemon::build_presigned_http_client();
+        let stage_check_dir = tempfile::tempdir_in(dir.path()).unwrap();
+        let closed_err = crate::client::daemon::download_verified_blob_from_presigned_url_to_staging(
+            &http,
+            &format!("http://{closed_addr}/blob?X-Amz-Signature=secret123"),
+            &fallback_digest,
+            fallback_bytes.len() as u64,
+            stage_check_dir.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        let closed_err_msg = format!("{closed_err:#}");
+        assert!(
+            !closed_err_msg.contains("X-Amz-Signature") && !closed_err_msg.contains("secret123"),
+            "presigned download error leaked query credentials: {closed_err_msg}"
+        );
+
+        let mapping_2 = make_mapping("emit_2");
+        let res_2 = make_action_result(vec![OutputFile {
+            rel_path: "fallback.rlib".to_string(),
+            digest: fallback_digest.clone(),
+            size_bytes: fallback_bytes.len() as u64,
+            is_executable: false,
+        }]);
+        unwrap_materialize(
+            finalize_remote_success(
+                &cas_client,
+                &res_2,
+                &[],
+                &mapping_2,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(download_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read(mapping_2.emit_root.join("fallback.rlib")).unwrap(),
+            fallback_bytes
+        );
+        assert_no_direct_stage_dirs(&mapping_2.emit_root);
+
+        // 3. Large output (> DIRECT_DOWNLOAD_STAGE_THRESHOLD_BYTES) with Unimplemented presigned RPC
+        //    streams via gRPC staging and cleans up staging dirs.
+        presigned_unimplemented.store(true, Ordering::SeqCst);
+        let calls_before_3 = download_calls.load(Ordering::SeqCst);
+        let mapping_3 = make_mapping("emit_3");
+        let res_3 = make_action_result(vec![OutputFile {
+            rel_path: "large.bin".to_string(),
+            digest: large_digest.clone(),
+            size_bytes: large_bytes.len() as u64,
+            is_executable: false,
+        }]);
+        unwrap_materialize(
+            finalize_remote_success(
+                &cas_client,
+                &res_3,
+                &[],
+                &mapping_3,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(download_calls.load(Ordering::SeqCst), calls_before_3 + 1);
+        assert_eq!(
+            fs::read(mapping_3.emit_root.join("large.bin")).unwrap(),
+            large_bytes
+        );
+        assert_no_direct_stage_dirs(&mapping_3.emit_root);
+        presigned_unimplemented.store(false, Ordering::SeqCst);
+
+        // 4. Duplicate digest across two outputs via staged path: matching sizes succeed,
+        //    mismatched sizes error.
+        let calls_before_4 = download_calls.load(Ordering::SeqCst);
+        let mapping_4_ok = make_mapping("emit_4_ok");
+        let res_4_ok = make_action_result(vec![
+            OutputFile {
+                rel_path: "dup_a.bin".to_string(),
+                digest: dup_digest.clone(),
+                size_bytes: dup_bytes.len() as u64,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "dup_b.bin".to_string(),
+                digest: dup_digest.clone(),
+                size_bytes: dup_bytes.len() as u64,
+                is_executable: true,
+            },
+        ]);
+        unwrap_materialize(
+            finalize_remote_success(
+                &cas_client,
+                &res_4_ok,
+                &[],
+                &mapping_4_ok,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(download_calls.load(Ordering::SeqCst), calls_before_4);
+        let dup_a_path = mapping_4_ok.emit_root.join("dup_a.bin");
+        let dup_b_path = mapping_4_ok.emit_root.join("dup_b.bin");
+        assert_eq!(fs::read(&dup_a_path).unwrap(), dup_bytes);
+        assert_eq!(fs::read(&dup_b_path).unwrap(), dup_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode_a = fs::metadata(&dup_a_path).unwrap().permissions().mode();
+            let mode_b = fs::metadata(&dup_b_path).unwrap().permissions().mode();
+            assert_eq!(mode_a & 0o777, 0o644);
+            assert_eq!(mode_b & 0o777, 0o755);
+        }
+        assert_no_direct_stage_dirs(&mapping_4_ok.emit_root);
+
+        let mapping_4_bad = make_mapping("emit_4_bad");
+        let res_4_bad = make_action_result(vec![
+            OutputFile {
+                rel_path: "dup_a.bin".to_string(),
+                digest: dup_digest.clone(),
+                size_bytes: dup_bytes.len() as u64,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "dup_b.bin".to_string(),
+                digest: dup_digest.clone(),
+                size_bytes: dup_bytes.len() as u64 + 1,
+                is_executable: false,
+            },
+        ]);
+        let err_4 = unwrap_materialize_err(
+            finalize_remote_success(
+                &cas_client,
+                &res_4_bad,
+                &[],
+                &mapping_4_bad,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert!(matches!(err_4, MaterializeError::Other(_)));
+        assert_no_direct_stage_dirs(&mapping_4_bad.emit_root);
+
+        // 5. Staged output paired with a `.d` file failing `# env-dep:` returns EnvDepMismatch
+        //    with zero outputs written and zero leftover staging dirs.
+        let mapping_5 = make_mapping("emit_5");
+        let res_5 = make_action_result(vec![
+            OutputFile {
+                rel_path: "libenvdep.rlib".to_string(),
+                digest: env_dep_rlib_digest.clone(),
+                size_bytes: env_dep_rlib.len() as u64,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "libenvdep.d".to_string(),
+                digest: env_dep_d_digest.clone(),
+                size_bytes: env_dep_d.len() as u64,
+                is_executable: false,
+            },
+        ]);
+        let err_5 = unwrap_materialize_err(
+            finalize_remote_success(
+                &cas_client,
+                &res_5,
+                &[],
+                &mapping_5,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert!(matches!(err_5, MaterializeError::EnvDepMismatch(_)));
+        assert!(!mapping_5.emit_root.join("libenvdep.rlib").exists());
+        assert!(!mapping_5.emit_root.join("libenvdep.d").exists());
+        assert_no_direct_stage_dirs(&mapping_5.emit_root);
+
+        // 6. DownloadBlob returning Code::NotFound on the staged fallback path maps to NotFound.
+        let mapping_6 = make_mapping("emit_6");
+        let res_6 = make_action_result(vec![OutputFile {
+            rel_path: "missing.bin".to_string(),
+            digest: not_found_digest.clone(),
+            size_bytes: 12,
+            is_executable: false,
+        }]);
+        let err_6 = unwrap_materialize_err(
+            finalize_remote_success(
+                &cas_client,
+                &res_6,
+                &[],
+                &mapping_6,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert!(
+            matches!(err_6, MaterializeError::NotFound(ref d) if d == &not_found_digest),
+            "expected MaterializeError::NotFound({not_found_digest}), got {}",
+            describe_materialize_err(&err_6)
+        );
+        assert_no_direct_stage_dirs(&mapping_6.emit_root);
+
+        http_task.abort();
+        grpc_task.abort();
+    }
+
+    #[test]
+    fn host_equivalent_remap_args_maps_ws_src_and_out_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws_real = tmp.path().join("ws_real");
+        let src_dir = ws_real.join("crates/member");
+        let reg_dir = tmp.path().join("cargo_home/registry/src/serde-1.0.0");
+        let out_dir = tmp.path().join("target/debug/build/pkg-123/out");
+        let emit_dir = tmp.path().join("target/debug/deps");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&reg_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&emit_dir).unwrap();
+
+        let make_mapping = |src_root: PathBuf,
+                            canonical_ws_root: Option<PathBuf>,
+                            out_dir_root: Option<PathBuf>| PathMapping {
+            src_root,
+            out_dir_root,
+            emit_root: emit_dir.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        // 1. Workspace layout (`/__shardc__/ws=`) uses canonical_ws_root (or cwd fallback).
+        let ws_mapping = make_mapping(src_dir.clone(), Some(ws_real.clone()), Some(out_dir.clone()));
+        let ws_remote = vec![
+            "--crate-name".to_string(),
+            "member".to_string(),
+            "--remap-path-prefix".to_string(),
+            "/__shardc__/ws=".to_string(),
+            "--remap-path-prefix".to_string(),
+            "/__shardc__/out=out".to_string(),
+            "--remap-path-prefix".to_string(),
+            "/unrelated/prefix=/keep".to_string(),
+        ];
+        assert_eq!(
+            host_equivalent_remap_args(&ws_remote, &ws_mapping, tmp.path()),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=", ws_real.display()),
+                "--remap-path-prefix".to_string(),
+                format!("{}=out", out_dir.display()),
+            ]
+        );
+
+        // When canonical_ws_root is None, `/__shardc__/ws=` falls back to cwd.
+        let ws_fallback_mapping = make_mapping(src_dir.clone(), None, None);
+        assert_eq!(
+            host_equivalent_remap_args(
+                &[
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/ws=".to_string(),
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/out=out".to_string(),
+                ],
+                &ws_fallback_mapping,
+                &ws_real,
+            ),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=", ws_real.display()),
+            ]
+        );
+
+        // 2. Relative member (`/__shardc__/src=crates/member`) emits `<cwd>=crates/member` first
+        //    so working_directory matches remote `/__shardc__/src`, then `<src_root>=crates/member`,
+        //    and `<out_dir>=out` last so OUT_DIR under cwd wins.
+        let rel_mapping = make_mapping(src_dir.clone(), None, Some(out_dir.clone()));
+        assert_eq!(
+            host_equivalent_remap_args(
+                &[
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/src=crates/member".to_string(),
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/out=out".to_string(),
+                ],
+                &rel_mapping,
+                &ws_real,
+            ),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=crates/member", ws_real.display()),
+                "--remap-path-prefix".to_string(),
+                format!("{}=crates/member", src_dir.display()),
+                "--remap-path-prefix".to_string(),
+                format!("{}=out", out_dir.display()),
+            ]
+        );
+
+        // 3. Registry crate (`/__shardc__/src=serde-1.0.0`) emits `<cwd>=serde-1.0.0` before `<reg_dir>=serde-1.0.0`,
+        //    and when `src_root == cwd`, identical `(from, to)` pairs are deduplicated.
+        let reg_mapping = make_mapping(reg_dir.clone(), None, None);
+        assert_eq!(
+            host_equivalent_remap_args(
+                &[
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/src=serde-1.0.0".to_string(),
+                ],
+                &reg_mapping,
+                &ws_real,
+            ),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=serde-1.0.0", ws_real.display()),
+                "--remap-path-prefix".to_string(),
+                format!("{}=serde-1.0.0", reg_dir.display()),
+            ]
+        );
+        let same_root_mapping = make_mapping(ws_real.clone(), None, None);
+        assert_eq!(
+            host_equivalent_remap_args(
+                &[
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/src=.".to_string(),
+                ],
+                &same_root_mapping,
+                &ws_real,
+            ),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=.", ws_real.display()),
+            ]
+        );
+
+        // 4. Unrelated args (including trailing `--remap-path-prefix`) are ignored cleanly.
+        assert!(
+            host_equivalent_remap_args(
+                &[
+                    "--edition=2021".to_string(),
+                    "--remap-path-prefix".to_string(),
+                ],
+                &reg_mapping,
+                &ws_real,
+            )
+            .is_empty()
+        );
+
+        // 5. Symlinked host root emits both lexical and canonicalized `--remap-path-prefix` pairs.
+        #[cfg(unix)]
+        {
+            let ws_link = tmp.path().join("ws_link");
+            std::os::unix::fs::symlink(&ws_real, &ws_link).unwrap();
+            let sym_mapping = make_mapping(src_dir, Some(ws_link.clone()), None);
+            let canon_ws = std::fs::canonicalize(&ws_link).unwrap();
+            assert_eq!(
+                host_equivalent_remap_args(
+                    &[
+                        "--remap-path-prefix".to_string(),
+                        "/__shardc__/ws=".to_string(),
+                    ],
+                    &sym_mapping,
+                    tmp.path(),
+                ),
+                vec![
+                    "--remap-path-prefix".to_string(),
+                    format!("{}=", ws_link.display()),
+                    "--remap-path-prefix".to_string(),
+                    format!("{}=", canon_ws.display()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn materialize_records_real_and_staged_outputs_skipping_stubs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        let stage_dir = tmp.path().join("stage");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let rlib_bytes = b"stubbed-rlib-content";
+        let rlib_digest = blake3::hash(rlib_bytes).to_hex().to_string();
+        let real_bin_bytes = b"inline-real-binary-content";
+        let real_bin_digest = blake3::hash(real_bin_bytes).to_hex().to_string();
+        let staged_bin_bytes = b"staged-binary-content-1234";
+        let staged_bin_digest = blake3::hash(staged_bin_bytes).to_hex().to_string();
+        let staged_file_path = stage_dir.join("staged_bin.tmp");
+        fs::write(&staged_file_path, staged_bin_bytes).unwrap();
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "libdep.rlib".to_string(),
+                    digest: rlib_digest,
+                    size_bytes: rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "small_bin".to_string(),
+                    digest: real_bin_digest.clone(),
+                    size_bytes: real_bin_bytes.len() as u64,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "big_bin".to_string(),
+                    digest: staged_bin_digest.clone(),
+                    size_bytes: staged_bin_bytes.len() as u64,
+                    is_executable: true,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(real_bin_digest.clone(), real_bin_bytes.to_vec());
+        let mut staged_output_files = HashMap::new();
+        staged_output_files.insert(staged_bin_digest.clone(), staged_file_path);
+
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let (out, materialized) = materialize_remote_outputs_with_cas_pins_inner(
+            &result,
+            &output_blobs,
+            &staged_output_files,
+            &HashSet::new(),
+            &HashSet::new(),
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            true,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("materialization should succeed"));
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(materialized.len(), 2);
+        assert_eq!(materialized[0].dest_path, emit_root.join("small_bin"));
+        assert_eq!(materialized[0].digest, real_bin_digest);
+        assert_eq!(materialized[0].size_bytes, real_bin_bytes.len() as u64);
+        assert!(materialized[0].is_executable);
+        assert_eq!(materialized[1].dest_path, emit_root.join("big_bin"));
+        assert_eq!(materialized[1].digest, staged_bin_digest);
+        assert_eq!(materialized[1].size_bytes, staged_bin_bytes.len() as u64);
+        assert!(materialized[1].is_executable);
+    }
+
+    #[test]
+    fn materialize_remote_outputs_omits_dwo_when_exec_stub_target_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("src");
+        let emit_root = dir.path().join("emit");
+        let dag_store = DagStore::new(dir.path().join("dag"));
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let bin_digest = blake3::hash(b"elf-binary").to_hex().to_string();
+        let dwo_digest = blake3::hash(b"dwo-sidecar").to_hex().to_string();
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "my_bin".to_string(),
+                    digest: bin_digest,
+                    size_bytes: 10,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "my_bin.0.dwo".to_string(),
+                    digest: dwo_digest,
+                    size_bytes: 11,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let exec_stub_target = ExecStubTarget::UnixShebang {
+            shebang: Path::new("/usr/bin/shardc-exec"),
+            coordinator_url: "http://127.0.0.1:50051",
+        };
+        let (out, materialized) = materialize_remote_outputs_with_cas_pins_inner(
+            &result,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            Some(exec_stub_target),
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("materialization should succeed"));
+        assert_eq!(out.exit_code, 0);
+        assert!(materialized.is_empty());
+        assert!(emit_root.join("my_bin").exists());
+        assert!(!emit_root.join("my_bin.0.dwo").exists());
+    }
+
+    #[test]
+    fn materialize_remote_outputs_skips_already_on_disk_dwo_and_preserves_shared_digest_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("src");
+        let emit_root = dir.path().join("emit");
+        let dag_store = DagStore::new(dir.path().join("dag"));
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let shared_bytes = b"shared-dwo-payload";
+        let shared_digest = blake3::hash(shared_bytes).to_hex().to_string();
+        let unique_bytes = b"unique-dwo-payload";
+        let unique_digest = blake3::hash(unique_bytes).to_hex().to_string();
+
+        // Pre-populate a.dwo and unique.dwo on disk with distinct marker content/mtime so we can
+        // prove materialize does NOT overwrite or touch them.
+        let a_path = emit_root.join("a.dwo");
+        let unique_path = emit_root.join("unique.dwo");
+        fs::write(&a_path, b"existing-a-marker!").unwrap();
+        fs::write(&unique_path, b"existing-unique-mk").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&a_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let a_meta_before = fs::symlink_metadata(&a_path).unwrap();
+
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        // Case 1: unique.dwo only, empty output_blobs -> succeeds cleanly with zero I/O.
+        let res_unique = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "unique.dwo".to_string(),
+                digest: unique_digest,
+                size_bytes: unique_bytes.len() as u64,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let skip_unique = HashSet::from(["unique.dwo".to_string()]);
+        let (out1, mat1) = materialize_remote_outputs_with_cas_pins_inner(
+            &res_unique,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            &skip_unique,
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("materialization should succeed"));
+        assert_eq!(out1.exit_code, 0);
+        assert!(mat1.is_empty());
+        assert_eq!(fs::read(&unique_path).unwrap(), b"existing-unique-mk");
+
+        // Case 2: shared-digest siblings a.dwo (already on disk) and b.dwo (downloaded as staged file).
+        // Even though shared_digest is in staged_output_files for b.dwo, a.dwo MUST stay untouched
+        // (and staged_digest_uses must only count b.dwo once!).
+        let staged_b = dir.path().join("staged_b");
+        fs::write(&staged_b, shared_bytes).unwrap();
+        let res_shared = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "a.dwo".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "b.dwo".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mut staged_files = HashMap::new();
+        staged_files.insert(shared_digest.clone(), staged_b);
+        let skip_a = HashSet::from(["a.dwo".to_string()]);
+        let (out2, mat2) = materialize_remote_outputs_with_cas_pins_inner(
+            &res_shared,
+            &HashMap::new(),
+            &staged_files,
+            &HashSet::new(),
+            &skip_a,
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("materialization should succeed"));
+        assert_eq!(out2.exit_code, 0);
+        assert_eq!(mat2.len(), 1);
+        assert_eq!(mat2[0].dest_path, emit_root.join("b.dwo"));
+        assert_eq!(fs::read(emit_root.join("b.dwo")).unwrap(), shared_bytes);
+        assert_eq!(fs::read(&a_path).unwrap(), b"existing-a-marker!");
+        assert_eq!(
+            fs::symlink_metadata(&a_path).unwrap().modified().unwrap(),
+            a_meta_before.modified().unwrap()
+        );
     }
 }

@@ -17,7 +17,7 @@ use crate::config::{
 use crate::direct_fetch::{current_unix_secs, hex_encode_32, hmac_sha256};
 use crate::transport::AuthTokenSecret;
 
-pub const MAX_PRESIGNED_RPC_ITEMS: usize = 256;
+pub use crate::proto::MAX_PRESIGNED_RPC_ITEMS;
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const MAX_PRESIGN_TTL_AWS_SECS: u64 = 7 * 24 * 3600;
@@ -144,6 +144,98 @@ pub fn s3_object_key(prefix: &str, digest: &str) -> anyhow::Result<String> {
             "{norm_prefix}/blobs/{}/{}/{digest}.zst",
             &digest[0..2],
             &digest[2..4]
+        ))
+    }
+}
+
+fn validate_dtlto_s3_segment(label: &str, seg: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!seg.is_empty(), "dtlto S3 {label} segment must not be empty");
+    anyhow::ensure!(
+        seg.len() <= 128,
+        "dtlto S3 {label} segment length ({}) exceeds max (128)",
+        seg.len()
+    );
+    anyhow::ensure!(
+        seg != "." && seg != "..",
+        "dtlto S3 {label} segment {seg:?} is not allowed"
+    );
+    anyhow::ensure!(
+        seg.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "dtlto S3 {label} segment {seg:?} contains disallowed characters"
+    );
+    Ok(())
+}
+
+/// Builds `{norm_prefix}/dtlto-transient/{ns_seg}/{batch_id}/{kind}/{item_name}` (or
+/// `dtlto-transient/...` when `prefix` is empty), strictly disjoint from `{norm_prefix}/blobs/...`.
+/// Maps empty legacy `namespace` to `"__legacy__"`. Validates every segment is non-empty,
+/// length <= 128, not `"."` or `".."`, and contains only ASCII `[A-Za-z0-9._-]`.
+pub fn dtlto_transient_s3_key(
+    prefix: &str,
+    namespace: &str,
+    batch_id: &str,
+    kind: &str,
+    item_name: &str,
+) -> anyhow::Result<String> {
+    let ns_seg = if namespace.is_empty() {
+        "__legacy__"
+    } else {
+        namespace
+    };
+    validate_dtlto_s3_segment("namespace", ns_seg)?;
+    validate_dtlto_s3_segment("batch_id", batch_id)?;
+    validate_dtlto_s3_segment("kind", kind)?;
+    validate_dtlto_s3_segment("item_name", item_name)?;
+
+    let norm_prefix = prefix.trim_matches('/');
+    if norm_prefix.is_empty() {
+        Ok(format!(
+            "dtlto-transient/{ns_seg}/{batch_id}/{kind}/{item_name}"
+        ))
+    } else {
+        Ok(format!(
+            "{norm_prefix}/dtlto-transient/{ns_seg}/{batch_id}/{kind}/{item_name}"
+        ))
+    }
+}
+
+/// Builds `{norm_prefix}/binary-delta-transient/{ns_seg}/{job_id}/{object_id}.shdcbd`
+/// (or `binary-delta-transient/{ns_seg}/{job_id}/{object_id}.shdcbd` when `prefix` is empty),
+/// strictly disjoint from `{norm_prefix}/blobs/...` and `{norm_prefix}/dtlto-transient/...`.
+/// Maps empty `""` to reserved `LEGACY_NAMESPACE` (`"legacy"`), NEVER `"__legacy__"`, and
+/// validates `is_valid_warm_tenant_namespace(ns_seg)` plus safe ASCII segments for `job_id`
+/// and `object_id`.
+///
+/// Recommended S3 bucket lifecycle policy: configure a 1-day expiration rule on
+/// `{s3_prefix}/binary-delta-transient/` (or `binary-delta-transient/` when prefix is empty)
+/// to reap coordinator crash orphans.
+pub fn binary_delta_transient_s3_key(
+    prefix: &str,
+    namespace: &str,
+    job_id: &str,
+    object_id: &str,
+) -> anyhow::Result<String> {
+    let ns_seg = if namespace.is_empty() {
+        crate::coordinator::auth::LEGACY_NAMESPACE
+    } else {
+        namespace
+    };
+    anyhow::ensure!(
+        crate::coordinator::auth::is_valid_warm_tenant_namespace(ns_seg),
+        "binary delta S3 namespace segment {ns_seg:?} is not valid"
+    );
+    validate_dtlto_s3_segment("job_id", job_id)?;
+    validate_dtlto_s3_segment("object_id", object_id)?;
+
+    let norm_prefix = prefix.trim_matches('/');
+    if norm_prefix.is_empty() {
+        Ok(format!(
+            "binary-delta-transient/{ns_seg}/{job_id}/{object_id}.shdcbd"
+        ))
+    } else {
+        Ok(format!(
+            "{norm_prefix}/binary-delta-transient/{ns_seg}/{job_id}/{object_id}.shdcbd"
         ))
     }
 }
@@ -286,22 +378,44 @@ pub fn presign_s3_url(
     ttl_secs: u64,
     now_unix_secs: u64,
 ) -> anyhow::Result<PresignedUrl> {
+    presign_s3_url_with_content_length(cfg, method, object_key, ttl_secs, now_unix_secs, None)
+}
+
+pub fn presign_s3_url_with_content_length(
+    cfg: &S3CasConfig,
+    method: &str,
+    object_key: &str,
+    ttl_secs: u64,
+    now_unix_secs: u64,
+    content_length: Option<u64>,
+) -> anyhow::Result<PresignedUrl> {
     anyhow::ensure!(
         (1..=MAX_PRESIGN_TTL_AWS_SECS).contains(&ttl_secs),
         "S3 pre-sign TTL must be in 1..={MAX_PRESIGN_TTL_AWS_SECS}, got {ttl_secs}"
     );
+    if content_length == Some(0) {
+        anyhow::bail!("S3 pre-sign content_length must be > 0");
+    }
 
     let (amz_date, date_stamp) = format_sigv4_timestamps(now_unix_secs);
     let (target_url, host_header, canonical_uri) = resolve_s3_target(cfg, object_key)?;
     let scope = format!("{date_stamp}/{}/s3/aws4_request", cfg.region);
     let credential = format!("{}/{scope}", cfg.access_key_id);
 
+    let (signed_headers, canonical_headers) = match content_length {
+        Some(len) => (
+            "content-length;host",
+            format!("content-length:{len}\nhost:{host_header}\n"),
+        ),
+        None => ("host", format!("host:{host_header}\n")),
+    };
+
     let mut params: Vec<(&str, String)> = vec![
         ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
         ("X-Amz-Credential", uri_encode(&credential, true)),
         ("X-Amz-Date", amz_date.clone()),
         ("X-Amz-Expires", ttl_secs.to_string()),
-        ("X-Amz-SignedHeaders", "host".to_string()),
+        ("X-Amz-SignedHeaders", uri_encode(signed_headers, true)),
     ];
     if let Some(ref tok) = cfg.session_token {
         params.push(("X-Amz-Security-Token", uri_encode(tok.as_str(), true)));
@@ -314,8 +428,6 @@ pub fn presign_s3_url(
         .collect::<Vec<_>>()
         .join("&");
 
-    let canonical_headers = format!("host:{host_header}\n");
-    let signed_headers = "host";
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n{canonical_querystring}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
     );
@@ -363,6 +475,7 @@ impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
 pub struct S3CasStore {
     config: S3CasConfig,
     db_path: PathBuf,
+    temp_dir: PathBuf,
     // Lock ordering: ALWAYS lock `db` before `cache` (never acquire `db` while holding `cache`).
     db: Mutex<Connection>,
     cache: RwLock<HashMap<String, S3BlobMeta>>,
@@ -375,6 +488,7 @@ impl fmt::Debug for S3CasStore {
         f.debug_struct("S3CasStore")
             .field("config", &self.config)
             .field("db_path", &self.db_path)
+            .field("temp_dir", &self.temp_dir)
             .field("cached_blobs", &cached_blobs)
             .finish()
     }
@@ -391,6 +505,28 @@ impl S3CasStore {
                     parent.display()
                 )
             })?;
+        }
+
+        let temp_dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("s3_tmp"))
+            .unwrap_or_else(|| PathBuf::from("s3_tmp"));
+        std::fs::create_dir_all(&temp_dir).with_context(|| {
+            format!(
+                "failed to create s3_cas temp directory {}",
+                temp_dir.display()
+            )
+        })?;
+        if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
         }
 
         #[cfg(unix)]
@@ -417,6 +553,7 @@ impl S3CasStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
+             PRAGMA wal_autocheckpoint = 0;
 
              CREATE TABLE IF NOT EXISTS s3_blobs (
                  digest TEXT PRIMARY KEY,
@@ -478,10 +615,15 @@ impl S3CasStore {
         Ok(Arc::new(Self {
             config,
             db_path: db_path.to_path_buf(),
+            temp_dir,
             db: Mutex::new(conn),
             cache: RwLock::new(cache),
             client,
         }))
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.config.prefix
     }
 
     pub fn tier_threshold_bytes(&self) -> u64 {
@@ -523,6 +665,76 @@ impl S3CasStore {
             .values()
             .fold(0u64, |acc, m| acc.saturating_add(m.raw_size_bytes));
         (count, total_raw_bytes)
+    }
+
+    pub fn checkpoint_passive(&self) -> anyhow::Result<()> {
+        let db_guard = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        db_guard
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .context("s3_cas wal_checkpoint(PASSIVE) failed")?;
+        Ok(())
+    }
+
+    pub fn record_uploaded_batch(&self, items: &[(String, u64, u64)]) -> anyhow::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let now = current_unix_secs();
+        let now_sql = u64_to_sql_i64(now, "timestamp")?;
+        let mut prepared_rows = Vec::with_capacity(items.len());
+        for (digest, raw_size_bytes, s3_size_bytes) in items {
+            let s3_key = s3_object_key(&self.config.prefix, digest)?;
+            let raw_sql = u64_to_sql_i64(*raw_size_bytes, "raw_size_bytes")?;
+            let s3_sql = u64_to_sql_i64(*s3_size_bytes, "s3_size_bytes")?;
+            prepared_rows.push((
+                digest.as_str(),
+                *raw_size_bytes,
+                *s3_size_bytes,
+                raw_sql,
+                s3_sql,
+                s3_key,
+            ));
+        }
+
+        let mut db_guard = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = db_guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO s3_blobs (
+                     digest, raw_size_bytes, s3_size_bytes, s3_key, created_at_unix_secs, last_accessed_unix_secs
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(digest) DO UPDATE SET
+                     raw_size_bytes = excluded.raw_size_bytes,
+                     s3_size_bytes = excluded.s3_size_bytes,
+                     s3_key = excluded.s3_key,
+                     last_accessed_unix_secs = excluded.last_accessed_unix_secs",
+            )?;
+            for (digest, _, _, raw_sql, s3_sql, s3_key) in &prepared_rows {
+                stmt.execute(params![digest, raw_sql, s3_sql, s3_key, now_sql, now_sql])?;
+            }
+        }
+        tx.commit()?;
+
+        let mut cache_guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+        for (digest, raw_size_bytes, s3_size_bytes, _, _, s3_key) in prepared_rows {
+            let created_at = cache_guard
+                .get(digest)
+                .map_or(now, |existing| existing.created_at_unix_secs);
+            cache_guard.insert(
+                digest.to_string(),
+                S3BlobMeta {
+                    digest: digest.to_string(),
+                    raw_size_bytes,
+                    s3_size_bytes,
+                    s3_key,
+                    created_at_unix_secs: created_at,
+                    last_accessed_unix_secs: now,
+                },
+            );
+        }
+        drop(cache_guard);
+        drop(db_guard);
+        Ok(())
     }
 
     pub fn record_uploaded(
@@ -578,32 +790,75 @@ impl S3CasStore {
 
     pub fn presign_get(&self, digest: &str) -> anyhow::Result<PresignedUrl> {
         let key = s3_object_key(&self.config.prefix, digest)?;
+        self.presign_get_key(&key)
+    }
+
+    pub fn presign_put(&self, digest: &str) -> anyhow::Result<PresignedUrl> {
+        let key = s3_object_key(&self.config.prefix, digest)?;
+        self.presign_put_key(&key)
+    }
+
+    pub fn presign_get_key(&self, key: &str) -> anyhow::Result<PresignedUrl> {
+        anyhow::ensure!(
+            !key.trim_matches('/').is_empty(),
+            "S3 object key must not be empty"
+        );
         presign_s3_url(
             &self.config,
             "GET",
-            &key,
+            key,
             self.config.presign_ttl_secs,
             current_unix_secs(),
         )
     }
 
-    pub fn presign_put(&self, digest: &str) -> anyhow::Result<PresignedUrl> {
-        let key = s3_object_key(&self.config.prefix, digest)?;
+    pub fn presign_put_key(&self, key: &str) -> anyhow::Result<PresignedUrl> {
+        anyhow::ensure!(
+            !key.trim_matches('/').is_empty(),
+            "S3 object key must not be empty"
+        );
         presign_s3_url(
             &self.config,
             "PUT",
-            &key,
+            key,
             self.config.presign_ttl_secs,
             current_unix_secs(),
+        )
+    }
+
+    pub fn presign_put_key_with_content_length(
+        &self,
+        key: &str,
+        content_length: u64,
+    ) -> anyhow::Result<PresignedUrl> {
+        anyhow::ensure!(
+            !key.trim_matches('/').is_empty(),
+            "S3 object key must not be empty"
+        );
+        presign_s3_url_with_content_length(
+            &self.config,
+            "PUT",
+            key,
+            self.config.presign_ttl_secs,
+            current_unix_secs(),
+            Some(content_length),
         )
     }
 
     pub async fn head_object(&self, digest: &str) -> anyhow::Result<Option<u64>> {
         let key = s3_object_key(&self.config.prefix, digest)?;
+        self.head_key(&key).await
+    }
+
+    pub async fn head_key(&self, key: &str) -> anyhow::Result<Option<u64>> {
+        anyhow::ensure!(
+            !key.trim_matches('/').is_empty(),
+            "S3 object key must not be empty"
+        );
         let (url, headers) = sign_s3_headers(
             &self.config,
             "HEAD",
-            &key,
+            key,
             EMPTY_SHA256,
             current_unix_secs(),
         )?;
@@ -637,25 +892,35 @@ impl S3CasStore {
     }
 
     pub async fn put_zstd_from_file(
-        &self,
+        self: &Arc<Self>,
         digest: &str,
         local_path: &Path,
         raw_size_bytes: u64,
     ) -> anyhow::Result<u64> {
         let key = s3_object_key(&self.config.prefix, digest)?;
         let local_path = local_path.to_path_buf();
+        let temp_dir = self.temp_dir.clone();
         let (temp_path, s3_size_bytes, sha256_hex) = tokio::task::spawn_blocking(move || {
-            let tmp = tempfile::NamedTempFile::new()
+            std::fs::create_dir_all(&temp_dir).with_context(|| {
+                format!(
+                    "failed to ensure s3_cas temp directory {}",
+                    temp_dir.display()
+                )
+            })?;
+            let tmp = tempfile::NamedTempFile::new_in(&temp_dir)
                 .context("failed to create temp file for S3 zstd upload")?;
             let hashing = HashingWriter {
-                inner: std::io::BufWriter::new(tmp),
+                inner: std::io::BufWriter::with_capacity(crate::cas::LARGE_IO_BUF_BYTES, tmp),
                 hasher: Sha256::new(),
                 bytes_written: 0,
             };
             let level = adaptive_zstd_level(raw_size_bytes);
             let mut encoder = zstd::stream::write::Encoder::new(hashing, level)
                 .context("failed to initialize zstd encoder for S3 upload")?;
-            let mut src = std::io::BufReader::new(
+            crate::cas::configure_zstd_encoder_for_size(&mut encoder, raw_size_bytes)
+                .context("failed to configure zstd multithread encoder for S3 upload")?;
+            let mut src = std::io::BufReader::with_capacity(
+                crate::cas::LARGE_IO_BUF_BYTES,
                 std::fs::File::open(&local_path).with_context(|| {
                     format!("failed to open local CAS blob {}", local_path.display())
                 })?,
@@ -710,7 +975,13 @@ impl S3CasStore {
             "S3 PUT {url} failed with status {}",
             resp.status()
         );
-        self.record_uploaded(digest, raw_size_bytes, s3_size_bytes)?;
+        let s3_c = Arc::clone(self);
+        let digest_owned = digest.to_string();
+        tokio::task::spawn_blocking(move || {
+            s3_c.record_uploaded(&digest_owned, raw_size_bytes, s3_size_bytes)
+        })
+        .await
+        .context("s3_cas record_uploaded task panicked")??;
         Ok(s3_size_bytes)
     }
 
@@ -744,10 +1015,20 @@ impl S3CasStore {
 
     pub async fn delete_object(&self, digest: &str) -> anyhow::Result<()> {
         let key = s3_object_key(&self.config.prefix, digest)?;
+        self.delete_key(&key).await?;
+        self.remove_digest(digest)?;
+        Ok(())
+    }
+
+    pub async fn delete_key(&self, key: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !key.trim_matches('/').is_empty(),
+            "S3 object key must not be empty"
+        );
         let (url, headers) = sign_s3_headers(
             &self.config,
             "DELETE",
-            &key,
+            key,
             EMPTY_SHA256,
             current_unix_secs(),
         )?;
@@ -766,7 +1047,6 @@ impl S3CasStore {
             "S3 DELETE {url} failed with status {}",
             resp.status()
         );
-        self.remove_digest(digest)?;
         Ok(())
     }
 }
@@ -985,8 +1265,12 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
     }
 
-    #[tokio::test]
-    async fn s3_cas_store_put_head_get_delete_and_sqlite_reload_against_mock_http() {
+    async fn spawn_mock_s3_http_server() -> (
+        std::net::SocketAddr,
+        Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        Arc<Mutex<Vec<(String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1098,6 +1382,13 @@ mod tests {
             }
         });
 
+        (addr, objects, observed_put_headers, srv_handle)
+    }
+
+    #[tokio::test]
+    async fn s3_cas_store_put_head_get_delete_and_sqlite_reload_against_mock_http() {
+        let (addr, objects, observed_put_headers, srv_handle) = spawn_mock_s3_http_server().await;
+
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("s3_cas_index.db");
         let raw_payload = vec![b'R'; 200 * 1024];
@@ -1167,5 +1458,308 @@ mod tests {
         assert_eq!(reloaded.stats(), (0, 0));
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn put_zstd_from_file_uses_data_dir_temp_and_cleans_up() {
+        let (addr, objects, _observed_put_headers, srv_handle) = spawn_mock_s3_http_server().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("s3_cas_index.db");
+        let s3_tmp = dir.path().join("s3_tmp");
+        std::fs::create_dir_all(s3_tmp.join("stale_dir")).unwrap();
+        std::fs::write(s3_tmp.join("stale_file"), b"leftover").unwrap();
+        std::fs::write(s3_tmp.join("stale_dir/nested"), b"nested").unwrap();
+
+        let cfg = test_s3_config(Some(format!("http://{addr}")), None);
+        let store = S3CasStore::open(&db_path, cfg.clone()).unwrap();
+        assert!(s3_tmp.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&s3_tmp).unwrap().count(),
+            0,
+            "S3CasStore::open must sweep stale files and subdirectories in s3_tmp"
+        );
+
+        let raw_payload: Vec<u8> = (0..(512 * 1024))
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        let digest = blake3::hash(&raw_payload).to_hex().to_string();
+        let raw_file = dir.path().join("blob.raw");
+        std::fs::write(&raw_file, &raw_payload).unwrap();
+
+        let s3_size = store
+            .put_zstd_from_file(&digest, &raw_file, raw_payload.len() as u64)
+            .await
+            .unwrap();
+        assert!(s3_size > 0);
+        assert_eq!(
+            std::fs::read_dir(&s3_tmp).unwrap().count(),
+            0,
+            "s3_tmp must contain zero leftover temp files after upload"
+        );
+
+        let expected_key = s3_object_key(&cfg.prefix, &digest).unwrap();
+        let expected_path = format!("/{}/{}", cfg.bucket, expected_key);
+        let stored_zst = objects.lock().unwrap().get(&expected_path).unwrap().clone();
+        let decoded = zstd::stream::decode_all(stored_zst.as_slice()).unwrap();
+        assert_eq!(decoded, raw_payload);
+
+        srv_handle.abort();
+    }
+
+    #[test]
+    fn dtlto_transient_key_is_disjoint_from_blobs_and_rejects_traversal() {
+        let k_legacy = dtlto_transient_s3_key("", "", "batch-1", "pack", "p0.dtpack.zst").unwrap();
+        assert_eq!(k_legacy, "dtlto-transient/__legacy__/batch-1/pack/p0.dtpack.zst");
+        assert!(!k_legacy.starts_with("blobs/"));
+
+        let k_prefixed =
+            dtlto_transient_s3_key("/cas//", "acme_1", "batch-2", "out", "0-task_1.zst").unwrap();
+        assert_eq!(
+            k_prefixed,
+            "cas/dtlto-transient/acme_1/batch-2/out/0-task_1.zst"
+        );
+        assert!(!k_prefixed.starts_with("cas/blobs/"));
+        assert!(!k_prefixed.contains("//"));
+
+        let digest = blake3::hash(b"x").to_hex().to_string();
+        assert_ne!(k_prefixed, s3_object_key("/cas//", &digest).unwrap());
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a b",
+            "a\0b",
+            &"x".repeat(129),
+        ] {
+            assert!(
+                dtlto_transient_s3_key("cas", "acme", bad, "pack", "p0.dtpack.zst").is_err(),
+                "expected rejection for batch_id {bad:?}"
+            );
+            if !bad.is_empty() {
+                assert!(
+                    dtlto_transient_s3_key("cas", bad, "batch-1", "pack", "p0.dtpack.zst").is_err(),
+                    "expected rejection for namespace {bad:?}"
+                );
+            }
+            assert!(
+                dtlto_transient_s3_key("cas", "acme", "batch-1", bad, "p0.dtpack.zst").is_err(),
+                "expected rejection for kind {bad:?}"
+            );
+            assert!(
+                dtlto_transient_s3_key("cas", "acme", "batch-1", "pack", bad).is_err(),
+                "expected rejection for item_name {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn presign_put_with_content_length_signs_sorted_headers() {
+        let cfg = test_s3_config(Some("http://127.0.0.1:9000".to_string()), None);
+        let key = "dtlto-transient/acme/batch-1/pack/p0.dtpack.zst";
+
+        let err = presign_s3_url_with_content_length(&cfg, "PUT", key, 300, 1_797_120_000, Some(0))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("content_length must be > 0"),
+            "unexpected error: {err}"
+        );
+
+        let unsigned_len =
+            presign_s3_url_with_content_length(&cfg, "PUT", key, 300, 1_797_120_000, None).unwrap();
+        assert_eq!(
+            unsigned_len,
+            presign_s3_url(&cfg, "PUT", key, 300, 1_797_120_000).unwrap()
+        );
+
+        let signed_100 =
+            presign_s3_url_with_content_length(&cfg, "PUT", key, 300, 1_797_120_000, Some(100))
+                .unwrap();
+        let signed_100_again =
+            presign_s3_url_with_content_length(&cfg, "PUT", key, 300, 1_797_120_000, Some(100))
+                .unwrap();
+        let signed_101 =
+            presign_s3_url_with_content_length(&cfg, "PUT", key, 300, 1_797_120_000, Some(101))
+                .unwrap();
+
+        assert_eq!(signed_100, signed_100_again);
+        assert!(signed_100.url.contains("X-Amz-SignedHeaders=content-length%3Bhost"));
+        assert_ne!(signed_100.url, unsigned_len.url);
+        assert_ne!(signed_100.url, signed_101.url);
+
+        // Also check deterministic signature against canonical request calculation.
+        let (_, query) = signed_100.url.split_once('?').unwrap();
+        let (query_without_sig, sig_part) = query.rsplit_once("&X-Amz-Signature=").unwrap();
+        let canon = format!(
+            "PUT\n/test-bucket/{key}\n{query_without_sig}\ncontent-length:100\nhost:127.0.0.1:9000\n\ncontent-length;host\nUNSIGNED-PAYLOAD"
+        );
+        let canon_hash = hex_encode_32(&Sha256::digest(canon.as_bytes()).into());
+        let sts = format!(
+            "AWS4-HMAC-SHA256\n20261213T000000Z\n20261213/us-east-1/s3/aws4_request\n{canon_hash}"
+        );
+        let signing_key =
+            derive_sigv4_signing_key(cfg.secret_access_key.as_str(), "20261213", "us-east-1");
+        let expected_sig = hex_encode_32(&hmac_sha256(&signing_key, sts.as_bytes()));
+        assert_eq!(sig_part, expected_sig);
+    }
+
+    #[test]
+    fn binary_delta_transient_s3_key_formats_and_validates() {
+        let k_empty_prefix_legacy =
+            binary_delta_transient_s3_key("", "", "job-1", "obj_1").unwrap();
+        assert_eq!(
+            k_empty_prefix_legacy,
+            "binary-delta-transient/legacy/job-1/obj_1.shdcbd"
+        );
+        assert!(!k_empty_prefix_legacy.starts_with('/'));
+
+        let k_explicit_legacy =
+            binary_delta_transient_s3_key("", "legacy", "job-1", "obj_1").unwrap();
+        assert_eq!(k_explicit_legacy, k_empty_prefix_legacy);
+
+        let k_dunder_legacy =
+            binary_delta_transient_s3_key("", "__legacy__", "job-1", "obj_1").unwrap();
+        assert_eq!(
+            k_dunder_legacy,
+            "binary-delta-transient/__legacy__/job-1/obj_1.shdcbd"
+        );
+        assert_ne!(k_dunder_legacy, k_empty_prefix_legacy);
+
+        let k_default_tenant =
+            binary_delta_transient_s3_key("", "default", "job-1", "obj_1").unwrap();
+        assert_eq!(
+            k_default_tenant,
+            "binary-delta-transient/default/job-1/obj_1.shdcbd"
+        );
+        assert_ne!(k_default_tenant, k_empty_prefix_legacy);
+
+        let k_public = binary_delta_transient_s3_key("", "public", "job-1", "obj_1").unwrap();
+        assert_eq!(k_public, "binary-delta-transient/public/job-1/obj_1.shdcbd");
+
+        let k_prefixed =
+            binary_delta_transient_s3_key("/cas//", "ten_abc", "job-2", "uuid-123").unwrap();
+        assert_eq!(
+            k_prefixed,
+            "cas/binary-delta-transient/ten_abc/job-2/uuid-123.shdcbd"
+        );
+        assert!(!k_prefixed.starts_with("cas/blobs/"));
+        assert!(!k_prefixed.starts_with("cas/dtlto-transient/"));
+        assert!(!k_prefixed.contains("//"));
+
+        for bad_ns in ["LEGACY", "PUBLIC", "../escape", "a/b", "a.b", "a b"] {
+            assert!(
+                binary_delta_transient_s3_key("cas", bad_ns, "job-1", "obj-1").is_err(),
+                "expected rejection for namespace {bad_ns:?}"
+            );
+        }
+
+        for bad_seg in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a b",
+            "a\0b",
+            &"x".repeat(129),
+        ] {
+            assert!(
+                binary_delta_transient_s3_key("cas", "ten_abc", bad_seg, "obj-1").is_err(),
+                "expected rejection for job_id {bad_seg:?}"
+            );
+            assert!(
+                binary_delta_transient_s3_key("cas", "ten_abc", "job-1", bad_seg).is_err(),
+                "expected rejection for object_id {bad_seg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn record_uploaded_batch_commits_atomically_and_updates_cache_and_checkpoint_passive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("s3_cas.db");
+        let store = S3CasStore::open(&db_path, test_s3_config(None, None)).unwrap();
+
+        {
+            let db = store.db.lock().unwrap();
+            let autocheckpoint: i64 = db
+                .query_row("PRAGMA wal_autocheckpoint;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(autocheckpoint, 0);
+        }
+
+        // Empty batch is a clean no-op.
+        store.record_uploaded_batch(&[]).unwrap();
+        assert_eq!(store.stats(), (0, 0));
+
+        let d1 = blake3::hash(b"blob-one").to_hex().to_string();
+        let d2 = blake3::hash(b"blob-two").to_hex().to_string();
+        let d3 = blake3::hash(b"blob-three").to_hex().to_string();
+
+        // Validation failure leaves neither SQLite nor cache partially updated.
+        assert!(
+            store
+                .record_uploaded_batch(&[(d3.clone(), 300, 120), ("not-a-digest".to_string(), 10, 5)])
+                .is_err()
+        );
+        assert!(store.get_meta(&d3).is_none());
+
+        store
+            .record_uploaded_batch(&[(d1.clone(), 1000, 450), (d2.clone(), 2000, 900)])
+            .unwrap();
+        let m1 = store.get_meta(&d1).unwrap();
+        let m2 = store.get_meta(&d2).unwrap();
+        assert_eq!(m1.raw_size_bytes, 1000);
+        assert_eq!(m1.s3_size_bytes, 450);
+        assert_eq!(m2.raw_size_bytes, 2000);
+        assert_eq!(m2.s3_size_bytes, 900);
+
+        // Backdate d1 in both SQLite and in-memory cache to verify created_at_unix_secs is preserved on conflict.
+        let backdated: i64 = 1_000_000;
+        {
+            let db = store.db.lock().unwrap();
+            db.execute(
+                "UPDATE s3_blobs SET created_at_unix_secs = ?1, last_accessed_unix_secs = ?1 WHERE digest = ?2",
+                params![backdated, &d1],
+            )
+            .unwrap();
+            let mut cache = store.cache.write().unwrap();
+            let entry = cache.get_mut(&d1).unwrap();
+            entry.created_at_unix_secs = backdated as u64;
+            entry.last_accessed_unix_secs = backdated as u64;
+        }
+
+        store
+            .record_uploaded_batch(&[(d1.clone(), 1500, 650)])
+            .unwrap();
+        let updated = store.get_meta(&d1).unwrap();
+        assert_eq!(updated.raw_size_bytes, 1500);
+        assert_eq!(updated.s3_size_bytes, 650);
+        assert_eq!(updated.created_at_unix_secs, backdated as u64);
+        assert!(updated.last_accessed_unix_secs > backdated as u64);
+
+        {
+            let db = store.db.lock().unwrap();
+            let (raw_sz, s3_sz, created_at, last_accessed): (i64, i64, i64, i64) = db
+                .query_row(
+                    "SELECT raw_size_bytes, s3_size_bytes, created_at_unix_secs, last_accessed_unix_secs
+                     FROM s3_blobs WHERE digest = ?1",
+                    params![&d1],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(raw_sz, 1500);
+            assert_eq!(s3_sz, 650);
+            assert_eq!(created_at, backdated);
+            assert!(last_accessed > backdated);
+        }
+
+        store.checkpoint_passive().unwrap();
     }
 }

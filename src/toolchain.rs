@@ -1,10 +1,241 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
 use crate::proto::{GlibcVersion, ToolchainInfo};
+
+pub fn is_nightly_release(rustc_release: &str) -> bool {
+    rustc_release.contains("-nightly")
+}
+
+pub fn is_safe_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.bytes().any(|b| b < 0x20)
+}
+
+pub(crate) fn build_scalar_probe_table() -> Vec<u32> {
+    const LEN: usize = 65_536;
+    let mut table: Vec<u32> = (0..LEN as u32).collect();
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    for i in (1..LEN).rev() {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % i;
+        table.swap(i, j);
+    }
+    table
+}
+
+#[inline(never)]
+pub(crate) fn run_scalar_compiler_probe(table: &[u32]) -> u64 {
+    const STEPS: usize = 200_000;
+    let table: &[u32; 65_536] = table.try_into().expect("probe table must be 65536 entries");
+
+    let mut regs: [u64; 16] = [
+        0x9E37_79B9_7F4A_7C15,
+        0xBF58_476D_1CE4_E5B9,
+        0x94D0_49BB_1331_11EB,
+        0x243F_6A88_85A3_08D3,
+        0x1319_8A2E_0370_7344,
+        0xA409_3822_299F_31D0,
+        0x082E_FA98_EC4E_6C89,
+        0x4528_21E6_38D0_1377,
+        0xBE54_66CF_34E9_0C6C,
+        0xC0AC_29B7_C97C_50DD,
+        0x3F84_D5B5_B547_0917,
+        0x9216_D5D9_8979_FB1B,
+        0xD131_0BA6_98DF_B5AC,
+        0x2FFD_72DB_D01A_DFB7,
+        0xB8E1_AFED_6A26_7E96,
+        0xBA7C_9045_F12C_7F99,
+    ];
+    let mut state: u64 = 0x517C_C1B7_2722_0A95;
+    let mut idx: u32 = 0;
+
+    for _ in 0..STEPS {
+        idx = table[(idx as usize) & 0xFFFF];
+        let x = u64::from(idx);
+        let r_dst = (idx & 15) as usize;
+        let r_src = ((state >> 4) & 15) as usize;
+        let src = regs[r_src];
+        let mut dst = regs[r_dst];
+        match (state ^ x) & 7 {
+            0 => {
+                state = state.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(src);
+                dst = dst.wrapping_add(state);
+            }
+            1 => {
+                state = state.rotate_left(((x & 31) as u32) | 1) ^ src;
+                dst ^= state.rotate_right(7);
+            }
+            2 => {
+                if (state & 1) == 0 {
+                    state = state.wrapping_add(x ^ src);
+                } else {
+                    state = state.wrapping_sub(x.wrapping_add(dst));
+                }
+            }
+            3 => {
+                let tmp = dst;
+                dst = src.wrapping_mul(x | 1);
+                state ^= tmp;
+            }
+            4 => {
+                dst = dst.wrapping_add(x ^ src).rotate_left(13);
+                state = state.wrapping_add(dst);
+            }
+            5 => {
+                if ((src ^ x) & 0x3F) > 24 {
+                    state = state.wrapping_mul(3).wrapping_add(src);
+                } else {
+                    state = (state >> 1) ^ dst;
+                }
+            }
+            6 => {
+                dst = (dst ^ src).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                state ^= dst >> 17;
+            }
+            _ => {
+                dst = src.rotate_left(19).wrapping_sub(x);
+                state = state.wrapping_add(dst);
+            }
+        }
+        regs[r_dst] = dst;
+    }
+
+    state ^ regs[(idx & 15) as usize] ^ u64::from(idx)
+}
+
+fn measure_single_thread_cpu_speed_score(table: &[u32], iterations: usize) -> f64 {
+    std::hint::black_box(run_scalar_compiler_probe(std::hint::black_box(table)));
+
+    let mut min_elapsed = Duration::MAX;
+    for _ in 0..iterations.max(1) {
+        let start = Instant::now();
+        let out = run_scalar_compiler_probe(std::hint::black_box(table));
+        std::hint::black_box(out);
+        let elapsed = start.elapsed();
+        if elapsed < min_elapsed {
+            min_elapsed = elapsed;
+        }
+    }
+
+    let elapsed_secs = min_elapsed.as_secs_f64();
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return 1.0;
+    }
+    let score = 0.010 / elapsed_secs;
+    if !score.is_finite() {
+        return 1.0;
+    }
+    score.clamp(0.2, 20.0)
+}
+
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Vec<usize> {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Vec::new();
+        }
+        let mut cpus = Vec::new();
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            if libc::CPU_ISSET(cpu, &set) {
+                cpus.push(cpu);
+            }
+        }
+        cpus
+    }
+}
+
+pub fn measure_cpu_speed_score() -> f64 {
+    const PROBE_ITERATIONS: usize = 3;
+
+    let table = Arc::new(build_scalar_probe_table());
+
+    #[cfg(target_os = "linux")]
+    {
+        const MAX_CPU_PROBES: usize = 10;
+        static PROBE_CPU_OFFSET: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let cpus = allowed_cpus();
+        if cpus.len() > 1 {
+            let probe_count = cpus.len().min(MAX_CPU_PROBES);
+            let start_offset = PROBE_CPU_OFFSET
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(std::process::id() as usize);
+            let mut best: Option<f64> = None;
+            for step in 0..probe_count {
+                let i = (step + start_offset) % probe_count;
+                let cpu = cpus[i * cpus.len() / probe_count];
+                let table_c = Arc::clone(&table);
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name("cpu-speed-probe".to_string())
+                    .spawn(move || {
+                        unsafe {
+                            let mut set: libc::cpu_set_t = std::mem::zeroed();
+                            libc::CPU_ZERO(&mut set);
+                            libc::CPU_SET(cpu, &mut set);
+                            let _ = libc::sched_setaffinity(
+                                0,
+                                std::mem::size_of::<libc::cpu_set_t>(),
+                                &set,
+                            );
+                        }
+                        measure_single_thread_cpu_speed_score(&table_c, PROBE_ITERATIONS)
+                    })
+                    && let Ok(score) = handle.join()
+                    && score.is_finite()
+                {
+                    best = Some(best.map_or(score, |prev| prev.max(score)));
+                }
+            }
+            if let Some(score) = best {
+                return score;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let ncpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if ncpus > 1 {
+            let probe_count = ncpus.min(4);
+            let mut best: Option<f64> = None;
+            for _ in 0..probe_count {
+                let table_c = Arc::clone(&table);
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name("cpu-speed-probe".to_string())
+                    .spawn(move || measure_single_thread_cpu_speed_score(&table_c, PROBE_ITERATIONS))
+                    && let Ok(score) = handle.join()
+                    && score.is_finite()
+                {
+                    best = Some(best.map_or(score, |prev| prev.max(score)));
+                }
+            }
+            if let Some(score) = best {
+                return score;
+            }
+        }
+    }
+
+    measure_single_thread_cpu_speed_score(&table, 5)
+}
 
 /// Returns `true` iff `target_triple` targets Apple macOS Darwin (`*-apple-darwin`).
 pub fn is_darwin_target(target_triple: &str) -> bool {
@@ -14,6 +245,136 @@ pub fn is_darwin_target(target_triple: &str) -> bool {
 /// Returns `true` iff `target_triple` is a self-contained WebAssembly target (`wasm32-unknown-unknown`).
 pub fn is_self_contained_wasm_target(target_triple: &str) -> bool {
     target_triple == "wasm32-unknown-unknown"
+}
+
+/// Returns `true` iff `target_triple` is a Windows MSVC target (e.g. `x86_64-pc-windows-msvc`).
+pub fn is_windows_msvc_target(target_triple: &str) -> bool {
+    target_triple.ends_with("-windows-msvc")
+}
+
+/// Returns the default target triple for native hosts where Cargo omits `--target` and
+/// target-specific classification rules apply (macOS arm64, Windows x86_64 MSVC).
+pub fn native_host_default_target_triple() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("aarch64-apple-darwin")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("x86_64-pc-windows-msvc")
+    } else {
+        None
+    }
+}
+
+/// Returns `true` iff `path`'s basename (after stripping `.exe` case-insensitively)
+/// matches `expected` ASCII case-insensitively.
+pub fn driver_basename_matches(path: &Path, expected: &str) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case(expected))
+}
+
+/// Returns the ordered expected candidate filenames for `-l static[+verbatim]=<name>` on `target_triple`.
+/// Returns an empty Vec if `name` fails `is_safe_filename`.
+pub fn static_lib_candidate_filenames(
+    name: &str,
+    is_verbatim: bool,
+    target_triple: &str,
+) -> Vec<String> {
+    if !is_safe_filename(name) {
+        return Vec::new();
+    }
+    if is_verbatim {
+        return vec![name.to_string()];
+    }
+    if is_windows_msvc_target(target_triple) {
+        let primary = if name.len() >= 4
+            && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".lib")
+        {
+            name.to_string()
+        } else {
+            format!("{name}.lib")
+        };
+        vec![primary, format!("lib{name}.a")]
+    } else {
+        vec![format!("lib{name}.a")]
+    }
+}
+
+/// Resolves a `-l static[+verbatim]=<name>` library inside `dir` for `target_triple`.
+/// Checks candidates in precedence order (`static_lib_candidate_filenames`):
+/// - On Linux (case-sensitive): fast `dir.join(&cand).is_file()` returns `Some(cand)`, plus
+///   deterministic ASCII case-insensitive `read_dir` scan when `windows-msvc`.
+/// - On non-Linux (including case-insensitive Windows NTFS and macOS APFS): scans `read_dir(dir)`
+///   once and matches exact-case first, then ASCII case-insensitive when `windows-msvc`, falling
+///   back to `dir.join(&cand).is_file()` only when `read_dir` fails with `PermissionDenied`.
+pub fn find_static_lib_in_dir(
+    dir: &Path,
+    name: &str,
+    is_verbatim: bool,
+    target_triple: &str,
+) -> Option<String> {
+    let candidates = static_lib_candidate_filenames(name, is_verbatim, target_triple);
+    let allow_ci = is_windows_msvc_target(target_triple);
+    #[cfg(not(target_os = "linux"))]
+    {
+        match std::fs::read_dir(dir) {
+            Ok(rd) => {
+                let mut entries: Vec<(String, std::path::PathBuf)> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let fname = e.file_name().to_str()?.to_string();
+                        Some((fname, e.path()))
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for cand in &candidates {
+                    if let Some((fname, _)) = entries
+                        .iter()
+                        .find(|(fname, path)| fname == cand && path.is_file())
+                    {
+                        return Some(fname.clone());
+                    }
+                    if allow_ci
+                        && let Some((fname, _)) = entries
+                            .iter()
+                            .find(|(fname, path)| fname.eq_ignore_ascii_case(cand) && path.is_file())
+                    {
+                        return Some(fname.clone());
+                    }
+                }
+                return None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(_) => return None,
+        }
+        for cand in candidates {
+            if dir.join(&cand).is_file() {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for cand in candidates {
+            if dir.join(&cand).is_file() {
+                return Some(cand);
+            }
+            if allow_ci && let Ok(rd) = std::fs::read_dir(dir) {
+                let mut matches: Vec<String> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let fname = e.file_name().to_str()?.to_string();
+                        (fname.eq_ignore_ascii_case(&cand) && e.path().is_file()).then_some(fname)
+                    })
+                    .collect();
+                matches.sort();
+                if let Some(first) = matches.into_iter().next() {
+                    return Some(first);
+                }
+            }
+        }
+        None
+    }
 }
 
 pub(crate) const DEFAULT_DARWIN_DSYMUTIL_NAMES: &[&str] = &[
@@ -99,6 +460,136 @@ fn verify_tool_version_within_5s(bin: &Path) -> bool {
     }
 }
 
+fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_CAPTURE_BYTES {
+                        let take = n.min(MAX_CAPTURE_BYTES - captured.len());
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        captured
+    })
+}
+
+fn run_lld_help_probe_within_5s(
+    bin: &Path,
+    args: &[&str],
+    predicate: impl Fn(&[u8]) -> bool,
+) -> bool {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    if !is_executable_tool_file(bin) {
+        return false;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut child = loop {
+        match Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
+    };
+
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let stdout_handle = spawn_bounded_pipe_reader(stdout);
+    let stderr_handle = spawn_bounded_pipe_reader(stderr);
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let stdout_bytes = stdout_handle.join().unwrap_or_default();
+                let stderr_bytes = stderr_handle.join().unwrap_or_default();
+                return predicate(&stdout_bytes) || predicate(&stderr_bytes);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Probes `bin` (`rust-lld -flavor link /help` or `lld-link /help`) within 5 seconds
+/// to verify `/vfsoverlay` support.
+pub fn verify_lld_link_supports_vfsoverlay_within_5s(bin: &Path) -> bool {
+    let args: &[&str] = if driver_basename_matches(bin, "rust-lld") {
+        &["-flavor", "link", "/help"]
+    } else {
+        &["/help"]
+    };
+    run_lld_help_probe_within_5s(bin, args, |bytes| {
+        let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        lower.contains("/vfsoverlay") || lower.contains("-vfsoverlay")
+    })
+}
+
+/// Returns `true` iff both `lld_bin` and `rustc_sysroot` canonicalize cleanly,
+/// the canonical `lld_bin` resides inside the canonical `rustc_sysroot`, and it is a file.
+pub fn is_lld_bin_inside_sysroot(lld_bin: &Path, rustc_sysroot: &Path) -> bool {
+    let (Ok(canon_lld), Ok(canon_sysroot)) = (
+        std::fs::canonicalize(lld_bin),
+        std::fs::canonicalize(rustc_sysroot),
+    ) else {
+        return false;
+    };
+    canon_lld.starts_with(&canon_sysroot) && canon_lld.is_file()
+}
+
+/// Probes `bin` (`rust-lld -flavor gnu --help` or `ld.lld --help`) within 5 seconds
+/// to verify `--thinlto-distributor` support.
+pub fn verify_gnu_lld_supports_dtlto_within_5s(bin: &Path) -> bool {
+    let args: &[&str] = if driver_basename_matches(bin, "rust-lld") {
+        &["-flavor", "gnu", "--help"]
+    } else {
+        &["--help"]
+    };
+    run_lld_help_probe_within_5s(bin, args, |bytes| {
+        String::from_utf8_lossy(bytes).contains("--thinlto-distributor")
+    })
+}
+
 fn discover_llvm_tool(configured: Option<&Path>, candidate_names: &[&str]) -> Option<PathBuf> {
     if let Some(path) = configured {
         if path.as_os_str().is_empty() {
@@ -175,6 +666,13 @@ pub struct ProbedLldBins {
     pub gnu_lld_bin: Option<PathBuf>,
     /// Darwin/Mach-O-capable lld (`rust-lld` or `/usr/bin/ld64.lld` / `/bin/ld64.lld`).
     pub darwin_lld_bin: Option<PathBuf>,
+    /// MSVC/PE-COFF-capable lld (`rust-lld` or `/usr/bin/lld-link` / `/bin/lld-link`)
+    /// verified to support `/vfsoverlay`.
+    pub msvc_lld_bin: Option<PathBuf>,
+    /// True iff `gnu_lld_bin` is bundled inside `<sysroot>/lib/rustlib/<host>/bin/` (never `/usr/bin/ld.lld`).
+    pub supports_bundled_rust_lld: bool,
+    /// True iff `supports_bundled_rust_lld` and the bundled GNU lld reports `--thinlto-distributor` in `--help`.
+    pub supports_dtlto_distributor: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +684,7 @@ pub struct DiscoveredToolchain {
     pub cgu_plugin_path: Option<PathBuf>,
     pub lld_bin: Option<PathBuf>,
     pub darwin_lld_bin: Option<PathBuf>,
+    pub msvc_lld_bin: Option<PathBuf>,
     pub llvm_lib_path: Option<PathBuf>,
     pub rustup_toolchain_name: Option<String>,
 }
@@ -197,23 +696,36 @@ impl DiscoveredToolchain {
     }
 }
 
-fn probe_lld_bins_with_system_candidates(
-    sysroot: &Path,
-    host_triple: &str,
-    gnu_system_candidates: &[&Path],
-    darwin_system_candidates: &[&Path],
-) -> ProbedLldBins {
-    let rust_lld = sysroot
+fn rust_lld_bin_path(sysroot: &Path, host_triple: &str) -> PathBuf {
+    sysroot
         .join("lib")
         .join("rustlib")
         .join(host_triple)
         .join("bin")
-        .join("rust-lld");
+        .join("rust-lld")
+}
+
+fn probe_msvc_lld_candidate(rust_lld: &Path, msvc_system_candidates: &[&Path]) -> Option<PathBuf> {
+    if rust_lld.is_file() && verify_lld_link_supports_vfsoverlay_within_5s(rust_lld) {
+        return Some(rust_lld.to_path_buf());
+    }
+    msvc_system_candidates
+        .iter()
+        .find(|candidate| {
+            candidate.is_file() && verify_lld_link_supports_vfsoverlay_within_5s(candidate)
+        })
+        .map(|candidate| candidate.to_path_buf())
+}
+
+fn probe_non_msvc_lld_bins_with_system_candidates(
+    sysroot: &Path,
+    host_triple: &str,
+    gnu_system_candidates: &[&Path],
+    darwin_system_candidates: &[&Path],
+) -> (Option<PathBuf>, Option<PathBuf>, bool) {
+    let rust_lld = rust_lld_bin_path(sysroot, host_triple);
     if rust_lld.is_file() {
-        return ProbedLldBins {
-            gnu_lld_bin: Some(rust_lld.clone()),
-            darwin_lld_bin: Some(rust_lld),
-        };
+        return (Some(rust_lld.clone()), Some(rust_lld), true);
     }
 
     let gcc_ld_lld = sysroot
@@ -223,13 +735,16 @@ fn probe_lld_bins_with_system_candidates(
         .join("bin")
         .join("gcc-ld")
         .join("ld.lld");
-    let gnu_lld_bin = if gcc_ld_lld.is_file() {
-        Some(gcc_ld_lld)
+    let (gnu_lld_bin, gnu_from_sysroot) = if gcc_ld_lld.is_file() {
+        (Some(gcc_ld_lld), true)
     } else {
-        gnu_system_candidates
-            .iter()
-            .find(|candidate| candidate.is_file())
-            .map(|candidate| candidate.to_path_buf())
+        (
+            gnu_system_candidates
+                .iter()
+                .find(|candidate| candidate.is_file())
+                .map(|candidate| candidate.to_path_buf()),
+            false,
+        )
     };
 
     let darwin_lld_bin = darwin_system_candidates
@@ -237,20 +752,75 @@ fn probe_lld_bins_with_system_candidates(
         .find(|candidate| candidate.is_file())
         .map(|candidate| candidate.to_path_buf());
 
+    (gnu_lld_bin, darwin_lld_bin, gnu_from_sysroot)
+}
+
+fn probe_lld_bins_with_system_candidates(
+    sysroot: &Path,
+    host_triple: &str,
+    gnu_system_candidates: &[&Path],
+    darwin_system_candidates: &[&Path],
+    msvc_system_candidates: &[&Path],
+) -> ProbedLldBins {
+    let rust_lld = rust_lld_bin_path(sysroot, host_triple);
+    let msvc_lld_bin = probe_msvc_lld_candidate(&rust_lld, msvc_system_candidates);
+    let (gnu_lld_bin, darwin_lld_bin, gnu_from_sysroot) =
+        probe_non_msvc_lld_bins_with_system_candidates(
+            sysroot,
+            host_triple,
+            gnu_system_candidates,
+            darwin_system_candidates,
+        );
+    let supports_bundled_rust_lld = gnu_from_sysroot
+        && gnu_lld_bin
+            .as_deref()
+            .is_some_and(|p| is_lld_bin_inside_sysroot(p, sysroot));
+    let supports_dtlto_distributor = supports_bundled_rust_lld
+        && gnu_lld_bin
+            .as_deref()
+            .is_some_and(verify_gnu_lld_supports_dtlto_within_5s);
     ProbedLldBins {
         gnu_lld_bin,
         darwin_lld_bin,
+        msvc_lld_bin,
+        supports_bundled_rust_lld,
+        supports_dtlto_distributor,
     }
 }
 
-/// Probes GNU/ELF-capable and Darwin/Mach-O-capable `lld` binaries for the given
-/// toolchain sysroot and host triple.
+/// Probes GNU/ELF-capable, Darwin/Mach-O-capable, and MSVC/PE-COFF-capable `lld` binaries
+/// for the given toolchain sysroot and host triple.
 pub fn probe_lld_bins_for_toolchain(sysroot: &Path, host_triple: &str) -> ProbedLldBins {
     probe_lld_bins_with_system_candidates(
         sysroot,
         host_triple,
         &[Path::new("/usr/bin/ld.lld"), Path::new("/bin/ld.lld")],
         &[Path::new("/usr/bin/ld64.lld"), Path::new("/bin/ld64.lld")],
+        &[Path::new("/usr/bin/lld-link"), Path::new("/bin/lld-link")],
+    )
+}
+
+/// Probes GNU/ELF-capable and Darwin/Mach-O-capable `lld` binaries without spawning any subprocesses.
+pub fn probe_non_msvc_lld_bins_for_toolchain(
+    sysroot: &Path,
+    host_triple: &str,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let (gnu_lld_bin, darwin_lld_bin, _) = probe_non_msvc_lld_bins_with_system_candidates(
+        sysroot,
+        host_triple,
+        &[Path::new("/usr/bin/ld.lld"), Path::new("/bin/ld.lld")],
+        &[Path::new("/usr/bin/ld64.lld"), Path::new("/bin/ld64.lld")],
+    );
+    (gnu_lld_bin, darwin_lld_bin)
+}
+
+/// Probes an MSVC/PE-COFF-capable `lld` binary (`rust-lld` or system `lld-link`) verified
+/// to support `/vfsoverlay`.
+pub fn probe_msvc_lld_for_toolchain(sysroot: &Path, host_triple: &str) -> Option<PathBuf> {
+    let rust_lld = rust_lld_bin_path(sysroot, host_triple);
+    probe_msvc_lld_candidate(
+        &rust_lld,
+        &[Path::new("/usr/bin/lld-link"), Path::new("/bin/lld-link")],
     )
 }
 
@@ -260,7 +830,7 @@ pub fn probe_lld_bins_for_toolchain(sysroot: &Path, host_triple: &str) -> Probed
 /// 2. `<sysroot>/lib/rustlib/<host_triple>/bin/gcc-ld/ld.lld`
 /// 3. `/usr/bin/ld.lld` or `/bin/ld.lld`
 pub fn probe_lld_for_toolchain(sysroot: &Path, host_triple: &str) -> Option<PathBuf> {
-    probe_lld_bins_for_toolchain(sysroot, host_triple).gnu_lld_bin
+    probe_non_msvc_lld_bins_for_toolchain(sysroot, host_triple).0
 }
 
 /// Returns `true` if `<sysroot>/lib/rustlib/<host_triple>/codegen-backends/` contains
@@ -341,6 +911,7 @@ pub fn parse_rustc_vv(output: &str) -> Option<(String, String, String, String, S
 }
 
 /// Returns true when the LLVM major version supports bitcode sharding (LLVM 18+).
+#[cfg_attr(not(unix), allow(dead_code))]
 fn llvm_version_supports_bitcode_sharding(llvm_version: &str) -> bool {
     llvm_version
         .split('.')
@@ -350,13 +921,25 @@ fn llvm_version_supports_bitcode_sharding(llvm_version: &str) -> bool {
 }
 
 /// Returns true when `rustc -Z help` stdout advertises `-Z threads`.
+///
+/// Real `rustc -Z help` right-aligns option names with spaces after `-Z` (for example,
+/// `    -Z                                       threads=val -- ...`), so we strip `-Z`
+/// and any intervening whitespace before matching `threads=` / `threads `. Lines without a
+/// leading `-Z` must contain the `--` help separator so wrapped description lines starting
+/// with `"threads "` cannot false-positive.
 pub(crate) fn parse_z_help_supports_threads(stdout: &str) -> bool {
     stdout.lines().any(|line| {
         let trimmed = line.trim_start();
-        trimmed.starts_with("-Z threads=")
-            || trimmed.starts_with("-Z threads ")
-            || trimmed.starts_with("threads=")
-            || trimmed.starts_with("threads ")
+        if let Some(after_z) = trimmed.strip_prefix("-Z") {
+            if !after_z.starts_with(char::is_whitespace) {
+                return false;
+            }
+            let rest = after_z.trim_start();
+            rest.starts_with("threads=") || rest.starts_with("threads ")
+        } else {
+            trimmed.contains(" -- ")
+                && (trimmed.starts_with("threads=") || trimmed.starts_with("threads "))
+        }
     })
 }
 
@@ -427,23 +1010,38 @@ pub fn probe_rustc_binary_in_dir(
         return Ok(None);
     }
     let sysroot_path = PathBuf::from(&sysroot);
-    let direct_bin = sysroot_path.join("bin").join("rustc");
+    let direct_bin = sysroot_path
+        .join("bin")
+        .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
     if !direct_bin.is_file() {
         return Ok(None);
     }
     let probed_lld = probe_lld_bins_for_toolchain(&sysroot_path, &host_triple);
     let supports_sysroot_lld_linking = probed_lld.gnu_lld_bin.is_some();
     let supports_darwin_lld_linking = probed_lld.darwin_lld_bin.is_some();
-    let llvm_probe = if llvm_version_supports_bitcode_sharding(&llvm_version) {
-        crate::worker::bitcode::probe_llvm_lib_for_toolchain(&sysroot_path)
-    } else {
-        None
+    let supports_msvc_lld_linking = probed_lld.msvc_lld_bin.is_some();
+    let supports_bundled_rust_lld = probed_lld.supports_bundled_rust_lld;
+    let supports_dtlto_leader = probed_lld.supports_dtlto_distributor;
+    #[cfg(unix)]
+    let (bitcode_sharding_supported, llvm_lib_path, llvm_targets) = {
+        let llvm_probe = if llvm_version_supports_bitcode_sharding(&llvm_version) {
+            crate::worker::bitcode::probe_llvm_lib_for_toolchain(&sysroot_path)
+        } else {
+            None
+        };
+        let supported = llvm_probe.is_some();
+        let (lib_path, targets) = match llvm_probe {
+            Some(probe) => (Some(probe.llvm_lib_path), probe.llvm_targets),
+            None => (None, Vec::new()),
+        };
+        (supported, lib_path, targets)
     };
-    let bitcode_sharding_supported = llvm_probe.is_some();
-    let (llvm_lib_path, llvm_targets) = match llvm_probe {
-        Some(probe) => (Some(probe.llvm_lib_path), probe.llvm_targets),
-        None => (None, Vec::new()),
-    };
+    #[cfg(not(unix))]
+    let (bitcode_sharding_supported, llvm_lib_path, llvm_targets): (
+        bool,
+        Option<PathBuf>,
+        Vec<String>,
+    ) = (false, None, Vec::new());
     let parallel_frontend_supported = probe_parallel_frontend_support(&direct_bin, &rustc_release);
     let cranelift_supported = probe_cranelift_for_toolchain(&sysroot_path, &host_triple);
     let clippy_bin = probe_clippy_for_toolchain(&sysroot_path);
@@ -466,8 +1064,11 @@ pub fn probe_rustc_binary_in_dir(
             parallel_frontend_supported,
             cranelift_supported,
             supports_darwin_lld_linking,
+            supports_msvc_lld_linking,
             clippy_supported,
             rustdoc_supported,
+            supports_bundled_rust_lld,
+            supports_dtlto_leader,
         },
         rustc_bin: direct_bin,
         clippy_bin,
@@ -475,6 +1076,7 @@ pub fn probe_rustc_binary_in_dir(
         cgu_plugin_path: None,
         lld_bin: probed_lld.gnu_lld_bin,
         darwin_lld_bin: probed_lld.darwin_lld_bin,
+        msvc_lld_bin: probed_lld.msvc_lld_bin,
         llvm_lib_path,
         rustup_toolchain_name: None,
     }))
@@ -496,11 +1098,14 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
     existing.info.cgu_sharding_supported |= tc.info.cgu_sharding_supported;
     existing.info.supports_sysroot_lld_linking |= tc.info.supports_sysroot_lld_linking;
     existing.info.supports_darwin_lld_linking |= tc.info.supports_darwin_lld_linking;
+    existing.info.supports_msvc_lld_linking |= tc.info.supports_msvc_lld_linking;
     existing.info.bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
     existing.info.parallel_frontend_supported |= tc.info.parallel_frontend_supported;
     existing.info.cranelift_supported |= tc.info.cranelift_supported;
     existing.info.clippy_supported |= tc.info.clippy_supported;
     existing.info.rustdoc_supported |= tc.info.rustdoc_supported;
+    existing.info.supports_bundled_rust_lld |= tc.info.supports_bundled_rust_lld;
+    existing.info.supports_dtlto_leader |= tc.info.supports_dtlto_leader;
     if existing.clippy_bin.is_none() && tc.clippy_bin.is_some() {
         existing.clippy_bin = tc.clippy_bin;
     }
@@ -515,6 +1120,9 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
     }
     if existing.darwin_lld_bin.is_none() && tc.darwin_lld_bin.is_some() {
         existing.darwin_lld_bin = tc.darwin_lld_bin;
+    }
+    if existing.msvc_lld_bin.is_none() && tc.msvc_lld_bin.is_some() {
+        existing.msvc_lld_bin = tc.msvc_lld_bin;
     }
     if existing.llvm_lib_path.is_none() {
         existing.llvm_lib_path = tc.llvm_lib_path;
@@ -1505,8 +2113,11 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1516,6 +2127,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -1535,6 +2147,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1567,8 +2180,11 @@ release: 1.88.0
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: PathBuf::from(rustc_bin),
             clippy_bin: None,
@@ -1576,6 +2192,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -1696,8 +2313,11 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1707,6 +2327,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -1723,6 +2344,7 @@ release: 1.88.0
                 cgu_plugin_path: Some(PathBuf::from("/cache/libshardc_codegen.so")),
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: Some("nightly-2026-11-03".to_string()),
             },
@@ -1754,6 +2376,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1824,8 +2447,11 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1835,6 +2461,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -1850,6 +2477,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: Some(rust_lld.clone()),
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1870,16 +2498,19 @@ release: 1.88.0
         let sysroot = dir.path().join("sysroot");
         let host = "x86_64-unknown-linux-gnu";
 
-        // 1. Empty sysroot with empty system candidates yields None for both.
+        // 1. Empty sysroot with empty system candidates yields None for all.
         assert_eq!(
-            probe_lld_bins_with_system_candidates(&sysroot, host, &[], &[]),
+            probe_lld_bins_with_system_candidates(&sysroot, host, &[], &[], &[]),
             ProbedLldBins {
                 gnu_lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_distributor: false,
             }
         );
 
-        // 2. gcc-ld/ld.lld satisfies GNU only, NEVER Darwin.
+        // 2. gcc-ld/ld.lld satisfies GNU only, NEVER Darwin or MSVC.
         let gcc_ld = sysroot
             .join("lib")
             .join("rustlib")
@@ -1890,10 +2521,13 @@ release: 1.88.0
         std::fs::create_dir_all(gcc_ld.parent().unwrap()).unwrap();
         std::fs::write(&gcc_ld, b"gnu-ld").unwrap();
         assert_eq!(
-            probe_lld_bins_with_system_candidates(&sysroot, host, &[], &[]),
+            probe_lld_bins_with_system_candidates(&sysroot, host, &[], &[], &[]),
             ProbedLldBins {
                 gnu_lld_bin: Some(gcc_ld.clone()),
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_distributor: false,
             }
         );
 
@@ -1911,10 +2545,14 @@ release: 1.88.0
                 host,
                 &[sys_ld_lld.as_path()],
                 &[sys_ld64_lld.as_path()],
+                &[],
             ),
             ProbedLldBins {
                 gnu_lld_bin: Some(gcc_ld),
                 darwin_lld_bin: Some(sys_ld64_lld.clone()),
+                msvc_lld_bin: None,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_distributor: false,
             }
         );
         // If only gnu system candidate is given as darwin candidate? No, test that ld.lld alone
@@ -1926,10 +2564,14 @@ release: 1.88.0
                 host,
                 &[sys_ld_lld.as_path()],
                 &[],
+                &[],
             ),
             ProbedLldBins {
                 gnu_lld_bin: Some(sys_ld_lld),
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_distributor: false,
             }
         );
 
@@ -1948,10 +2590,14 @@ release: 1.88.0
                 host,
                 &[],
                 &[sys_ld64_lld.as_path()],
+                &[],
             ),
             ProbedLldBins {
                 gnu_lld_bin: Some(rust_lld.clone()),
                 darwin_lld_bin: Some(rust_lld.clone()),
+                msvc_lld_bin: None,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_distributor: false,
             }
         );
 
@@ -1970,8 +2616,11 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1981,6 +2630,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -1997,6 +2647,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: Some(rust_lld.clone()),
                 darwin_lld_bin: Some(rust_lld.clone()),
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2008,6 +2659,46 @@ release: 1.88.0
         merge_toolchain_into(
             &mut list,
             DiscoveredToolchain {
+                info: base_info.clone(),
+                rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+                clippy_bin: None,
+                rustdoc_bin: None,
+                cgu_plugin_path: None,
+                lld_bin: None,
+                darwin_lld_bin: None,
+                msvc_lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.supports_darwin_lld_linking);
+        assert_eq!(list[0].darwin_lld_bin, Some(rust_lld));
+
+        // 6. merge_toolchain_into OR-merges supports_msvc_lld_linking and preserves msvc_lld_bin.
+        let msvc_lld = PathBuf::from("/usr/bin/lld-link");
+        let mut msvc_info = base_info.clone();
+        msvc_info.supports_msvc_lld_linking = true;
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: msvc_info,
+                rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+                clippy_bin: None,
+                rustdoc_bin: None,
+                cgu_plugin_path: None,
+                lld_bin: None,
+                darwin_lld_bin: None,
+                msvc_lld_bin: Some(msvc_lld.clone()),
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.supports_msvc_lld_linking);
+        assert_eq!(list[0].msvc_lld_bin, Some(msvc_lld.clone()));
+
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
                 info: base_info,
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 clippy_bin: None,
@@ -2015,12 +2706,13 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
         );
-        assert!(list[0].info.supports_darwin_lld_linking);
-        assert_eq!(list[0].darwin_lld_bin, Some(rust_lld));
+        assert!(list[0].info.supports_msvc_lld_linking);
+        assert_eq!(list[0].msvc_lld_bin, Some(msvc_lld));
     }
 
     #[test]
@@ -2039,8 +2731,11 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2050,6 +2745,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2067,6 +2763,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: Some(PathBuf::from("/opt/tc/lib/libLLVM.so.21")),
                 rustup_toolchain_name: None,
             },
@@ -2099,6 +2796,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2139,10 +2837,16 @@ Available unstable options:
     -Z threads=val            -- use a thread pool with N threads
 ";
         assert!(parse_z_help_supports_threads(nightly_help));
+        assert!(parse_z_help_supports_threads(
+            "    -Z                                       threads=val -- use `--jobs-frontend` instead\n"
+        ));
         assert!(parse_z_help_supports_threads("    -Z threads val -- docs\n"));
         assert!(parse_z_help_supports_threads("  threads=val -- use a thread pool\n"));
         assert!(parse_z_help_supports_threads("  threads val -- use a thread pool\n"));
 
+        assert!(!parse_z_help_supports_threads(
+            "    -Z                              has-thread-local=val -- docs\n"
+        ));
         assert!(!parse_z_help_supports_threads("    -Z thinlto -- enable ThinLTO\n"));
         assert!(!parse_z_help_supports_threads("    -Z thread-pool=4\n"));
         assert!(!parse_z_help_supports_threads(""));
@@ -2170,8 +2874,11 @@ Available unstable options:
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2181,6 +2888,7 @@ Available unstable options:
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2197,6 +2905,7 @@ Available unstable options:
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2218,6 +2927,7 @@ Available unstable options:
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2284,8 +2994,11 @@ Available unstable options:
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2295,6 +3008,7 @@ Available unstable options:
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2311,6 +3025,7 @@ Available unstable options:
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2332,6 +3047,7 @@ Available unstable options:
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2348,6 +3064,7 @@ Available unstable options:
         assert!(!try_install_cranelift_component("nightly&&id"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn discover_darwin_dsymutil_and_llvm_ar_find_installed_and_fail_closed_on_missing_configured_path()
     {
@@ -2480,6 +3197,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
         assert!(uninstall_toolchain_blocking("").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn probe_clippy_and_merge_and_install_validation() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2520,8 +3238,11 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2531,6 +3252,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2547,6 +3269,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2565,6 +3288,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2854,6 +3578,7 @@ esac
         assert!(tc_mismatch.exists(), "mismatched pre-existing toolchain must not be deleted");
     }
 
+    #[cfg(unix)]
     #[test]
     fn probe_rustdoc_and_merge() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2894,8 +3619,11 @@ esac
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2905,6 +3633,7 @@ esac
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2921,6 +3650,7 @@ esac
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2939,11 +3669,295 @@ esac
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
         );
         assert!(list[0].info.rustdoc_supported);
         assert_eq!(list[0].rustdoc_bin, Some(rustdoc_path));
+    }
+
+    #[test]
+    fn find_static_lib_in_dir_resolves_msvc_lib_fallback_a_verbatim_and_case_insensitive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        // Unsafe names produce no candidates and never resolve.
+        assert!(static_lib_candidate_filenames("", false, "x86_64-pc-windows-msvc").is_empty());
+        assert!(static_lib_candidate_filenames("..", false, "x86_64-pc-windows-msvc").is_empty());
+        assert!(static_lib_candidate_filenames("a/b", false, "x86_64-pc-windows-msvc").is_empty());
+        assert!(
+            static_lib_candidate_filenames("a\\b", false, "x86_64-pc-windows-msvc").is_empty()
+        );
+
+        assert!(is_windows_msvc_target("x86_64-pc-windows-msvc"));
+        assert!(is_windows_msvc_target("aarch64-pc-windows-msvc"));
+        assert!(!is_windows_msvc_target("x86_64-pc-windows-gnu"));
+        assert!(!is_windows_msvc_target("x86_64-unknown-linux-gnu"));
+
+        assert_eq!(
+            static_lib_candidate_filenames("foo", false, "x86_64-pc-windows-msvc"),
+            vec!["foo.lib", "libfoo.a"]
+        );
+        assert_eq!(
+            static_lib_candidate_filenames("foo.LIB", false, "x86_64-pc-windows-msvc"),
+            vec!["foo.LIB", "libfoo.LIB.a"]
+        );
+        assert_eq!(
+            static_lib_candidate_filenames("foo", false, "x86_64-unknown-linux-gnu"),
+            vec!["libfoo.a"]
+        );
+        assert_eq!(
+            static_lib_candidate_filenames("custom.obj", true, "x86_64-pc-windows-msvc"),
+            vec!["custom.obj"]
+        );
+
+        // Directories named `dirlib.lib` are ignored.
+        std::fs::create_dir(dir.join("dirlib.lib")).unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "dirlib", false, "x86_64-pc-windows-msvc"),
+            None
+        );
+
+        // Precedence on windows-msvc: `<name>.lib` wins over `lib<name>.a`.
+        std::fs::write(dir.join("libpref.a"), b"a").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "pref", false, "x86_64-pc-windows-msvc").as_deref(),
+            Some("libpref.a")
+        );
+        std::fs::write(dir.join("pref.lib"), b"lib").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "pref", false, "x86_64-pc-windows-msvc").as_deref(),
+            Some("pref.lib")
+        );
+
+        // Non-msvc ignores `.lib` and requires exact case `lib<name>.a`.
+        std::fs::write(dir.join("onlylib.lib"), b"lib").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "onlylib", false, "x86_64-unknown-linux-gnu"),
+            None
+        );
+        std::fs::write(dir.join("LIBUPPER.A"), b"a").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "upper", false, "x86_64-unknown-linux-gnu"),
+            None
+        );
+
+        // Case-insensitive lookup on windows-msvc finds uppercase `.LIB` (and verbatim).
+        std::fs::write(dir.join("MYWIN.LIB"), b"win").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "mywin", false, "x86_64-pc-windows-msvc").as_deref(),
+            Some("MYWIN.LIB")
+        );
+        assert_eq!(
+            find_static_lib_in_dir(dir, "mywin.lib", true, "x86_64-pc-windows-msvc").as_deref(),
+            Some("MYWIN.LIB")
+        );
+        assert_eq!(
+            find_static_lib_in_dir(dir, "mywin.lib", true, "x86_64-unknown-linux-gnu"),
+            None
+        );
+
+        // Verbatim exact match on non-msvc works.
+        std::fs::write(dir.join("exact.a"), b"exact").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "exact.a", true, "x86_64-unknown-linux-gnu").as_deref(),
+            Some("exact.a")
+        );
+    }
+
+    #[test]
+    fn driver_basename_matches_strips_exe_case_insensitively() {
+        assert!(driver_basename_matches(Path::new("/usr/bin/rustc"), "rustc"));
+        assert!(driver_basename_matches(Path::new("/usr/bin/rustc.exe"), "rustc"));
+        assert!(driver_basename_matches(Path::new("RUSTC.EXE"), "rustc"));
+        assert!(driver_basename_matches(
+            Path::new("clippy-driver.ExE"),
+            "clippy-driver"
+        ));
+        assert!(driver_basename_matches(
+            Path::new("/toolchains/bin/rustdoc.exe"),
+            "rustdoc"
+        ));
+        assert!(!driver_basename_matches(Path::new("rustc.dll"), "rustc"));
+        assert!(!driver_basename_matches(Path::new("cargo.exe"), "rustc"));
+        assert!(!driver_basename_matches(Path::new(""), "rustc"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_lld_link_supports_vfsoverlay_accepts_help_and_rejects_old_or_failing_bin() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing path -> false.
+        assert!(!verify_lld_link_supports_vfsoverlay_within_5s(
+            &dir.path().join("missing-lld-link")
+        ));
+
+        // Non-executable file -> false.
+        let non_exec = dir.path().join("non-exec-lld-link");
+        std::fs::write(&non_exec, "#!/bin/sh\necho '/vfsoverlay:<value>'\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!verify_lld_link_supports_vfsoverlay_within_5s(&non_exec));
+
+        // Executable lld-link printing /vfsoverlay on /help -> true.
+        let good_lld_link = dir.path().join("bin").join("lld-link");
+        std::fs::create_dir_all(good_lld_link.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
+            &good_lld_link,
+            "#!/bin/sh\nif [ \"$1\" = \"/help\" ]; then\n  echo '  /vfsoverlay:<value>  Overlay the vfs'\n  exit 0\nfi\nexit 1\n",
+        );
+        assert!(verify_lld_link_supports_vfsoverlay_within_5s(&good_lld_link));
+
+        // Executable rust-lld must be invoked with `-flavor link /help`; accepts stderr too.
+        let sysroot = dir.path().join("sysroot");
+        let host = "x86_64-unknown-linux-gnu";
+        let good_rust_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        std::fs::create_dir_all(good_rust_lld.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
+            &good_rust_lld,
+            "#!/bin/sh\nif [ \"$1\" = \"-flavor\" ] && [ \"$2\" = \"link\" ] && [ \"$3\" = \"/help\" ]; then\n  echo '  /VFSOVERLAY:<value>' >&2\n  exit 0\nfi\nexit 1\n",
+        );
+        assert!(verify_lld_link_supports_vfsoverlay_within_5s(&good_rust_lld));
+
+        // Old lld-link without /vfsoverlay -> false.
+        let old_lld_link = dir.path().join("old-lld-link");
+        write_exec_script_via_child(
+            &old_lld_link,
+            "#!/bin/sh\necho '  /nologo  Suppress banner'\nexit 0\n",
+        );
+        assert!(!verify_lld_link_supports_vfsoverlay_within_5s(&old_lld_link));
+
+        // Failing lld-link (non-zero exit even if /vfsoverlay is printed) -> false.
+        let failing_lld_link = dir.path().join("failing-lld-link");
+        write_exec_script_via_child(
+            &failing_lld_link,
+            "#!/bin/sh\necho '/vfsoverlay:<value>'\nexit 1\n",
+        );
+        assert!(!verify_lld_link_supports_vfsoverlay_within_5s(
+            &failing_lld_link
+        ));
+
+        // Bundled rust-lld lacking /vfsoverlay falls back to system /usr/bin/lld-link candidate.
+        let old_sysroot = dir.path().join("old-sysroot");
+        let old_rust_lld = old_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        std::fs::create_dir_all(old_rust_lld.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
+            &old_rust_lld,
+            "#!/bin/sh\necho 'no vfs overlay'\nexit 0\n",
+        );
+        assert_eq!(
+            probe_lld_bins_with_system_candidates(
+                &old_sysroot,
+                host,
+                &[],
+                &[],
+                &[old_lld_link.as_path(), good_lld_link.as_path()],
+            ),
+            ProbedLldBins {
+                gnu_lld_bin: Some(old_rust_lld.clone()),
+                darwin_lld_bin: Some(old_rust_lld),
+                msvc_lld_bin: Some(good_lld_link),
+                supports_bundled_rust_lld: true,
+                supports_dtlto_distributor: false,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_lld_bin_inside_sysroot_accepts_bundled_and_rejects_system_and_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot = dir.path().join("sysroot");
+        let host = "x86_64-unknown-linux-gnu";
+        let bundled = rust_lld_bin_path(&sysroot, host);
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"bundled").unwrap();
+        assert!(is_lld_bin_inside_sysroot(&bundled, &sysroot));
+
+        let outside = dir.path().join("usr_bin").join("ld.lld");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, b"system").unwrap();
+        assert!(!is_lld_bin_inside_sysroot(&outside, &sysroot));
+
+        let escaped = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("escaped-lld");
+        std::os::unix::fs::symlink(&outside, &escaped).unwrap();
+        assert!(!is_lld_bin_inside_sysroot(&escaped, &sysroot));
+
+        assert!(!is_lld_bin_inside_sysroot(
+            &dir.path().join("missing"),
+            &sysroot
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_lld_bins_distinguishes_bundled_rust_lld_from_system_lld() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = "x86_64-unknown-linux-gnu";
+
+        // 1. Fake sysroot rust-lld echoing --thinlto-distributor sets both flags.
+        let sysroot_dtlto = dir.path().join("sysroot-dtlto");
+        let rust_lld_dtlto = rust_lld_bin_path(&sysroot_dtlto, host);
+        std::fs::create_dir_all(rust_lld_dtlto.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
+            &rust_lld_dtlto,
+            "#!/bin/sh\nif [ \"$1\" = \"-flavor\" ] && [ \"$2\" = \"gnu\" ] && [ \"$3\" = \"--help\" ]; then\n  echo '  --thinlto-distributor=<value>  DTLTO distributor'\n  exit 0\nfi\nexit 1\n",
+        );
+        let probed_dtlto = probe_lld_bins_with_system_candidates(&sysroot_dtlto, host, &[], &[], &[]);
+        assert!(probed_dtlto.supports_bundled_rust_lld);
+        assert!(probed_dtlto.supports_dtlto_distributor);
+        assert_eq!(probed_dtlto.gnu_lld_bin, Some(rust_lld_dtlto));
+
+        // 2. Fake sysroot rust-lld without --thinlto-distributor sets bundled=true, dtlto=false.
+        let sysroot_old = dir.path().join("sysroot-old");
+        let rust_lld_old = rust_lld_bin_path(&sysroot_old, host);
+        std::fs::create_dir_all(rust_lld_old.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
+            &rust_lld_old,
+            "#!/bin/sh\nif [ \"$1\" = \"-flavor\" ] && [ \"$2\" = \"gnu\" ] && [ \"$3\" = \"--help\" ]; then\n  echo '  --thinlto-jobs=<value>'\n  exit 0\nfi\nexit 1\n",
+        );
+        let probed_old = probe_lld_bins_with_system_candidates(&sysroot_old, host, &[], &[], &[]);
+        assert!(probed_old.supports_bundled_rust_lld);
+        assert!(!probed_old.supports_dtlto_distributor);
+        assert_eq!(probed_old.gnu_lld_bin, Some(rust_lld_old));
+
+        // 3. System-only ld.lld (even if it echoes --thinlto-distributor) sets both false.
+        let sysroot_empty = dir.path().join("sysroot-empty");
+        std::fs::create_dir_all(&sysroot_empty).unwrap();
+        let sys_lld = dir.path().join("system-bin").join("ld.lld");
+        std::fs::create_dir_all(sys_lld.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
+            &sys_lld,
+            "#!/bin/sh\necho '  --thinlto-distributor=<value>'\nexit 0\n",
+        );
+        let probed_sys = probe_lld_bins_with_system_candidates(
+            &sysroot_empty,
+            host,
+            &[sys_lld.as_path()],
+            &[],
+            &[],
+        );
+        assert!(!probed_sys.supports_bundled_rust_lld);
+        assert!(!probed_sys.supports_dtlto_distributor);
+        assert_eq!(probed_sys.gnu_lld_bin, Some(sys_lld));
     }
 }

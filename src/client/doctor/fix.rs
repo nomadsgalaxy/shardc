@@ -1,6 +1,8 @@
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use crate::client::cargo_cmd::ensure_cargo_shim_symlink;
 use crate::client::daemon_cli::{StopDaemonOutcome, restart_daemon};
@@ -53,6 +55,7 @@ pub(crate) async fn apply_safe_fixes_with_env(
     results
 }
 
+#[cfg(unix)]
 fn paths_match(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -153,6 +156,7 @@ fn fix_token_permissions(ctx: &FixContext<'_>) -> FixResult {
     }
 }
 
+#[cfg(unix)]
 fn default_private_runtime_dir(xdg_runtime_dir: Option<&Path>, euid: u32) -> PathBuf {
     if let Some(dir) = xdg_runtime_dir
         && !dir.as_os_str().is_empty()
@@ -272,17 +276,30 @@ fn fix_cargo_shim_repair(ctx: &FixContext<'_>, env: &dyn Fn(&str) -> Option<Stri
         };
     };
 
-    let link_path = shim_dir.join("cargo");
+    let link_path = shim_dir.join(crate::platform::exe_name("cargo"));
     match std::fs::symlink_metadata(&link_path) {
-        Ok(meta) if !meta.file_type().is_symlink() => {
-            return FixResult {
-                fix_id: FIX_CARGO_SHIM_REPAIR.to_string(),
-                applied: false,
-                summary: format!(
-                    "skipped ({} is a regular file/dir, not a symlink)",
-                    link_path.display()
-                ),
-            };
+        Ok(meta) => {
+            let can_repair = meta.file_type().is_symlink()
+                || (cfg!(not(unix))
+                    && meta.file_type().is_file()
+                    && crate::platform::is_likely_shardc_binary(&link_path));
+            if !can_repair {
+                return FixResult {
+                    fix_id: FIX_CARGO_SHIM_REPAIR.to_string(),
+                    applied: false,
+                    summary: if cfg!(unix) {
+                        format!(
+                            "skipped ({} is a regular file/dir, not a symlink)",
+                            link_path.display()
+                        )
+                    } else {
+                        format!(
+                            "skipped ({} is a regular file/dir, not a verified shardc shim)",
+                            link_path.display()
+                        )
+                    },
+                };
+            }
         }
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return FixResult {
@@ -291,14 +308,25 @@ fn fix_cargo_shim_repair(ctx: &FixContext<'_>, env: &dyn Fn(&str) -> Option<Stri
                 summary: format!("skipped (failed to inspect {}: {e})", link_path.display()),
             };
         }
-        Ok(_) | Err(_) => {}
+        Err(_) => {}
     }
 
-    match ensure_cargo_shim_symlink(shim_dir, self_exe) {
+    let bin_dir = ctx
+        .config
+        .map(|c| c.client_bin_dir())
+        .unwrap_or_else(|| crate::config::Config::default().client_bin_dir());
+    let target_exe = crate::client::cargo_cmd::resolve_canonical_shardc_exe_from(self_exe, &bin_dir)
+        .unwrap_or_else(|_| self_exe.to_path_buf());
+
+    match ensure_cargo_shim_symlink(shim_dir, &target_exe) {
         Ok(installed) => FixResult {
             fix_id: FIX_CARGO_SHIM_REPAIR.to_string(),
             applied: true,
-            summary: format!("repaired symlink {}", installed.display()),
+            summary: if cfg!(unix) {
+                format!("repaired symlink {}", installed.display())
+            } else {
+                format!("repaired shim {}", installed.display())
+            },
         },
         Err(e) => FixResult {
             fix_id: FIX_CARGO_SHIM_REPAIR.to_string(),
@@ -359,7 +387,7 @@ async fn fix_daemon_restart(ctx: &FixContext<'_>) -> FixResult {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::client::daemon::{DaemonInfo, DaemonRequest, DaemonResponse};
@@ -858,6 +886,7 @@ mod tests {
                         overlays_dir: PathBuf::new(),
                         client_cas_blobs: 0,
                         client_cas_bytes: 0,
+                        build_script_stats: Default::default(),
                     };
                     write_test_frame(&mut stream, &DaemonResponse::Info(info))
                         .await

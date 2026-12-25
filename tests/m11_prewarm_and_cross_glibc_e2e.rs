@@ -335,8 +335,11 @@ fn sample_toolchain() -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -373,6 +376,8 @@ fn sample_execute_request(manifest: Vec<InputFile>, args: Vec<String>) -> Execut
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -408,10 +413,14 @@ async fn register_mock_worker(
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
+            dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
+            supports_dtlto_split_debuginfo: false,
         })),
     })
     .await
@@ -521,6 +530,9 @@ async fn complete_next_job(
                 }),
                 duration_ms,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -719,6 +731,9 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 }),
                 duration_ms: 25,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -864,6 +879,9 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 }),
                 duration_ms: 20,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -896,6 +914,9 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 }),
                 duration_ms: 20,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -966,6 +987,9 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 }),
                 duration_ms: 20,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -1218,6 +1242,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
     }
     // Span #618: CompileError
@@ -1241,6 +1266,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
         compile_ms: 0,
         download_ms: 0,
         download_bytes: 0,
+        dtlto_telemetry: None,
     });
     // Span #619: slow CrateKindBin (350_000ms)
     spans.push(CrateSpanProto {
@@ -1263,6 +1289,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
         compile_ms: 0,
         download_ms: 0,
         download_bytes: 0,
+        dtlto_telemetry: None,
     });
 
     let build_id = bt
@@ -1284,6 +1311,9 @@ async fn m11_e2e_builds_512_span_priority_retention() {
             offload_category_counts: std::collections::HashMap::new(),
             fallback_reason_counts: std::collections::HashMap::new(),
             client_version: String::new(),
+            build_script_summary: None,
+            build_script_events: Vec::new(),
+            dtlto_summary: None,
         })
         .await
         .unwrap()
