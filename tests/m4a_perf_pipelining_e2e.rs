@@ -1763,8 +1763,9 @@ async fn finish_foo_after_lost_lease(
     rejoin: bool,
 ) -> Output {
     fs::create_dir_all(out_dir).unwrap();
+    // Long enough for the client to start and send the job on a busy machine.
     let mut coord =
-        TestCoordinator::start_with_config(|cfg| cfg.coordinator.lease_ttl_secs = 2).await;
+        TestCoordinator::start_with_config(|cfg| cfg.coordinator.lease_ttl_secs = 8).await;
     let coord_url = coord.coord_url.clone();
     let mut worker = MockWorkerHandle::connect(
         coord.channel.clone(),
