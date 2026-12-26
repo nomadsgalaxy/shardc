@@ -291,7 +291,12 @@ mod tests {
             emit_root: cwd.join("target/deps"),
             canonical_manifest_dir: Some("/__shardc__/ws/heavy".to_string()),
             canonical_ws_root: Some(cwd.to_path_buf()),
-            ..Default::default()
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
         let req = ExecuteRequest {
             normalized_env: vec![EnvVar {
