@@ -2096,3 +2096,21 @@ service BuildScriptCacheService {
   rpc GetBuildScriptResult(GetBuildScriptResultRequest) returns (GetBuildScriptResultResponse);
   rpc PutBuildScriptResult(PutBuildScriptResultRequest) returns (PutBuildScriptResultResponse);
 }
+
+// --- Client-built Rust results ---
+
+// The result of a crate the client compiled itself. Its outputs are in the CAS already.
+message PutActionResultRequest {
+  string action_key = 1;
+  ActionResult result = 2;
+  string session_id = 3;
+}
+
+message PutActionResultResponse {
+  bool stored = 1;
+}
+
+// Its own service, so a coordinator from before it answers UNIMPLEMENTED.
+service ActionCacheService {
+  rpc PutActionResult(PutActionResultRequest) returns (PutActionResultResponse);
+}

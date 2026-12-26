@@ -450,6 +450,8 @@ pub struct ClientConfig {
     pub local_overlay_hydration: bool,
     pub thin_binaries: ThinBinariesMode,
     pub cache_build_scripts: bool,
+    /// Look `exclude_crates` up in the action cache, and upload the ones compiled here on a miss.
+    pub cache_excluded_crates: bool,
     pub transparent_thinlto: bool,
     pub thinlto_scope: ThinLtoScope,
     pub thinlto_crates: Vec<String>,
@@ -511,6 +513,7 @@ impl Default for ClientConfig {
             local_overlay_hydration: true,
             thin_binaries: ThinBinariesMode::default(),
             cache_build_scripts: true,
+            cache_excluded_crates: false,
             transparent_thinlto: true,
             thinlto_scope: ThinLtoScope::default(),
             thinlto_crates: Vec::new(),
@@ -632,6 +635,7 @@ pub struct CoordinatorConfig {
     pub allow_client_c_cache_writes: bool,
     pub max_cached_build_script_bytes: u64,
     pub allow_client_build_script_cache_writes: bool,
+    pub allow_client_action_cache_writes: bool,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub auth_token_file: Option<PathBuf>,
@@ -721,6 +725,7 @@ impl Default for CoordinatorConfig {
             allow_client_c_cache_writes: true,
             max_cached_build_script_bytes: DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES,
             allow_client_build_script_cache_writes: true,
+            allow_client_action_cache_writes: true,
             tls_cert: None,
             tls_key: None,
             auth_token_file: None,
@@ -1160,6 +1165,12 @@ impl Config {
                 &val,
             )?;
         }
+        if let Some(val) = env("SHARDC_COORDINATOR_ALLOW_CLIENT_ACTION_CACHE_WRITES") {
+            config.coordinator.allow_client_action_cache_writes = parse_env_bool(
+                "SHARDC_COORDINATOR_ALLOW_CLIENT_ACTION_CACHE_WRITES",
+                &val,
+            )?;
+        }
         if let Some(val) = env("SHARDC_WORKER_CAS_MAX_BYTES") {
             config.worker.cas_max_bytes = parse_env_int("SHARDC_WORKER_CAS_MAX_BYTES", &val)?;
         }
@@ -1299,6 +1310,10 @@ impl Config {
         if let Some(val) = env("SHARDC_CLIENT_CACHE_BUILD_SCRIPTS") {
             config.client.cache_build_scripts =
                 parse_env_bool("SHARDC_CLIENT_CACHE_BUILD_SCRIPTS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_CLIENT_CACHE_EXCLUDED_CRATES") {
+            config.client.cache_excluded_crates =
+                parse_env_bool("SHARDC_CLIENT_CACHE_EXCLUDED_CRATES", &val)?;
         }
         if let Some(val) = env("SHARDC_DISABLE_BUILD_SCRIPT_CACHE")
             && parse_env_bool("SHARDC_DISABLE_BUILD_SCRIPT_CACHE", &val)?
@@ -6848,6 +6863,32 @@ allow_client_build_script_cache_writes = false
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn excluded_crate_cache_is_opt_in_and_the_coordinator_can_refuse_it() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(!default_cfg.client.cache_excluded_crates);
+        assert!(default_cfg.coordinator.allow_client_action_cache_writes);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            "[client]\ncache_excluded_crates = true\n[coordinator]\nallow_client_action_cache_writes = false\n"
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert!(toml_cfg.client.cache_excluded_crates);
+        assert!(!toml_cfg.coordinator.allow_client_action_cache_writes);
+
+        let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "SHARDC_CLIENT_CACHE_EXCLUDED_CRATES" => Some("0".to_string()),
+            "SHARDC_COORDINATOR_ALLOW_CLIENT_ACTION_CACHE_WRITES" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!env_cfg.client.cache_excluded_crates);
+        assert!(env_cfg.coordinator.allow_client_action_cache_writes);
     }
 
     #[test]

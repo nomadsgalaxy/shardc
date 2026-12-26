@@ -44,6 +44,7 @@ use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::direct_fetch::{current_unix_secs, validate_direct_cas_url};
 #[cfg(unix)]
 use crate::jobserver::{EpochJobserver, JobserverLease};
+use crate::proto::action_cache_service_client::ActionCacheServiceClient;
 use crate::proto::build_script_cache_service_client::BuildScriptCacheServiceClient;
 use crate::proto::build_telemetry_service_client::BuildTelemetryServiceClient;
 use crate::proto::cas_service_client::CasServiceClient;
@@ -61,10 +62,10 @@ use crate::proto::{
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_C_PREPROCESSED_RAW_BYTES,
     MAX_INLINE_C_PREPROCESSED_WIRE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest, PutBuildScriptManifestRequest,
-    PutBuildScriptResultRequest, PutCObjectResultRequest, ReleaseSessionLeaseRequest,
-    RemapOverride, RenewSessionLeaseRequest, ReportBuildRequest, ShardObjectsEvent,
-    batch_download_blob_event, execute_event, execute_shards_event,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest, PutActionResultRequest,
+    PutBuildScriptManifestRequest, PutBuildScriptResultRequest, PutCObjectResultRequest,
+    ReleaseSessionLeaseRequest, RemapOverride, RenewSessionLeaseRequest, ReportBuildRequest,
+    ShardObjectsEvent, batch_download_blob_event, execute_event, execute_shards_event,
 };
 use crate::stub::{StubMetadata, hydrate_stub_from_file, is_stub_eligible_output};
 use crate::transport::{
@@ -118,6 +119,8 @@ const BUILD_TELEMETRY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const EXPLICIT_BUILD_STALE_TIMEOUT: Duration = Duration::from_secs(600);
+/// The fallback reason of a cache-only lookup that found nothing.
+pub(crate) const ACTION_CACHE_MISS: &str = "action_cache_miss";
 const MAX_BUILD_STDERR_BYTES: usize = 64 * 1024;
 const MAX_IN_MEMORY_SPANS_PER_BUILD: usize = 4096;
 const MAX_IN_MEMORY_BUILD_SCRIPT_EVENTS_PER_BUILD: usize = 4096;
@@ -715,6 +718,16 @@ pub enum DaemonRequest {
         #[serde(default)]
         emit_renames: Vec<(String, String)>,
     },
+    /// An `ExecuteRemote` that only looks its action key up. Its own request, because a daemon from before it
+    /// would ignore a flag and run the crate on a worker.
+    LookupActionCache(Box<DaemonRequest>),
+    /// Uploads a crate this machine compiled. `output_paths` has the file behind each output digest.
+    PutActionResult {
+        coordinator_url: String,
+        action_key: String,
+        result: SerializedActionResult,
+        output_paths: HashMap<String, PathBuf>,
+    },
     ExecuteShards {
         coordinator_url: String,
         request: SerializedExecuteRequest,
@@ -1284,6 +1297,10 @@ pub enum DaemonResponse {
         stored: bool,
         #[serde(default)]
         user_notice: Option<String>,
+    },
+    ActionResultStored {
+        /// Why it was not stored.
+        refused: Option<String>,
     },
     ClangWorkerAvailable {
         available: bool,
@@ -7282,6 +7299,10 @@ async fn handle_connection_with_guard(
     let Some(req) = read_json_frame_opt::<_, DaemonRequest>(&mut read_half).await? else {
         return Ok(());
     };
+    let (req, cache_only) = match req {
+        DaemonRequest::LookupActionCache(inner) => (*inner, true),
+        req => (req, false),
+    };
     if !matches!(req, DaemonRequest::GetInfo)
         && let Some(g) = conn_guard
     {
@@ -7289,6 +7310,8 @@ async fn handle_connection_with_guard(
     }
 
     match req {
+        DaemonRequest::LookupActionCache(_) => anyhow::bail!("nested LookupActionCache"),
+
         DaemonRequest::AcquireLocalPermit => {
             let mut notify_on_release =
                 SpeculativeNotifyOnDrop::new(Arc::clone(&state.speculative_notify));
@@ -7573,6 +7596,7 @@ async fn handle_connection_with_guard(
                 binary_delta_candidate.as_ref(),
                 emit_root.as_deref(),
                 &emit_renames,
+                cache_only,
             );
             tokio::pin!(pipeline_fut);
 
@@ -8749,6 +8773,24 @@ async fn handle_connection_with_guard(
                 .await
             };
             write_json_frame(&mut write_half, &resp).await?;
+        }
+
+        DaemonRequest::PutActionResult {
+            coordinator_url,
+            action_key,
+            result,
+            output_paths,
+        } => {
+            let refused =
+                put_action_result(&state, &coordinator_url, action_key, &result, &output_paths)
+                    .await
+                    .err()
+                    .map(|err| format!("{err:#}"));
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::ActionResultStored { refused },
+            )
+            .await?;
         }
 
         DaemonRequest::HasClangWorker {
@@ -10393,6 +10435,77 @@ async fn handle_get_c_object(
         staged_path,
         digest: obj.digest,
         size_bytes: obj.size_bytes,
+    }
+}
+
+async fn put_action_result(
+    state: &DaemonState,
+    coordinator_url: &str,
+    action_key: String,
+    result: &SerializedActionResult,
+    output_paths: &HashMap<String, PathBuf>,
+) -> anyhow::Result<()> {
+    let result = ActionResult::decode(result.prost_bytes.as_slice())?;
+    let (channel_gen, channel) = state.get_or_connect_channel(coordinator_url).await?;
+    let _permit = state
+        .upload_scheduler
+        .acquire_with_wan(
+            UploadPriority::BackgroundCacheWrite,
+            state.is_wan_coordinator(coordinator_url),
+        )
+        .await
+        .context("upload scheduler is shut down")?;
+    let cas_client = CasServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let session_id = state
+        .ensure_session_lease(coordinator_url, channel_gen, &cas_client)
+        .await;
+    let mut client = ActionCacheServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let put = PutActionResultRequest {
+        action_key,
+        result: Some(result.clone()),
+        session_id: session_id.clone(),
+    };
+
+    // Asked before the upload, so a coordinator that won't take it doesn't cost the transfer.
+    let mut answer = client.put_action_result(put.clone()).await;
+    if answer
+        .as_ref()
+        .is_err_and(|status| status.code() == Code::FailedPrecondition)
+    {
+        for out in &result.outputs {
+            let path = output_paths
+                .get(&out.digest)
+                .with_context(|| format!("no file for {}", out.rel_path))?;
+            stream_upload_blob_from_path(
+                state,
+                coordinator_url,
+                &out.digest,
+                path,
+                out.size_bytes,
+                &session_id,
+                "PutActionResult",
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("uploading {}: {}", out.rel_path, err.reason))?;
+        }
+        answer = client.put_action_result(put).await;
+    }
+    match answer {
+        Ok(resp) if resp.get_ref().stored => Ok(()),
+        Ok(_) => anyhow::bail!("the coordinator has allow_client_action_cache_writes off"),
+        Err(status) if status.code() == Code::Unimplemented => {
+            anyhow::bail!("the coordinator is too old to take client-built crates, update it")
+        }
+        Err(status) => {
+            if is_transport_status(&status) {
+                state.evict_channel(coordinator_url, channel_gen).await;
+            }
+            Err(status.into())
+        }
     }
 }
 
@@ -13559,6 +13672,7 @@ async fn execute_remote_pipeline_with_options(
         None,
         None,
         &[],
+        false,
     )
     .await
 }
@@ -13581,6 +13695,7 @@ async fn execute_remote_pipeline_with_delta(
     binary_delta_candidate: Option<&BinaryDeltaCandidate>,
     emit_root: Option<&Path>,
     emit_renames: &[(String, String)],
+    cache_only: bool,
 ) -> RemotePipelineOutcome {
     let mut stats = RemoteTraceStats::default();
     let has_tree_bundles = request_has_tree_bundles(&req);
@@ -14009,7 +14124,7 @@ async fn execute_remote_pipeline_with_delta(
         }
     };
 
-    let ran_preflight = !preflight_digests.is_empty();
+    let ran_preflight = cache_only || !preflight_digests.is_empty();
     if !ran_preflight {
         // 1-RTT fast path: all local inputs fit inline and remaining digests are optimistically
         // expected on the coordinator, so skip PrepareAction / GetActionResult / FindMissingBlobs / UploadBlob.
@@ -14065,7 +14180,10 @@ async fn execute_remote_pipeline_with_delta(
         let mut prepare_missing: Option<Vec<String>> = None;
         let mut ac_already_checked = false;
 
-        if !req.no_cache && !state.is_prepare_action_unsupported(coordinator_url, channel_gen) {
+        if !cache_only
+            && !req.no_cache
+            && !state.is_prepare_action_unsupported(coordinator_url, channel_gen)
+        {
             for rpc_attempt in 0..2 {
                 let prep_started = Instant::now();
                 let prep_res = exec_client
@@ -14224,6 +14342,17 @@ async fn execute_remote_pipeline_with_delta(
                     }
                 }
             }
+        }
+
+        if cache_only {
+            return RemotePipelineOutcome::Fallback {
+                reason: ACTION_CACHE_MISS.to_string(),
+                retry_without_tree_bundles: false,
+                missing_native_libs: Vec::new(),
+                stats,
+                user_notice: None,
+                disable_shardable_fallback: false,
+            };
         }
 
         // Step 3: Read small inline inputs and FindMissingBlobs + upload only for non-inlined inputs.
@@ -18956,6 +19085,7 @@ pub struct DaemonClient {
     optimistic_execute: bool,
     local_ac_enabled: bool,
     build_id: Option<String>,
+    cache_only: bool,
 }
 
 #[derive(Debug)]
@@ -19181,6 +19311,7 @@ impl DaemonClient {
                 optimistic_execute: true,
                 local_ac_enabled: true,
                 build_id: None,
+                cache_only: false,
             });
         }
 
@@ -19216,6 +19347,7 @@ impl DaemonClient {
                 optimistic_execute: true,
                 local_ac_enabled: true,
                 build_id: None,
+                cache_only: false,
             });
         }
 
@@ -19243,6 +19375,7 @@ impl DaemonClient {
                     optimistic_execute: true,
                     local_ac_enabled: true,
                     build_id: None,
+                    cache_only: false,
                 });
             }
             if tokio::time::Instant::now() >= deadline {
@@ -19261,7 +19394,14 @@ impl DaemonClient {
             optimistic_execute: true,
             local_ac_enabled: true,
             build_id: None,
+            cache_only: false,
         }
+    }
+
+    /// `execute_remote*` then only looks the action cache up, and falls back with [`ACTION_CACHE_MISS`].
+    pub(crate) fn cache_only(mut self) -> Self {
+        self.cache_only = true;
+        self
     }
 
     pub fn with_optimistic_execute(mut self, enabled: bool) -> Self {
@@ -19551,28 +19691,28 @@ impl DaemonClient {
                     self.socket_path.display()
                 )
             })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::ExecuteRemote {
-                coordinator_url: coordinator_url.to_string(),
-                request: SerializedExecuteRequest {
-                    prost_bytes: req.encode_to_vec(),
-                },
-                input_blob_paths: input_blob_paths.clone(),
-                tree_bundle_specs: tree_bundle_specs.clone(),
-                stub_input_paths: stub_input_paths.clone(),
-                colocated_worker,
-                crate_time_key: crate_time_key.map(ToOwned::to_owned),
-                output_staging_dir: output_staging_dir.map(Path::to_path_buf),
-                optimistic_execute: self.optimistic_execute,
-                local_ac_enabled: self.local_ac_enabled,
-                build_id: self.build_id.clone(),
-                binary_delta_candidate: binary_delta_candidate.cloned(),
-                emit_root: emit_root.map(Path::to_path_buf),
-                emit_renames: emit_renames.to_vec(),
+        let mut request = DaemonRequest::ExecuteRemote {
+            coordinator_url: coordinator_url.to_string(),
+            request: SerializedExecuteRequest {
+                prost_bytes: req.encode_to_vec(),
             },
-        )
-        .await?;
+            input_blob_paths: input_blob_paths.clone(),
+            tree_bundle_specs: tree_bundle_specs.clone(),
+            stub_input_paths: stub_input_paths.clone(),
+            colocated_worker,
+            crate_time_key: crate_time_key.map(ToOwned::to_owned),
+            output_staging_dir: output_staging_dir.map(Path::to_path_buf),
+            optimistic_execute: self.optimistic_execute,
+            local_ac_enabled: self.local_ac_enabled,
+            build_id: self.build_id.clone(),
+            binary_delta_candidate: binary_delta_candidate.cloned(),
+            emit_root: emit_root.map(Path::to_path_buf),
+            emit_renames: emit_renames.to_vec(),
+        };
+        if self.cache_only {
+            request = DaemonRequest::LookupActionCache(Box::new(request));
+        }
+        write_json_frame(&mut stream, &request).await?;
 
         loop {
             match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
@@ -21252,6 +21392,44 @@ impl DaemonClient {
                 stored,
                 user_notice,
             }),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    /// Uploads a crate compiled here. The error says why the coordinator doesn't have it.
+    pub(crate) async fn put_action_result(
+        &self,
+        coordinator_url: &str,
+        action_key: &str,
+        result: &ActionResult,
+        output_paths: HashMap<String, PathBuf>,
+    ) -> anyhow::Result<()> {
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::PutActionResult {
+                coordinator_url: coordinator_url.to_string(),
+                action_key: action_key.to_string(),
+                result: SerializedActionResult {
+                    prost_bytes: result.encode_to_vec(),
+                },
+                output_paths,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::ActionResultStored { refused: None } => Ok(()),
+            DaemonResponse::ActionResultStored {
+                refused: Some(why),
+            } => anyhow::bail!(why),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }

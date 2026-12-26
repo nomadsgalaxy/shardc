@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod daemon_cli;
 pub mod doctor;
 pub mod env;
+pub(crate) mod excluded_cache;
 pub mod exec_stub;
 pub mod hydrate;
 pub mod ipc;

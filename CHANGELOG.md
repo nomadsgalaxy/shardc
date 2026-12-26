@@ -4,6 +4,12 @@ All notable changes are documented in this file. Everything from 1.2.0 down is t
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `cache_excluded_crates` shares the local compiles of crates in `exclude_crates` through the coordinator's cache, so only the first checkout compiles them. It's off by default, and it needs the new version on the coordinator too. A result that contains a path from your checkout is never uploaded.
+- `allow_client_action_cache_writes = false` on the coordinator refuses those uploads.
+
 ## [2026.12.0] - 2026-12-25
 
 This is the first release of cratecrew, a source-available fork of [shardc](https://github.com/cetra-ai/shardc). It isn't affiliated with or endorsed by the original project. It's based on shardc 1.2.0 plus the changes on its main branch up to `0fe690b`. The license is unchanged: see [LICENSE.md](https://github.com/nomadsgalaxy/cratecrew/blob/main/LICENSE.md).

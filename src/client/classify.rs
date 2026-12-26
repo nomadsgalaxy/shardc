@@ -81,6 +81,9 @@ pub struct ClassifiedRemote {
     pub normalized_args: Vec<String>,
 }
 
+/// `LocalOnly` reason of a crate in `exclude_crates`.
+pub const EXCLUDED_CRATE: &str = "excluded crate";
+
 #[derive(Debug, Clone)]
 pub struct ClassifiedLocalLink {
     pub remote_shard: ClassifiedRemote,
@@ -1945,7 +1948,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
                 local_only!("empty --crate-name");
             }
             if exclude_crates.iter().any(|c| c == val) {
-                local_only!("excluded crate");
+                local_only!(EXCLUDED_CRATE);
             }
             crate_name = Some(val.to_string());
             normalized_args.push(arg.clone());
