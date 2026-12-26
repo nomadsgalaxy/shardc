@@ -37,6 +37,9 @@ def build(extra):
 def run(target, exe, args, log_name):
     """Runs one test executable and returns its failed tests, or ["*"] if it died or hung."""
     env = dict(os.environ, CARGO_MANIFEST_DIR=str(ROOT))
+    # These settings are for building the tests. The tests run cargo themselves and expect its defaults.
+    for name in ("CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL"):
+        env.pop(name, None)
     log = LOGS / f"{log_name}.log"
     with open(log, "wb") as fh:
         try:

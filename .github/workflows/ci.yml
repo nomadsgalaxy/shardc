@@ -29,9 +29,18 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler bubblewrap lld clang llvm erofs-utils
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
+          sudo apt-get install -y --no-install-recommends protobuf-compiler bubblewrap erofs-utils
+          # The distributed ThinLTO tests need the LLVM version that rustc was built with, and Ubuntu's is older.
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc > /dev/null
+          echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-23 lld-23 llvm-23
+          # Cargo 1.100 moved the files that many tests look for in target/debug/deps.
+          rustup toolchain install 1.99.1 --profile minimal --component clippy --target aarch64-apple-darwin
+          rustup default 1.99.1
+          rustup toolchain uninstall stable
+          # Two tests start rustc with an empty environment, so it has to be in a standard folder.
+          sudo ln -sf "$(rustup which rustc)" /usr/bin/rustc
           # Ubuntu blocks the user namespaces that the sandbox tests need.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
