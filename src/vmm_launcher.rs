@@ -2040,7 +2040,7 @@ pub fn run_vmm_launcher_cli(cfg: VmmLauncherConfig) -> anyhow::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = cfg;
-        anyhow::bail!("shardc vmm-launcher is only supported on Linux");
+        anyhow::bail!("cratecrew vmm-launcher is only supported on Linux");
     }
 
     #[cfg(target_os = "linux")]
@@ -2050,7 +2050,7 @@ pub fn run_vmm_launcher_cli(cfg: VmmLauncherConfig) -> anyhow::Result<()> {
             .worker_threads(2)
             .enable_all()
             .build()
-            .context("failed to build Tokio runtime for shardc vmm-launcher")?;
+            .context("failed to build Tokio runtime for cratecrew vmm-launcher")?;
         rt.block_on(async move {
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {

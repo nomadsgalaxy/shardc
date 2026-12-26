@@ -28,7 +28,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -873,7 +873,7 @@ pub fn exact_filter_target() {}
         .output()
         .await
         .unwrap();
-    assert_output_ok(&lib_out, "shardc cargo build --lib");
+    assert_output_ok(&lib_out, "cratecrew cargo build --lib");
 
     let thin_target_debug_profile = ws.path().join("target/shardc/debug");
     let dep_math_rlibs = find_crate_artifacts(&thin_target_debug_profile, "dep_math", "rlib");
@@ -902,7 +902,7 @@ pub fn exact_filter_target() {}
         .output()
         .await
         .unwrap();
-    assert_output_ok(&cold_out, "cold remote shardc cargo test --doc");
+    assert_output_ok(&cold_out, "cold remote cratecrew cargo test --doc");
     let cold_stdout = String::from_utf8_lossy(&cold_out.stdout);
     assert!(
         coord.total_jobs_executed() > jobs_before_cold,
@@ -946,7 +946,7 @@ pub fn exact_filter_target() {}
         .output()
         .await
         .unwrap();
-    assert_output_ok(&warm_out, "warm AC-hit shardc cargo test --doc");
+    assert_output_ok(&warm_out, "warm AC-hit cratecrew cargo test --doc");
     assert!(
         coord.state.cache_hits() > hits_before_warm,
         "expected Coordinator action_cache_hits to increment (before={hits_before_warm}, after={})",
@@ -980,7 +980,7 @@ pub fn exact_filter_target() {}
         .output()
         .await
         .unwrap();
-    assert_output_ok(&filtered_out, "filtered shardc cargo test --doc -- exact_filter_target");
+    assert_output_ok(&filtered_out, "filtered cratecrew cargo test --doc -- exact_filter_target");
     let filtered_stdout = String::from_utf8_lossy(&filtered_out.stdout);
     assert!(
         filtered_stdout.contains("1 passed; 0 failed"),
@@ -1129,7 +1129,7 @@ pub fn no_run_doc() {}
         .output()
         .await
         .unwrap();
-    assert_output_ok(&test_1, "non-thin-target Edition 2021 shardc cargo test --doc");
+    assert_output_ok(&test_1, "non-thin-target Edition 2021 cratecrew cargo test --doc");
     assert_eq!(
         coord.total_jobs_executed(),
         jobs_before_1 + 1,

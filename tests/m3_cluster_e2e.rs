@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -712,7 +712,7 @@ async fn e2e_multi_worker_parallel_workspace_build() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&status_out, "shardc status");
+    assert_output_ok(&status_out, "cratecrew status");
     let status_stdout = String::from_utf8_lossy(&status_out.stdout);
     assert!(
         status_stdout.contains("Online workers: 2"),
@@ -734,7 +734,7 @@ async fn e2e_multi_worker_parallel_workspace_build() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&clean_out, "shardc cargo clean");
+    assert_output_ok(&clean_out, "cratecrew cargo clean");
     assert!(!app_bin.exists());
 
     let out2 = env

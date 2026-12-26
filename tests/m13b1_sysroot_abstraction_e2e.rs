@@ -1091,7 +1091,7 @@ mod linux_thin_target_regression {
 
     use super::WritableTempDir;
 
-    const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+    const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
     const SANITIZED_ENV_VARS: &[&str] = &[
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",

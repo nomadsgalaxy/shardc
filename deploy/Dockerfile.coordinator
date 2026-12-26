@@ -13,7 +13,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto ./proto
 COPY src ./src
 
-RUN cargo build --release --locked --bin shardc
+RUN cargo build --release --locked --bin cratecrew
 
 FROM ${RUNTIME_BASE_IMAGE} AS runtime
 
@@ -25,7 +25,7 @@ RUN groupadd --gid 1000 coordinator \
     && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/coordinator --shell /usr/sbin/nologin coordinator \
     && install -d -m 0700 -o 1000 -g 1000 /var/lib/shardc
 
-COPY --from=builder --chown=0:0 --chmod=0755 /usr/src/shardc/target/release/shardc /usr/local/bin/shardc
+COPY --from=builder --chown=0:0 --chmod=0755 /usr/src/shardc/target/release/cratecrew /usr/local/bin/cratecrew
 
 ENV SHARDC_DATA_DIR=/var/lib/shardc
 
@@ -35,5 +35,5 @@ VOLUME ["/var/lib/shardc"]
 
 EXPOSE 9876 9090
 
-ENTRYPOINT ["/usr/local/bin/shardc", "coordinator"]
+ENTRYPOINT ["/usr/local/bin/cratecrew", "coordinator"]
 CMD ["--listen", "0.0.0.0:9876", "--data-dir", "/var/lib/shardc", "--multi-tenant"]

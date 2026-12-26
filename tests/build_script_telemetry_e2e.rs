@@ -339,7 +339,7 @@ fn main() {
         "many-rusts-e2e".to_string(),
         "main".to_string(),
         "0123456789abcdef".to_string(),
-        "shardc cargo build".to_string(),
+        "cratecrew cargo build".to_string(),
         BuildSourceProto::BuildSourceLaptop as i32,
         started_at_unix_ms,
         4,

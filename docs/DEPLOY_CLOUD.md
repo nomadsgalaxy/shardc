@@ -1,6 +1,6 @@
-# Cloud Deployment Guide (`shardc` / `shardc`)
+# Cloud Deployment Guide (`cratecrew`)
 
-This runbook covers deploying a multi-tenant `shardc` cluster in production using the Coordinator and `bwrap`-sandboxed Worker container images (or dedicated Linux VMs), TLS, 2-step token provisioning, Prometheus `/metrics`, and client/CI onboarding.
+This runbook covers deploying a multi-tenant `cratecrew` cluster in production using the Coordinator and `bwrap`-sandboxed Worker container images (or dedicated Linux VMs), TLS, 2-step token provisioning, Prometheus `/metrics`, and client/CI onboarding.
 
 ---
 
@@ -18,7 +18,7 @@ A multi-tenant cloud deployment consists of:
   - Run as non-root (`UID 1000` / `GID 1000`) with `SHARDC_WORKER_SANDBOX_MODE=linux-ns` and execute untrusted tenant compilations and LLVM bitcode codegen inside per-job `bubblewrap` (`bwrap`) namespaces.
   - Run a fail-closed `bwrap` startup self-test probe before registering with the Coordinator.
 - **Clients & CI Runners**:
-  - Authenticate via `shardc login` (or `.github/actions/setup-shardc` in GitHub Actions), storing the bearer token in a `0600` file rather than plaintext config or global environment variables.
+  - Authenticate via `cratecrew login` (or `.github/actions/setup-cratecrew` in GitHub Actions), storing the bearer token in a `0600` file rather than plaintext config or global environment variables.
 
 ---
 
@@ -44,7 +44,7 @@ Optional build args supported by both Dockerfiles:
 - `RUST_EXTRA_TARGETS` (`Dockerfile.worker` only, default: `aarch64-apple-darwin`, pre-installing the Apple Silicon cross-target stdlib for macOS clients)
 - `LLVM_VERSION` (`Dockerfile.worker` only, default: `19`, installs upstream `clang-${LLVM_VERSION}` from `apt.llvm.org/bookworm` and symlinks `/usr/bin/clang` / `/usr/bin/clang++` for remote C/C++/Objective-C cross-compilation, including `aarch64-apple-darwin` and Linux targets)
 
-Both runtime images run as `USER 1000:1000`, keep `/usr/local/bin/shardc` owned by `0:0` (`0755`), persist state under `/var/lib/shardc` (`0700`), and set `ENV SHARDC_DATA_DIR=/var/lib/shardc`.
+Both runtime images run as `USER 1000:1000`, keep `/usr/local/bin/cratecrew` owned by `0:0` (`0755`), persist state under `/var/lib/shardc` (`0700`), and set `ENV SHARDC_DATA_DIR=/var/lib/shardc`.
 
 > **Host bind-mount permissions:** Because both container images run as non-root `USER 1000:1000`, host bind-mounted private key and bearer token files (such as `/etc/shardc/certs/tls.key` and `/etc/shardc/worker.token`) should be owned by `1000:1000` with mode `0600` (`chown 1000:1000 <file> && chmod 0600 <file>`) so the container process can read them without exposing secrets to other host users.
 
@@ -114,7 +114,7 @@ Note that `ENV SHARDC_WORKER_SANDBOX_MODE=linux-ns` is baked into `Dockerfile.wo
 ### Ubuntu 24.04+ Host Sysctl & Dedicated VM Gold Standard
 
 - On Ubuntu 24.04+ hosts, `kernel.apparmor_restrict_unprivileged_userns=1` is enabled by default and blocks unprivileged `bwrap` user namespaces unless an AppArmor profile permits `userns` for `bwrap` (or the container runtime). Either install an AppArmor profile granting `userns` to `bwrap` (for VM/bare-metal workers) or pass `--security-opt apparmor=unconfined` for Docker containers on hosts where the container runtime is blocked by the default `docker-default` profile.
-- **Production Gold Standard — Dedicated Linux VMs via `systemd`:** For maximum kernel-boundary simplicity and bare-metal-like I/O, run workers directly on dedicated Linux VMs under a non-root `systemd` service (`shardc worker --sandbox-mode linux-ns`). This avoids nested container seccomp/AppArmor overrides while keeping full per-job `bwrap` isolation.
+- **Production Gold Standard — Dedicated Linux VMs via `systemd`:** For maximum kernel-boundary simplicity and bare-metal-like I/O, run workers directly on dedicated Linux VMs under a non-root `systemd` service (`cratecrew worker --sandbox-mode linux-ns`). This avoids nested container seccomp/AppArmor overrides while keeping full per-job `bwrap` isolation.
 
 ### Kubernetes `Pod` `securityContext`
 
@@ -144,14 +144,14 @@ The Coordinator loads `auth.db` into an in-memory `TokenStore` lookup cache on s
 
 Create the initial `admin` token directly against `auth.db` before starting the Coordinator.
 
-Because `deploy/Dockerfile.coordinator` sets `ENTRYPOINT ["/usr/local/bin/shardc", "coordinator"]`, one-shot `docker run` admin commands **must** override `--entrypoint /usr/local/bin/shardc`:
+Because `deploy/Dockerfile.coordinator` sets `ENTRYPOINT ["/usr/local/bin/cratecrew", "coordinator"]`, one-shot `docker run` admin commands **must** override `--entrypoint /usr/local/bin/cratecrew`:
 
 ```bash
 docker volume create shardc-coord-data
 
 docker run --rm \
   -v shardc-coord-data:/var/lib/shardc \
-  --entrypoint /usr/local/bin/shardc \
+  --entrypoint /usr/local/bin/cratecrew \
   shardc-coordinator:latest \
   token create \
     --role admin \
@@ -184,7 +184,7 @@ Now mint, list, rotate, and revoke worker and tenant tokens **live** via the Coo
 
 ```bash
 # 1. Provision a worker token bound to pool "default" and ID prefix "worker-"
-shardc token create \
+cratecrew token create \
   --role worker \
   --pool default \
   --worker-id-prefix worker- \
@@ -194,7 +194,7 @@ shardc token create \
   --auth-token-file /etc/shardc/admin.token
 
 # 2. Provision a tenant token (starter or pro plan)
-shardc token create \
+cratecrew token create \
   --role tenant \
   --tenant-id acme \
   --plan pro \
@@ -205,16 +205,16 @@ shardc token create \
   --auth-token-file /etc/shardc/admin.token
 
 # 3. List, rotate, or revoke tokens live (zero downtime, zero restart)
-shardc token list \
+cratecrew token list \
   --coordinator https://build.example.com:9876 \
   --auth-token-file /etc/shardc/admin.token
 
-shardc token rotate <token_id> \
+cratecrew token rotate <token_id> \
   --expires-in-days 90 \
   --coordinator https://build.example.com:9876 \
   --auth-token-file /etc/shardc/admin.token
 
-shardc token revoke <token_id> \
+cratecrew token revoke <token_id> \
   --coordinator https://build.example.com:9876 \
   --auth-token-file /etc/shardc/admin.token
 ```
@@ -255,26 +255,26 @@ scrape_configs:
 
 1. Install the verified release binary:
    ```sh
-   curl -fsSL https://shardc.dev/install.sh | sh
+   curl -fsSL https://raw.githubusercontent.com/nomadsgalaxy/cratecrew/main/scripts/install.sh | sh
    ```
 2. Authenticate once (stores the token in a `0600` file, updates client config, and refreshes any running local daemon):
    ```bash
-   printf '%s\n' "$SHARDC_TOKEN" | shardc login \
+   printf '%s\n' "$SHARDC_TOKEN" | cratecrew login \
      --coordinator https://build.example.com:9876 \
      --token-stdin
    ```
    (Pass `--tls-ca-cert /path/to/ca.crt` if using a private CA.)
 3. Verify connectivity, toolchain, and cluster readiness, then build:
    ```bash
-   shardc init
-   shardc doctor
-   shardc cargo build --release
-   shardc usage
+   cratecrew init
+   cratecrew doctor
+   cratecrew cargo build --release
+   cratecrew usage
    ```
 
 ### GitHub Actions CI
 
-Use `.github/actions/setup-shardc` **after** installing the Rust toolchain on the runner whenever `run-doctor: 'true'` (the default), since `shardc doctor` checks local `rustc`:
+Use `.github/actions/setup-cratecrew` **after** installing the Rust toolchain on the runner whenever `run-doctor: 'true'` (the default), since `cratecrew doctor` checks local `rustc`:
 
 ```yaml
 jobs:
@@ -283,11 +283,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: cetra-ai/shardc/.github/actions/setup-shardc@v1
+      - uses: nomadsgalaxy/cratecrew/.github/actions/setup-cratecrew@v2026.12.0
         with:
           coordinator-url: https://build.example.com:9876
           token: ${{ secrets.SHARDC_TOKEN }}
       - run: cargo build --release
 ```
 
-`setup-shardc` writes the token strictly into a `0600` temp file via `--token-stdin` and configures `SHARDC_CONFIG`, `RUSTC_WRAPPER=shardc`, and `CARGO_INCREMENTAL=0` without exporting the raw token into `build.rs` subprocess environments.
+`setup-cratecrew` writes the token strictly into a `0600` temp file via `--token-stdin` and configures `SHARDC_CONFIG`, `RUSTC_WRAPPER=cratecrew`, and `CARGO_INCREMENTAL=0` without exporting the raw token into `build.rs` subprocess environments.

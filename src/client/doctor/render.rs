@@ -346,7 +346,7 @@ pub fn render_doctor_report(report: &DoctorReportV2, opts: RenderOptions) -> Str
     let host_summary = format_host_summary(&report.host);
     let cli_style = crate::client::onboard::CliStyle::for_color(opts.color);
     let banner = crate::client::onboard::render_cli_card_banner(
-        "shardc doctor",
+        "cratecrew doctor",
         &report.cli_version,
         &pill_plain,
         &pill_styled,
@@ -385,7 +385,7 @@ pub fn render_doctor_report(report: &DoctorReportV2, opts: RenderOptions) -> Str
         if auto_count > 0 {
             out.push_str(&format!(
                 "  Run {} to automatically repair {auto_count} local issue(s).\n",
-                ansi.cyan("shardc doctor --fix")
+                ansi.cyan("cratecrew doctor --fix")
             ));
         }
     }
@@ -415,7 +415,7 @@ pub fn render_doctor_report(report: &DoctorReportV2, opts: RenderOptions) -> Str
     }
     let sep = ansi.dim(" · ");
     let tail = ansi.dim(&format!(
-        "  ({}ms)  ·  run shardc doctor --json or --verbose",
+        "  ({}ms)  ·  run cratecrew doctor --json or --verbose",
         report.elapsed_ms
     ));
     out.push_str(&format!("{}{tail}\n", counts_parts.join(&sep)));
@@ -570,7 +570,7 @@ mod tests {
         let healthy_cluster = DoctorSection::new(
             "cluster",
             "Cluster",
-            Some("https://cloud.shardc.dev".to_string()),
+            Some("https://build.internal".to_string()),
             vec![
                 make_check(
                     "cluster.endpoint",
@@ -604,14 +604,14 @@ mod tests {
         let plain = render_doctor_report(&healthy_report, RenderOptions::default());
         assert!(plain.ends_with('\n'));
         assert!(!plain.contains("\x1b["));
-        assert!(plain.contains("◆ shardc doctor v0.1.0"));
+        assert!(plain.contains("◆ cratecrew doctor v0.1.0"));
         assert!(plain.contains(" READY · 128 CPUs "));
         assert!(plain.contains("rustc 1.86.0 (05f9846f) · aarch64-apple-darwin"));
         assert!(!plain.contains("glibc"));
-        assert!(plain.contains("Cluster (https://cloud.shardc.dev) ─"));
+        assert!(plain.contains("Cluster (https://build.internal) ─"));
         assert!(!plain.contains("tls=rustls, alpn=h2"));
         assert!(
-            plain.contains("3 passed · 0 warnings · 0 failed  (42ms)  ·  run shardc doctor --json or --verbose\n")
+            plain.contains("3 passed · 0 warnings · 0 failed  (42ms)  ·  run cratecrew doctor --json or --verbose\n")
         );
 
         // Verify header line width matches 78 plain chars
@@ -701,7 +701,7 @@ mod tests {
                 id: "check_coordinator".to_string(),
                 priority: 15,
                 auto_fixable: false,
-                command: "shardc status".to_string(),
+                command: "cratecrew status".to_string(),
                 description: "Verify coordinator address and network reachability".to_string(),
             },
             Remediation {
@@ -724,10 +724,10 @@ mod tests {
         assert!(!broken_plain.contains("detail only visible in verbose"));
         assert!(!broken_plain.contains("tcp connect 127.0.0.1:9 failed"));
         assert!(broken_plain.contains("Next steps ─"));
-        assert!(broken_plain.contains("  1. shardc status\n"));
+        assert!(broken_plain.contains("  1. cratecrew status\n"));
         assert!(broken_plain.contains("  2. chmod 600 /tmp/token\n"));
         assert!(broken_plain.contains(
-            "  Run shardc doctor --fix to automatically repair 1 local issue(s)."
+            "  Run cratecrew doctor --fix to automatically repair 1 local issue(s)."
         ));
         assert!(broken_plain.contains("0 passed · 1 warning · 1 failed · 2 skipped"));
 

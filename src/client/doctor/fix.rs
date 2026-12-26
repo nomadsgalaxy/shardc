@@ -371,13 +371,13 @@ async fn fix_daemon_restart(ctx: &FixContext<'_>) -> FixResult {
             fix_id: FIX_DAEMON_RESTART.to_string(),
             applied: false,
             summary: format!(
-                "skipped ({active_builds} active build(s), {active_conns} active connection(s); wait or run `shardc daemon restart --force`)"
+                "skipped ({active_builds} active build(s), {active_conns} active connection(s); wait or run `cratecrew daemon restart --force`)"
             ),
         },
         Ok((StopDaemonOutcome::RefusedProtocolMismatch { .. }, _)) => FixResult {
             fix_id: FIX_DAEMON_RESTART.to_string(),
             applied: false,
-            summary: "skipped (older daemon protocol; verify no active builds and run `shardc daemon restart --force`)".to_string(),
+            summary: "skipped (older daemon protocol; verify no active builds and run `cratecrew daemon restart --force`)".to_string(),
         },
         Err(e) => FixResult {
             fix_id: FIX_DAEMON_RESTART.to_string(),

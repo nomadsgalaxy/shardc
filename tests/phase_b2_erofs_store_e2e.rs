@@ -26,7 +26,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint};
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct CountingMockPacker {
@@ -319,7 +319,7 @@ fn run_prepack_cli(
             "--prepack-erofs-toolchains",
         ])
         .output()
-        .expect("failed to execute shardc worker --prepack-erofs-toolchains")
+        .expect("failed to execute cratecrew worker --prepack-erofs-toolchains")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1,8 +1,15 @@
 [package]
 name = "shardc"
-version = "1.2.0"
+version = "2026.12.0"
 edition = "2024"
 license = "FSL-1.1-ALv2"
+repository = "https://github.com/nomadsgalaxy/cratecrew"
+publish = false
+
+# The package and library keep the name shardc so merges from upstream stay small.
+[[bin]]
+name = "cratecrew"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"

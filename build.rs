@@ -1,6 +1,32 @@
+fn git(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// Sets `CRATECREW_VERSION` to `<version> (<commit>)`. `CRATECREW_COMMIT` overrides the commit for
+/// builds outside a checkout.
+fn emit_version() {
+    println!("cargo:rerun-if-env-changed=CRATECREW_COMMIT");
+    // HEAD's log changes on every commit and checkout; watching a missing path would rebuild always.
+    if let Some(log) = git(&["rev-parse", "--git-path", "logs/HEAD"])
+        && std::path::Path::new(&log).exists()
+    {
+        println!("cargo:rerun-if-changed={log}");
+    }
+    let commit = std::env::var("CRATECREW_COMMIT")
+        .ok()
+        .filter(|c| !c.is_empty())
+        .or_else(|| git(&["rev-parse", "HEAD"]))
+        .map_or_else(|| "unknown commit".to_string(), |c| c.chars().take(12).collect());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    println!("cargo:rustc-env=CRATECREW_VERSION={version} ({commit})");
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/shardc.proto");
     println!("cargo:rerun-if-changed=trampoline/pe_stub.rs");
+    emit_version();
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();

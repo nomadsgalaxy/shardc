@@ -392,7 +392,7 @@ fn tools_list_payload() -> Value {
         "tools": [
             {
                 "name": "shardc_status",
-                "description": "Inspect shardc coordinator reachability, active workers, cluster and burst cores, authentication/trial status, config load state, cargo PATH shim activation, and RUSTC_WRAPPER warnings.",
+                "description": "Inspect cratecrew coordinator reachability, active workers, cluster and burst cores, authentication/trial status, config load state, cargo PATH shim activation, and RUSTC_WRAPPER warnings.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -401,7 +401,7 @@ fn tools_list_payload() -> Value {
             },
             {
                 "name": "shardc_cargo",
-                "description": "Execute allowlisted non-interactive Cargo commands (build, b, test, t, check, c, clippy, bench, doc) via `shardc cargo` in a workspace directory with bounded stdout/stderr capture and timeout cleanup.",
+                "description": "Execute allowlisted non-interactive Cargo commands (build, b, test, t, check, c, clippy, bench, doc) via `cratecrew cargo` in a workspace directory with bounded stdout/stderr capture and timeout cleanup.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -480,7 +480,7 @@ async fn handle_jsonrpc_line(line: &[u8], ctx: &ResolvedMcpContext) -> Option<Va
                 }
             },
             "serverInfo": {
-                "name": "shardc",
+                "name": "cratecrew",
                 "version": env!("CARGO_PKG_VERSION")
             }
         })),
@@ -677,7 +677,7 @@ async fn execute_mcp_cargo(
             return cargo_failure_result(
                 &resolved_cwd,
                 recorded_command,
-                format!("failed to spawn shardc cargo: {e}"),
+                format!("failed to spawn cratecrew cargo: {e}"),
             );
         }
     };
@@ -706,7 +706,7 @@ async fn execute_mcp_cargo(
             exit_code = status.code();
         }
         Ok(Err(e)) => {
-            wait_error = Some(format!("failed waiting for shardc cargo: {e}"));
+            wait_error = Some(format!("failed waiting for cratecrew cargo: {e}"));
         }
         Err(_) => {
             timed_out = true;
@@ -750,13 +750,13 @@ async fn execute_mcp_cargo(
     let duration_ms = started.elapsed().as_millis() as u64;
     let ok = !timed_out && wait_error.is_none() && exit_code == Some(0);
     let error = if timed_out {
-        Some(format!("shardc cargo timed out after {timeout_secs}s"))
+        Some(format!("cratecrew cargo timed out after {timeout_secs}s"))
     } else if let Some(err) = wait_error {
         Some(err)
     } else if exit_code != Some(0) {
         Some(match exit_code {
-            Some(code) => format!("shardc cargo exited with status {code}"),
-            None => "shardc cargo terminated by signal".to_string(),
+            Some(code) => format!("cratecrew cargo exited with status {code}"),
+            None => "cratecrew cargo terminated by signal".to_string(),
         })
     } else {
         None
@@ -984,7 +984,7 @@ mod tests {
         // 1. initialize
         assert_eq!(responses[0]["id"], 1);
         assert_eq!(responses[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
-        assert_eq!(responses[0]["result"]["serverInfo"]["name"], "shardc");
+        assert_eq!(responses[0]["result"]["serverInfo"]["name"], "cratecrew");
 
         // 2-3 skipped; index 1 is id: null ping
         assert!(responses[1].get("id").is_some());

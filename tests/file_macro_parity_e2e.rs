@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint};
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -415,7 +415,7 @@ async fn remote_workspace_file_macro_matches_local_for_member_and_root_and_user_
         .env("CARGO_TARGET_DIR", &target_dir)
         .env("SHARDC_TRACE_FILE", &trace_test);
     let test_out = test_cmd.output().await.unwrap();
-    assert_output_ok(&test_out, "shardc cargo test --workspace");
+    assert_output_ok(&test_out, "cratecrew cargo test --workspace");
 
     let test_stdout = String::from_utf8_lossy(&test_out.stdout);
     assert!(
@@ -465,7 +465,7 @@ async fn remote_workspace_file_macro_matches_local_for_member_and_root_and_user_
         .env("SHARDC_TRACE_FILE", &trace_bin)
         .env("RUSTFLAGS", &rustflags);
     let bin_out = bin_cmd.output().await.unwrap();
-    assert_output_ok(&bin_out, "shardc cargo build --bin root_pkg with RUSTFLAGS");
+    assert_output_ok(&bin_out, "cratecrew cargo build --bin root_pkg with RUSTFLAGS");
 
     let bin_recs = parse_trace_jsonl(&trace_bin);
     let root_bin_rec = bin_recs

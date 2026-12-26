@@ -124,7 +124,7 @@ fn check_confirmation<R: BufRead, W: Write>(
         );
     }
     let prompt = if opts.purge {
-        "Uninstall shardc and delete configuration/credentials? [y/N] "
+        "Uninstall cratecrew and delete configuration/credentials? [y/N] "
     } else {
         "Uninstall shardc? [y/N] "
     };
@@ -333,7 +333,7 @@ fn is_verified_shardc_shim(
     let is_shardc_name = |p: &Path| {
         p.file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc"))
+            .is_some_and(crate::platform::is_client_exe_name)
     };
 
     if meta.file_type().is_symlink() {
@@ -374,7 +374,7 @@ fn is_verified_shardc_shim(
         && let Ok(content) = std::fs::read_to_string(shim_cargo)
         && content.starts_with("#!/bin/sh")
         && content.contains("exec ")
-        && content.contains("shardc")
+        && (content.contains("cratecrew") || content.contains("shardc"))
     {
         return true;
     }
@@ -736,7 +736,7 @@ async fn run_uninstall_with_env(
                 ) => false,
                 Err(e) => {
                     eprintln!(
-                        "warning: failed to stop local shardc daemon at {}: {e:#}",
+                        "warning: failed to stop local cratecrew daemon at {}: {e:#}",
                         socket_path.display()
                     );
                     false
@@ -957,9 +957,9 @@ fn print_uninstall_output(output: &UninstallJsonOutput, json: bool) -> anyhow::R
 
     if output.daemon_stopped {
         if output.dry_run {
-            println!("Would stop local shardc daemon.");
+            println!("Would stop local cratecrew daemon.");
         } else {
-            println!("Stopped local shardc daemon.");
+            println!("Stopped local cratecrew daemon.");
         }
     }
     for path in &output.removed_paths {
@@ -977,7 +977,7 @@ fn print_uninstall_output(output: &UninstallJsonOutput, json: bool) -> anyhow::R
         && output.cleaned_rc_files.is_empty()
         && output.package_manager_note.is_none()
     {
-        println!("Nothing to remove (shardc does not appear to be installed).");
+        println!("Nothing to remove (cratecrew does not appear to be installed).");
     }
 
     let rc_touched = !output.cleaned_rc_files.is_empty()

@@ -41,7 +41,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",

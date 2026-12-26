@@ -63,7 +63,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 const TEST_S3_BUCKET: &str = "test-dtlto-s3-bucket";
 const TEST_S3_PREFIX: &str = "cas/";
 const TEST_S3_ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
@@ -352,7 +352,7 @@ fn path_without_shardc_shims() -> std::ffi::OsString {
                 && target
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n == "shardc")
+                    .is_some_and(shardc::platform::is_client_exe_name)
             {
                 return false;
             }

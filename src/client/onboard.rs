@@ -35,7 +35,7 @@ pub(crate) fn format_trial_status_line(
     }
     if limit_reached {
         return Some(
-            "TRIAL LIMIT REACHED — upgrade at https://shardc.dev/dashboard".to_string(),
+            "TRIAL LIMIT REACHED — ask your coordinator's admin to raise it".to_string(),
         );
     }
     let mut parts = Vec::with_capacity(2);
@@ -605,9 +605,6 @@ impl Drop for ConsoleEchoGuard {
     }
 }
 
-const CLOUD_TOKENS_URL: &str = "https://shardc.dev/dashboard#tokens";
-const CLOUD_BILLING_URL: &str = "https://shardc.dev/dashboard#billing";
-
 pub(crate) struct CliStyle {
     pub(crate) reset: &'static str,
     pub(crate) bold: &'static str,
@@ -664,12 +661,6 @@ impl CliStyle {
             && std::env::var("TERM").ok().as_deref() != Some("dumb");
         Self::for_color(color)
     }
-}
-
-pub(crate) fn is_cloud_coordinator_url(url: &str) -> bool {
-    let trimmed = url.trim().trim_end_matches('/');
-    trimmed.eq_ignore_ascii_case(DEFAULT_CLOUD_COORDINATOR_URL)
-        || trimmed.to_ascii_lowercase().contains("build.shardc.dev")
 }
 
 pub(crate) fn coordinator_display_host(url: &str) -> &str {
@@ -813,7 +804,7 @@ pub(crate) fn render_cli_card_banner(
 }
 
 fn render_login_banner(title_suffix: &str, style: &CliStyle) -> String {
-    render_cli_banner("shardc login", title_suffix, style)
+    render_cli_banner("cratecrew login", title_suffix, style)
 }
 
 fn read_token_from_tty(coordinator_url: &str, show_banner: bool) -> anyhow::Result<String> {
@@ -823,28 +814,15 @@ fn read_token_from_tty(coordinator_url: &str, show_banner: bool) -> anyhow::Resu
         "stdin is not a TTY; pass --token-stdin or --token-file"
     );
 
-    let is_cloud = is_cloud_coordinator_url(coordinator_url);
     let style = CliStyle::for_tty(std::io::stderr().is_terminal());
 
     if show_banner {
-        let suffix = if is_cloud {
-            "Connect to shardc Cloud"
-        } else {
-            "Connect to Coordinator"
-        };
         eprintln!();
-        eprintln!("{}", render_login_banner(suffix, &style));
-        if is_cloud {
-            eprintln!(
-                "  {}Create or copy an API token →{} {}{}{}",
-                style.dim, style.reset, style.cyan, CLOUD_TOKENS_URL, style.reset
-            );
-        } else {
-            eprintln!(
-                "  {}Coordinator:{} {}{}{}",
-                style.dim, style.reset, style.cyan, coordinator_url, style.reset
-            );
-        }
+        eprintln!("{}", render_login_banner("Connect to Coordinator", &style));
+        eprintln!(
+            "  {}Coordinator:{} {}{}{}",
+            style.dim, style.reset, style.cyan, coordinator_url, style.reset
+        );
         eprintln!();
     }
 
@@ -906,11 +884,6 @@ fn read_token_from_tty(coordinator_url: &str, show_banner: bool) -> anyhow::Resu
 
     let trimmed = line.trim_end_matches(&['\r', '\n'][..]).trim().to_string();
     if trimmed.is_empty() {
-        if is_cloud {
-            anyhow::bail!(
-                "no API token entered — create one at {CLOUD_TOKENS_URL} and run `shardc login` again"
-            );
-        }
         anyhow::bail!("auth token must not be empty");
     }
     Ok(trimmed)
@@ -1095,34 +1068,34 @@ pub fn run_disable(cli_config_path: Option<&Path>, json: bool) -> anyhow::Result
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!(
-            "Cargo shim disabled (config: {}; explicit `shardc cargo` still works)",
+            "Cargo shim disabled (config: {}; explicit `cratecrew cargo` still works)",
             config_path.display()
         );
     }
     Ok(())
 }
 
-pub const DEFAULT_CLOUD_COORDINATOR_URL: &str = "https://build.shardc.dev:9876";
-
 fn resolve_login_coordinator_url(
     cli_url: Option<&str>,
     env_url: Option<&str>,
     file_url: Option<&str>,
     local_default_url: &str,
-) -> String {
+) -> anyhow::Result<String> {
     if let Some(u) = cli_url.map(str::trim).filter(|s| !s.is_empty()) {
-        return u.to_string();
+        return Ok(u.to_string());
     }
     if let Some(u) = env_url.map(str::trim).filter(|s| !s.is_empty()) {
-        return u.to_string();
+        return Ok(u.to_string());
     }
     if let Some(u) = file_url
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != local_default_url)
     {
-        return u.to_string();
+        return Ok(u.to_string());
     }
-    DEFAULT_CLOUD_COORDINATOR_URL.to_string()
+    anyhow::bail!(
+        "no coordinator address: pass --coordinator <url> or set SHARDC_COORDINATOR (for example https://<host>:9876)"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1196,7 +1169,7 @@ pub async fn run_login(
         env_coordinator.as_deref(),
         file_cfg.as_ref().map(|c| c.client.coordinator_url.as_str()),
         &default_url,
-    );
+    )?;
 
     anyhow::ensure!(
         coordinator_url.starts_with("https://") || coordinator_url.starts_with("http://"),
@@ -1394,15 +1367,9 @@ pub async fn run_login(
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         let style = CliStyle::for_tty(std::io::stdout().is_terminal());
-        let is_cloud = is_cloud_coordinator_url(&coordinator_url);
         if !interactive_tty {
-            let suffix = if is_cloud {
-                "Connect to shardc Cloud"
-            } else {
-                "Connect to Coordinator"
-            };
             println!();
-            println!("{}", render_login_banner(suffix, &style));
+            println!("{}", render_login_banner("Connect to Coordinator", &style));
         } else {
             println!();
         }
@@ -1444,8 +1411,8 @@ pub async fn run_login(
         }
         if resp.suspended {
             println!(
-                "  {}!{} Warning     {}account is suspended (check billing: {}){}",
-                style.yellow, style.reset, style.yellow, CLOUD_BILLING_URL, style.reset
+                "  {}!{} Warning     {}account is suspended (ask your coordinator's admin){}",
+                style.yellow, style.reset, style.yellow, style.reset
             );
         }
         println!(
@@ -1490,7 +1457,7 @@ pub async fn run_login(
             );
         } else {
             println!(
-                "{}Ready!{} Run {}{}shardc cargo build --release{}{} inside any Rust workspace.",
+                "{}Ready!{} Run {}{}cratecrew cargo build --release{}{} inside any Rust workspace.",
                 style.bold, style.reset, style.cyan, style.bold, style.reset, style.reset
             );
         }
@@ -1676,7 +1643,7 @@ pub async fn run_init(
                         .map(str::to_string);
                     if let Some(ws_wrapper) =
                         build.get("rustc-workspace-wrapper").and_then(|v| v.as_str())
-                        && ws_wrapper != "shardc"
+                        && !crate::platform::is_client_exe_name(ws_wrapper)
                     {
                         warnings.push(format!(
                             "[build].rustc-workspace-wrapper is set to {ws_wrapper:?} in {}",
@@ -1738,7 +1705,7 @@ pub async fn run_init(
         };
 
         if let Some(ref other) = existing_rustc_wrapper
-            && other != "shardc"
+            && !crate::platform::is_client_exe_name(other)
             && !opts.force
         {
             anyhow::bail!(
@@ -1759,7 +1726,7 @@ pub async fn run_init(
         let updates = [
             (
                 "rustc-wrapper",
-                TomlPatchValue::String("shardc".to_string()),
+                TomlPatchValue::String("cratecrew".to_string()),
             ),
             ("incremental", TomlPatchValue::Bool(false)),
         ];
@@ -1770,7 +1737,7 @@ pub async fn run_init(
         (inspect_path, false)
     };
 
-    let recommended_command = "shardc cargo build".to_string();
+    let recommended_command = "cratecrew cargo build".to_string();
 
     if opts.json {
         let out = InitResultJson {
@@ -2149,7 +2116,7 @@ k = 1";
 
         assert_eq!(
             format_trial_status_line(3_600_000, 3_600_000, 10_000, true, 1_000).as_deref(),
-            Some("TRIAL LIMIT REACHED — upgrade at https://shardc.dev/dashboard")
+            Some("TRIAL LIMIT REACHED — ask your coordinator's admin to raise it")
         );
 
         assert_eq!(
@@ -2175,24 +2142,22 @@ k = 1";
     }
 
     #[test]
-    fn resolve_login_coordinator_url_defaults_to_cloud_and_respects_overrides() {
+    fn resolve_login_coordinator_url_requires_an_address_and_respects_overrides() {
         let local_default = ClientConfig::default().coordinator_url;
 
-        // No CLI, no env, no config -> production shardc Cloud URL without prompting
-        assert_eq!(
-            resolve_login_coordinator_url(None, None, None, &local_default),
-            DEFAULT_CLOUD_COORDINATOR_URL
-        );
+        // No CLI, no env, no config -> error, never a hosted default
+        let err = resolve_login_coordinator_url(None, None, None, &local_default).unwrap_err();
+        assert!(err.to_string().contains("SHARDC_COORDINATOR"));
 
-        // Local default URL in config + whitespace CLI/env -> still falls back to cloud URL
-        assert_eq!(
+        // Local default URL in config + whitespace CLI/env -> still counts as missing
+        assert!(
             resolve_login_coordinator_url(
                 Some("   "),
                 Some(""),
                 Some(&local_default),
                 &local_default
-            ),
-            DEFAULT_CLOUD_COORDINATOR_URL
+            )
+            .is_err()
         );
 
         // Non-default URL in config file (self-hosted) -> preserved
@@ -2202,7 +2167,8 @@ k = 1";
                 None,
                 Some("https://build.internal:9876"),
                 &local_default
-            ),
+            )
+            .unwrap(),
             "https://build.internal:9876"
         );
 
@@ -2213,7 +2179,8 @@ k = 1";
                 Some(" https://env.example:9876 "),
                 Some("https://build.internal:9876"),
                 &local_default
-            ),
+            )
+            .unwrap(),
             "https://env.example:9876"
         );
 
@@ -2224,29 +2191,26 @@ k = 1";
                 Some("https://env.example:9876"),
                 Some("https://build.internal:9876"),
                 &local_default
-            ),
+            )
+            .unwrap(),
             "https://cli.example:9876"
         );
     }
 
     #[test]
     fn login_ui_helpers_format_banner_and_cluster_summary() {
-        assert!(is_cloud_coordinator_url(DEFAULT_CLOUD_COORDINATOR_URL));
-        assert!(is_cloud_coordinator_url("https://build.shardc.dev:9876/"));
-        assert!(!is_cloud_coordinator_url("https://build.internal:9876"));
-
         assert_eq!(
-            coordinator_display_host("https://build.shardc.dev:9876/"),
-            "build.shardc.dev:9876"
+            coordinator_display_host("https://build.internal:9876/"),
+            "build.internal:9876"
         );
 
         let plain = CliStyle::for_tty(false);
-        let banner = render_login_banner("Connect to shardc Cloud", &plain);
+        let banner = render_login_banner("Connect to Coordinator", &plain);
         let lines: Vec<&str> = banner.lines().collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].chars().count(), lines[1].chars().count());
         assert_eq!(lines[0].chars().count(), lines[2].chars().count());
-        assert!(lines[1].contains("shardc login · Connect to shardc Cloud"));
+        assert!(lines[1].contains("cratecrew login · Connect to Coordinator"));
 
         let pro = crate::proto::TenantQuotasProto {
             fair_share_weight: 4,

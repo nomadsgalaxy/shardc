@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint};
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -782,7 +782,7 @@ fn main() {
             .output()
             .await
             .unwrap();
-        assert_output_ok(&clippy_out, "fresh target/shardc shardc cargo clippy --bin app");
+        assert_output_ok(&clippy_out, "fresh target/shardc cratecrew cargo clippy --bin app");
     }
 
     // 4. M2-A: `shardc cargo build --workspace` with PROBE_TEST_NONCE=1 + SHARDC_TRACE_FILE.
@@ -797,7 +797,7 @@ fn main() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&build_out, "shardc cargo build --workspace");
+    assert_output_ok(&build_out, "cratecrew cargo build --workspace");
 
     let thin_target_dir = ws.path().join("target/shardc");
     let thin_target_debug_dir = thin_target_dir.join("debug");
@@ -884,7 +884,7 @@ fn main() {
             .unwrap();
         assert_output_ok(
             &clippy_fix_out,
-            "shardc cargo clippy --fix --allow-no-vcs --allow-dirty --allow-staged --bin app",
+            "cratecrew cargo clippy --fix --allow-no-vcs --allow-dirty --allow-staged --bin app",
         );
         assert_is_stub(unused_rlib);
     }
@@ -909,7 +909,7 @@ fn main() {
         .unwrap();
     assert_output_ok(
         &fix_out,
-        "shardc cargo fix --allow-no-vcs --allow-dirty --allow-staged --bin app",
+        "cratecrew cargo fix --allow-no-vcs --allow-dirty --allow-staged --bin app",
     );
     assert_is_stub(unused_rlib);
 

@@ -35,7 +35,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 const SECRET_TOKEN: &str = "m8e-secret-token-0123456789";
 const WRONG_TOKEN: &str = "m8e-wrong-token-9876543210";
 

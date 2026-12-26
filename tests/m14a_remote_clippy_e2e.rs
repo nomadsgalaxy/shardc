@@ -40,7 +40,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -1725,7 +1725,7 @@ async fn m14a_e2e_clippy_workspace_proc_macro_records_shadow_recipe_and_offloads
         .env("SHARDC_TRACE_FILE", &trace_path);
 
     let out = cmd.output().await.unwrap();
-    assert_output_ok(&out, "shardc cargo clippy --workspace --all-targets");
+    assert_output_ok(&out, "cratecrew cargo clippy --workspace --all-targets");
 
     let deps_dir = ws.path().join("target/shardc/debug/deps");
     let mut pm_helper_rlib: Option<PathBuf> = None;

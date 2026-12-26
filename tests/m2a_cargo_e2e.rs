@@ -134,7 +134,7 @@ impl TestCluster {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(workspace_dir)
             .args(args)
-            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_shardc"))
+            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_cratecrew"))
             .env("SHARDC_COORDINATOR", &self.coord_url)
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)

@@ -40,7 +40,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -852,7 +852,7 @@ async fn m10a_e2e_live_update_tenant_quotas_zero_tokens_downgrade_and_cli() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&set_pro_out, "shardc tenant set-quotas --plan pro --json");
+    assert_output_ok(&set_pro_out, "cratecrew tenant set-quotas --plan pro --json");
     let set_pro_json: serde_json::Value =
         serde_json::from_slice(&set_pro_out.stdout).expect("parse set-quotas json");
     assert_eq!(set_pro_json["tenant_id"], "acme");
@@ -888,7 +888,7 @@ async fn m10a_e2e_live_update_tenant_quotas_zero_tokens_downgrade_and_cli() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&tok_create_out, "shardc token create (inherited policy)");
+    assert_output_ok(&tok_create_out, "cratecrew token create (inherited policy)");
     let tok_create_json: serde_json::Value =
         serde_json::from_slice(&tok_create_out.stdout).expect("parse token create json");
     assert_eq!(tok_create_json["record"]["tenant_id"], "acme");
@@ -1087,7 +1087,7 @@ async fn m10a_e2e_tenant_suspension_cancels_waiters_releases_leases_and_doctor_r
             &format!("{}\n", acme_secret.as_str()),
         )
         .await;
-    assert_output_ok(&login_out, "shardc login before suspend");
+    assert_output_ok(&login_out, "cratecrew login before suspend");
 
     // 1. Saturate the 1-slot mock worker with a filler job.
     let mut filler_stream = filler_exec
@@ -1157,7 +1157,7 @@ async fn m10a_e2e_tenant_suspension_cancels_waiters_releases_leases_and_doctor_r
         .output()
         .await
         .unwrap();
-    assert_output_ok(&susp_out, "shardc tenant suspend --json");
+    assert_output_ok(&susp_out, "cratecrew tenant suspend --json");
     let susp_json: serde_json::Value =
         serde_json::from_slice(&susp_out.stdout).expect("parse tenant suspend json");
     assert_eq!(susp_json["tenant_id"], "acme");
@@ -1308,7 +1308,7 @@ async fn m10a_e2e_tenant_suspension_cancels_waiters_releases_leases_and_doctor_r
         .output()
         .await
         .unwrap();
-    assert_output_ok(&resume_out, "shardc tenant resume --json");
+    assert_output_ok(&resume_out, "cratecrew tenant resume --json");
     let resume_json: serde_json::Value =
         serde_json::from_slice(&resume_out.stdout).expect("parse tenant resume json");
     assert_eq!(resume_json["tenant_id"], "acme");
@@ -1505,7 +1505,7 @@ async fn m10a_e2e_token_hint_debounced_last_used_and_c_ac_misses() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&cli_usage_out, "shardc usage --json (c_ac_misses)");
+    assert_output_ok(&cli_usage_out, "cratecrew usage --json (c_ac_misses)");
     let cli_usage_json: serde_json::Value =
         serde_json::from_slice(&cli_usage_out.stdout).expect("parse usage --json");
     assert_eq!(cli_usage_json["totals"]["c_ac_misses"], 1);

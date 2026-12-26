@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -1213,7 +1213,7 @@ async fn e2e_m4a_cargo_multi_layer_workspace_pipelined_build() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&clean_out, "shardc cargo clean");
+    assert_output_ok(&clean_out, "cratecrew cargo clean");
     assert!(!app_bin.exists());
 
     let out2 = env

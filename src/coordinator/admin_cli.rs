@@ -429,7 +429,7 @@ fn print_created_or_rotated(
     Ok(())
 }
 
-/// Executes `shardc token <create|list|revoke|rotate>` against either a local `auth.db`
+/// Executes `cratecrew token <create|list|revoke|rotate>` against either a local `auth.db`
 /// or a live remote Coordinator `AdminService`.
 pub async fn run_token_command(config: &Config, action: TokenCommand) -> anyhow::Result<()> {
     match action {
@@ -752,7 +752,7 @@ async fn run_tenant_suspended_command(
     Ok(())
 }
 
-/// Executes `shardc tenant <set-quotas|suspend|resume>` against either a local `auth.db`
+/// Executes `cratecrew tenant <set-quotas|suspend|resume>` against either a local `auth.db`
 /// or a live remote Coordinator `AdminService`.
 pub async fn run_tenant_command(config: &Config, action: TenantCommand) -> anyhow::Result<()> {
     match action {

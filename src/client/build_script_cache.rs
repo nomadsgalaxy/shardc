@@ -20,7 +20,7 @@ use crate::client::dag::{ArtifactKind, DagStore};
 use crate::client::rewrite::{parse_env_dep_line, rewrite_prefixes_with_attached_flags};
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::platform::exit_code_from_status;
-use crate::platform::{canonicalize_clean, metadata_is_unix_executable, set_unix_mode, strip_exe_suffix};
+use crate::platform::{canonicalize_clean, metadata_is_unix_executable, set_unix_mode};
 use crate::stub::BuildScriptStubMetadata;
 use crate::tree_bundle::{
     MAX_TREE_BUNDLE_ENTRIES, TreeEntry, TreeEntryKind, decode_tree_bundle, encode_tree_bundle,
@@ -2200,7 +2200,7 @@ fn is_shardc_wrapper_path_value(val: &str, self_exe: &Path, data_dir: &Path) -> 
         return false;
     }
     let p = Path::new(val);
-    if p.components().count() == 1 && strip_exe_suffix(val) == "shardc" {
+    if p.components().count() == 1 && crate::platform::is_client_exe_name(val) {
         return true;
     }
     let p_lex = lexical_normalize(p);

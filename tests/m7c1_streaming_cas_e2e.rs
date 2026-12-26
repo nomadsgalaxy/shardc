@@ -43,7 +43,7 @@ use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Endpoint};
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 const STAGING_FILE_PREFIX: &str = ".mr-stage-";
 
 const SANITIZED_ENV_VARS: &[&str] = &[
@@ -699,7 +699,7 @@ async fn m7c1_e2e_thin_target_large_stub_hydration_streams_and_preserves_mtime()
         .output()
         .await
         .unwrap();
-    assert_output_ok(&hydrate_out, "shardc hydrate");
+    assert_output_ok(&hydrate_out, "cratecrew hydrate");
 
     for (rlib_stub, recorded_mtime) in &recorded_mtimes {
         let hydrated_len = fs::metadata(rlib_stub).unwrap().len();

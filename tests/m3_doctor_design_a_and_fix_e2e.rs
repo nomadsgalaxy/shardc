@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 struct DoctorTestEnv {
     root: TempDir,
@@ -151,7 +151,7 @@ fn m3_e2e_doctor_design_a_output_color_no_color_and_verbose() {
         "expected no ANSI escapes under --color never, got:\n{stdout_never}"
     );
     assert!(
-        stdout_never.contains("◆ shardc doctor"),
+        stdout_never.contains("◆ cratecrew doctor"),
         "missing Design A header in:\n{stdout_never}"
     );
     assert!(
@@ -194,7 +194,7 @@ fn m3_e2e_doctor_design_a_output_color_no_color_and_verbose() {
         !stdout_no_color.contains("\x1b["),
         "expected no ANSI escapes under NO_COLOR=1, got:\n{stdout_no_color}"
     );
-    assert!(stdout_no_color.contains("◆ shardc doctor"));
+    assert!(stdout_no_color.contains("◆ cratecrew doctor"));
 
     // 3. --color always emits ANSI codes.
     let out_always = env

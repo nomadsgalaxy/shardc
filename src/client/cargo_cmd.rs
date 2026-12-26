@@ -214,7 +214,7 @@ pub fn decide_cargo_shim_with_env(
     }
     match Config::load_with_env(None, env) {
         Err(err) => {
-            eprintln!("shardc cargo shim: config error ({err:#}); falling back to real cargo");
+            eprintln!("cratecrew cargo shim: config error ({err:#}); falling back to real cargo");
             CargoShimDecision::Passthrough
         }
         Ok(cfg) => {
@@ -1473,11 +1473,11 @@ pub(crate) fn install_wrapper_symlink(
     Ok(link_path)
 }
 
-/// Returns true iff `path`'s basename (after stripping `.exe` case-insensitively) is `"shardc"`.
+/// Returns true iff `path`'s basename (after stripping `.exe` case-insensitively) is `cratecrew` or `shardc`.
 pub fn is_shardc_binary_basename(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc"))
+        .is_some_and(crate::platform::is_client_exe_name)
 }
 
 /// Ensures `<bin_dir>/<shardc[.exe]>` points to (or is hardlinked/copied from) `target_exe`,

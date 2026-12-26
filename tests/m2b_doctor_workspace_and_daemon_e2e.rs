@@ -15,7 +15,7 @@ use shardc::proto::EMPTY_BLAKE3_HEX;
 use shardc::stub::{STUB_FILE_LEN, StubArtifactKind, StubMetadata, encode_stub};
 use tempfile::TempDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const REMOVED_ENV_VARS: &[&str] = &[
     "CARGO_TARGET_DIR",
@@ -162,7 +162,7 @@ impl DaemonGuard {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn shardc daemon");
+            .expect("spawn cratecrew daemon");
         Self {
             socket_path: socket_path.to_path_buf(),
             child: Some(child),

@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -1202,7 +1202,7 @@ fn out_dir_fallback_reads_marker_and_calls_helper_dep() {
         &["--config", cfg_arg, "hydrate", "--why", "--json", target_arg],
     );
     let why_json_out = why_json_cmd.output().await.unwrap();
-    assert_output_ok(&why_json_out, "shardc hydrate --why --json");
+    assert_output_ok(&why_json_out, "cratecrew hydrate --why --json");
     let report: serde_json::Value = serde_json::from_slice(&why_json_out.stdout).unwrap();
     assert!(
         report["total_hydrated_bytes"].as_u64().unwrap_or(0) > 0,
@@ -1223,7 +1223,7 @@ fn out_dir_fallback_reads_marker_and_calls_helper_dep() {
         &["--config", cfg_arg, "hydrate", "--why", target_arg],
     );
     let why_text_out = why_text_cmd.output().await.unwrap();
-    assert_output_ok(&why_text_out, "shardc hydrate --why");
+    assert_output_ok(&why_text_out, "cratecrew hydrate --why");
     let why_text = String::from_utf8_lossy(&why_text_out.stdout);
     assert!(
         why_text.contains("compiled output embeds OUT_DIR path"),

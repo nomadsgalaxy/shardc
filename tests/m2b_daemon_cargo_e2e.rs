@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -556,7 +556,7 @@ async fn e2e_shardc_cargo_builds_workspace_and_propagates_config() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&clean_out, "shardc cargo clean");
+    assert_output_ok(&clean_out, "cratecrew cargo clean");
     assert!(!app_bin.exists());
 
     let out2 = env
@@ -673,7 +673,7 @@ async fn e2e_shardc_cargo_amplifies_build_jobs_from_cluster() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out, "shardc cargo build --release on binary-only crate");
+    assert_output_ok(&out, "cratecrew cargo build --release on binary-only crate");
 
     assert!(
         !unexpected_assign.load(Ordering::SeqCst),
@@ -775,7 +775,7 @@ async fn e2e_shardc_cargo_defaults_to_thin_client_jobs() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out, "shardc cargo build --release thin-client default");
+    assert_output_ok(&out, "cratecrew cargo build --release thin-client default");
 
     assert!(
         !unexpected_assign.load(Ordering::SeqCst),
@@ -810,7 +810,7 @@ async fn e2e_shardc_cargo_disable_passthrough() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out, "SHARDC_DISABLE=1 shardc cargo build --release");
+    assert_output_ok(&out, "SHARDC_DISABLE=1 cratecrew cargo build --release");
 
     let app_bin = ws.path().join("target/release/app");
     assert_eq!(run_binary_stdout(&app_bin).await, "ws:42");

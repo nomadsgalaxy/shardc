@@ -140,7 +140,7 @@ pub(crate) fn parse_trial_limit_notice(status: &tonic::Status) -> Option<String>
         .split_once(": ")
         .map(|(_, body)| body.trim())
         .filter(|body| !body.is_empty())
-        .unwrap_or("Free trial limit reached. Upgrade at https://shardc.dev/dashboard");
+        .unwrap_or("Free trial limit reached. Ask your coordinator's admin to raise it");
     Some(format!("{clean_msg} — falling back to local compilation"))
 }
 
@@ -19086,7 +19086,7 @@ impl DaemonClient {
             );
             crate::platform::configure_detached_command(&mut cmd);
             cmd.spawn()
-                .context("failed to spawn shardc daemon process")?;
+                .context("failed to spawn cratecrew daemon process")?;
             Ok(())
         })
         .await
@@ -43910,22 +43910,22 @@ esac
     #[test]
     fn parse_trial_limit_notice_extracts_compile_cap_and_expired_messages() {
         let cap_status = tonic::Status::resource_exhausted(
-            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard",
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Ask your coordinator's admin to raise it",
         );
         assert_eq!(
             parse_trial_limit_notice(&cap_status).as_deref(),
             Some(
-                "Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard — falling back to local compilation"
+                "Free trial compile limit (60 min) reached. Ask your coordinator's admin to raise it — falling back to local compilation"
             )
         );
 
         let exp_status = tonic::Status::resource_exhausted(
-            "trial_limit_reached:expired: 7-day free trial expired. Upgrade at https://shardc.dev/dashboard",
+            "trial_limit_reached:expired: 7-day free trial expired. Ask your coordinator's admin to raise it",
         );
         assert_eq!(
             parse_trial_limit_notice(&exp_status).as_deref(),
             Some(
-                "7-day free trial expired. Upgrade at https://shardc.dev/dashboard — falling back to local compilation"
+                "7-day free trial expired. Ask your coordinator's admin to raise it — falling back to local compilation"
             )
         );
 
@@ -43933,7 +43933,7 @@ esac
         assert_eq!(
             parse_trial_limit_notice(&fallback_status).as_deref(),
             Some(
-                "Free trial limit reached. Upgrade at https://shardc.dev/dashboard — falling back to local compilation"
+                "Free trial limit reached. Ask your coordinator's admin to raise it — falling back to local compilation"
             )
         );
 
@@ -43951,7 +43951,7 @@ esac
         let dir = tempfile::tempdir().unwrap();
         let state = make_daemon_state_for_test(dir.path());
         let status = tonic::Status::resource_exhausted(
-            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard",
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Ask your coordinator's admin to raise it",
         );
 
         let (disable_1, notice_1) = state.maybe_emit_trial_notice(&status);

@@ -504,7 +504,7 @@ fn is_shardc_wrapper_value(val: &str) -> bool {
     Path::new(val.trim())
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "shardc" || n == "shardc.exe")
+        .is_some_and(crate::platform::is_client_exe_name)
 }
 
 pub(crate) fn inspect_workspace_cargo_config(

@@ -35,7 +35,7 @@ COORDINATOR_URL=""
 WORKERS=2
 CORES_PER_WORKER=4
 CRATES=16
-BIN="$REPO_ROOT/target/release/shardc"
+BIN="$REPO_ROOT/target/release/cratecrew"
 BIN_EXPLICIT=0
 
 usage() {
@@ -43,7 +43,7 @@ usage() {
 Usage: scripts/benchmark.sh [OPTIONS]
 
 Run a reproducible multi-crate Rust build benchmark comparing local cargo
-against a distributed shardc cluster (cold build and warm Action Cache).
+against a distributed cratecrew cluster (cold build and warm Action Cache).
 
 Modes (mutually exclusive; defaults to --local):
   --local                   Launch an isolated local Coordinator + N Workers
@@ -53,7 +53,7 @@ Options:
   --workers <N>             Number of local workers (--local mode, default: 2)
   --cores-per-worker <C>    Cores per worker and baseline -j (--local mode, default: 4)
   --crates <K>              Number of independent leaf crates (default: 16)
-  --binary <PATH>           Path to shardc binary (default: target/release/shardc)
+  --binary <PATH>           Path to cratecrew binary (default: target/release/cratecrew)
   -h, --help                Show this help message
 EOF
 }

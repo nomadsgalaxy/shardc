@@ -77,7 +77,7 @@ use tonic::{Request, Response, Status, Streaming};
 use walkdir::WalkDir;
 
 #[cfg(target_os = "linux")]
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 #[cfg(target_os = "linux")]
 const SANITIZED_ENV_VARS: &[&str] = &[
@@ -2095,7 +2095,7 @@ exit 0
 
     let mut worker_child = worker_cmd
         .spawn()
-        .expect("failed to spawn shardc worker child process");
+        .expect("failed to spawn cratecrew worker child process");
 
     let admin_ch = coord.connect_channel_with_secret(&admin_secret).await;
     let mut admin_exec = TestCoordinator::exec_client(admin_ch);

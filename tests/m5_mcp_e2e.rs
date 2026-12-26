@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const FAKE_CARGO_SCRIPT: &str = r#"#!/bin/sh
 subcmd=""
@@ -202,7 +202,7 @@ impl McpTestEnv {
             cmd.env(k, v);
         }
 
-        let mut child = cmd.spawn().expect("spawn shardc mcp");
+        let mut child = cmd.spawn().expect("spawn cratecrew mcp");
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
         McpClient {
@@ -272,8 +272,8 @@ impl McpClient {
         }
         tokio::time::timeout(Duration::from_secs(5), self.child.wait())
             .await
-            .expect("timed out waiting for shardc mcp exit")
-            .expect("wait for shardc mcp")
+            .expect("timed out waiting for cratecrew mcp exit")
+            .expect("wait for cratecrew mcp")
     }
 }
 
@@ -375,7 +375,7 @@ async fn e2e_mcp_handshake_tools_list_and_unconfigured_status_and_doctor() {
         )
         .await;
     assert_eq!(init_resp["result"]["protocolVersion"], json!("2024-11-05"));
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], json!("shardc"));
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], json!("cratecrew"));
 
     client.notify("notifications/initialized", None).await;
 

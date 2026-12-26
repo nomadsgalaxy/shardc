@@ -1,0 +1,138 @@
+name: 'Setup cratecrew'
+description: 'Install a verified cratecrew binary (x86_64 Linux) and authenticate with a coordinator via a 0600 token file'
+
+inputs:
+  coordinator-url:
+    description: 'URL of your coordinator, for example https://build.example.com:9876'
+    required: true
+  token:
+    description: 'Tenant bearer token (pass from repository or environment secrets)'
+    required: true
+  version:
+    description: 'Release tag (vX.Y.Z) or latest'
+    required: false
+    default: 'latest'
+  repository:
+    description: 'GitHub repository hosting releases'
+    required: false
+    default: 'nomadsgalaxy/cratecrew'
+  download-base-url:
+    description: 'Optional override for SHARDC_DOWNLOAD_BASE_URL (private mirror or testing)'
+    required: false
+    default: ''
+  tls-ca-cert:
+    description: 'Optional path to custom TLS CA PEM file'
+    required: false
+    default: ''
+  allow-insecure-http-token:
+    description: 'Only for internal non-TLS test Coordinators'
+    required: false
+    default: 'false'
+  configure-cargo:
+    description: 'When true, adds the cratecrew cargo shim to GITHUB_PATH and sets CARGO_INCREMENTAL=0 in GITHUB_ENV'
+    required: false
+    default: 'true'
+  run-doctor:
+    description: 'When true, runs cratecrew doctor after login to fail fast on connectivity or auth issues'
+    required: false
+    default: 'true'
+
+outputs:
+  binary-path:
+    description: 'Path to the installed cratecrew binary'
+    value: ${{ steps.install.outputs.binary-path }}
+  config-path:
+    description: 'Path to the generated cratecrew config file'
+    value: ${{ steps.auth.outputs.config-path }}
+  token-file:
+    description: 'Path to the 0600 bearer token file'
+    value: ${{ steps.auth.outputs.token-file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - id: install
+      name: Install cratecrew
+      shell: bash
+      env:
+        SHARDC_VERSION: ${{ inputs.version }}
+        SHARDC_REPO: ${{ inputs.repository }}
+        SHARDC_DOWNLOAD_BASE_URL: ${{ inputs.download-base-url }}
+        CONFIGURE_CARGO: ${{ inputs.configure-cargo }}
+      run: |
+        set -euo pipefail
+        INSTALL_DIR="${RUNNER_TEMP}/shardc/bin"
+        SHIM_DIR="${RUNNER_TEMP}/shardc/shims"
+        SHARDC_INSTALL_DIR="$INSTALL_DIR" SHARDC_SHIM_DIR="$SHIM_DIR" sh "${GITHUB_ACTION_PATH}/../../../scripts/install.sh"
+        printf '%s\n' "$INSTALL_DIR" >> "$GITHUB_PATH"
+        if [ "$CONFIGURE_CARGO" = "true" ]; then
+          printf '%s\n' "$SHIM_DIR" >> "$GITHUB_PATH"
+        fi
+        printf 'binary-path=%s/cratecrew\n' "$INSTALL_DIR" >> "$GITHUB_OUTPUT"
+
+    - id: auth
+      name: Authenticate cratecrew
+      shell: bash
+      env:
+        _SHARDC_INPUT_TOKEN: ${{ inputs.token }}
+        COORDINATOR_URL: ${{ inputs.coordinator-url }}
+        TLS_CA_CERT: ${{ inputs.tls-ca-cert }}
+        ALLOW_INSECURE: ${{ inputs.allow-insecure-http-token }}
+        CONFIGURE_CARGO: ${{ inputs.configure-cargo }}
+        BIN_PATH: ${{ steps.install.outputs.binary-path }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "$COORDINATOR_URL" ]; then
+          printf 'error: coordinator-url input must not be empty\n' >&2
+          exit 1
+        fi
+        if [ -z "$_SHARDC_INPUT_TOKEN" ]; then
+          printf 'error: token input must not be empty\n' >&2
+          exit 1
+        fi
+        case "$_SHARDC_INPUT_TOKEN" in
+          *$'\n'*|*$'\r'*)
+            printf 'error: token input must not contain newline or carriage-return characters\n' >&2
+            exit 1
+            ;;
+        esac
+
+        printf '::add-mask::%s\n' "$_SHARDC_INPUT_TOKEN"
+
+        umask 077
+        AUTH_DIR="${RUNNER_TEMP}/shardc/auth"
+        mkdir -p "$AUTH_DIR"
+        chmod 0700 "$AUTH_DIR"
+
+        CONFIG_PATH="${AUTH_DIR}/config.toml"
+        TOKEN_PATH="${AUTH_DIR}/token"
+
+        args=(--config "$CONFIG_PATH" login --coordinator "$COORDINATOR_URL" --token-out "$TOKEN_PATH" --token-stdin)
+        if [ -n "$TLS_CA_CERT" ]; then
+          args+=(--tls-ca-cert "$TLS_CA_CERT")
+        fi
+        if [ "$ALLOW_INSECURE" = "true" ]; then
+          args+=(--allow-insecure-http-token)
+        fi
+
+        printf '%s\n' "$_SHARDC_INPUT_TOKEN" | "$BIN_PATH" "${args[@]}"
+
+        printf 'SHARDC_CONFIG=%s\n' "$CONFIG_PATH" >> "$GITHUB_ENV"
+        if [ "$CONFIGURE_CARGO" = "true" ]; then
+          printf 'CARGO_INCREMENTAL=0\n' >> "$GITHUB_ENV"
+        fi
+
+        printf 'config-path=%s\n' "$CONFIG_PATH" >> "$GITHUB_OUTPUT"
+        printf 'token-file=%s\n' "$TOKEN_PATH" >> "$GITHUB_OUTPUT"
+
+    - id: doctor
+      name: Run cratecrew doctor
+      if: inputs.run-doctor == 'true'
+      shell: bash
+      env:
+        BIN_PATH: ${{ steps.install.outputs.binary-path }}
+        CONFIG_PATH: ${{ steps.auth.outputs.config-path }}
+      run: |
+        set -euo pipefail
+        "$BIN_PATH" --config "$CONFIG_PATH" doctor

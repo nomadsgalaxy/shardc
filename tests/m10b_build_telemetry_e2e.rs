@@ -41,7 +41,7 @@ use tonic::transport::server::TcpIncoming;
 use tonic::{Code, Request, Response, Status};
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -890,14 +890,14 @@ async fn m10b_e2e_shardc_cargo_reports_cold_warm_and_compile_error_with_secret_r
     let mut cold_cmd = env.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"]);
     cold_cmd.env("CARGO_TARGET_DIR", &target_cold);
     let cold_out = cold_cmd.output().await.unwrap();
-    assert_output_ok(&cold_out, "m10b t1 cold shardc cargo build");
+    assert_output_ok(&cold_out, "m10b t1 cold cratecrew cargo build");
 
     // 2. Warm `shardc cargo build` into clean target_warm so Cargo invokes rustc and hits AC.
     let target_warm = ws.path().join("target_warm");
     let mut warm_cmd = env.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"]);
     warm_cmd.env("CARGO_TARGET_DIR", &target_warm);
     let warm_out = warm_cmd.output().await.unwrap();
-    assert_output_ok(&warm_out, "m10b t1 warm shardc cargo build");
+    assert_output_ok(&warm_out, "m10b t1 warm cratecrew cargo build");
 
     let mut acme_bt =
         TestCoordinator::telemetry_client(coord.connect_channel_with_secret(&acme_secret).await);
@@ -987,7 +987,7 @@ async fn m10b_e2e_shardc_cargo_reports_cold_warm_and_compile_error_with_secret_r
     let err_out = err_cmd.output().await.unwrap();
     assert!(
         !err_out.status.success(),
-        "expected compile-error shardc cargo build to fail"
+        "expected compile-error cratecrew cargo build to fail"
     );
 
     let err_stderr = String::from_utf8_lossy(&err_out.stderr);
@@ -1176,7 +1176,7 @@ async fn m10b_e2e_bare_rustc_wrapper_flushes_on_daemon_shutdown_and_respects_opt
         .env("GITHUB_ACTIONS", "true")
         .env("CARGO_TARGET_DIR", &target_wrapper);
     let wrapper_out = wrapper_cmd.output().await.unwrap();
-    assert_output_ok(&wrapper_out, "m10b t2 bare RUSTC_WRAPPER=shardc cargo build");
+    assert_output_ok(&wrapper_out, "m10b t2 bare RUSTC_WRAPPER=cratecrew cargo build");
 
     // Gracefully shut down the daemon so it flushes the implicit build immediately.
     env.shutdown_daemon().await;
@@ -1213,7 +1213,7 @@ async fn m10b_e2e_bare_rustc_wrapper_flushes_on_daemon_shutdown_and_respects_opt
         .env("SHARDC_TELEMETRY", "0")
         .env("CARGO_TARGET_DIR", &target_optout);
     let optout_out = optout_cmd.output().await.unwrap();
-    assert_output_ok(&optout_out, "m10b t2 SHARDC_TELEMETRY=0 shardc cargo build");
+    assert_output_ok(&optout_out, "m10b t2 SHARDC_TELEMETRY=0 cratecrew cargo build");
 
     env.shutdown_daemon().await;
 
@@ -1517,7 +1517,7 @@ async fn m10b_e2e_report_build_rate_limit_and_unavailable_coordinator_never_brea
     let rl_out = rl_cmd.output().await.unwrap();
     assert_output_ok(
         &rl_out,
-        "m10b t4 shardc cargo build against rate-limited ReportBuild",
+        "m10b t4 cratecrew cargo build against rate-limited ReportBuild",
     );
 
     let builds_after_rl = acme_bt
@@ -1540,7 +1540,7 @@ async fn m10b_e2e_report_build_rate_limit_and_unavailable_coordinator_never_brea
     let unavail_out = unavail_cmd.output().await.unwrap();
     assert_output_ok(
         &unavail_out,
-        "m10b t4 shardc cargo build against unavailable Coordinator",
+        "m10b t4 cratecrew cargo build against unavailable Coordinator",
     );
     env.shutdown_daemon().await;
 
@@ -1576,7 +1576,7 @@ async fn m10b_e2e_report_build_rate_limit_and_unavailable_coordinator_never_brea
     let slow_elapsed = slow_started.elapsed();
     assert_output_ok(
         &slow_out,
-        "m10b t4 shardc cargo build against slow/failing ReportBuild mock",
+        "m10b t4 cratecrew cargo build against slow/failing ReportBuild mock",
     );
     assert!(
         slow_elapsed < Duration::from_secs(15),

@@ -12,7 +12,7 @@ use shardc::client::daemon::{DaemonClient, DaemonRequest};
 use tempfile::TempDir;
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 struct ConfigEnvTestEnv {
     _root: TempDir,
@@ -263,7 +263,7 @@ mod tests {
 
     let cmd = env.shardc_command(&["cargo", "test", "--", "--nocapture"]);
     let out = run_cmd(cmd).await;
-    assert_exit_zero(&out, "shardc cargo test -- --nocapture");
+    assert_exit_zero(&out, "cratecrew cargo test -- --nocapture");
 
     let thin_target_dir = env.ws_dir.join("target").join("shardc");
     assert!(
@@ -411,8 +411,8 @@ async fn cargo_non_project_help_skips_rustdoc_config_and_env_injection() {
     let mut cmd = env.shardc_command(&["cargo", "--help"]);
     cmd.env("PATH", &fake_path);
     let out = run_cmd(cmd).await;
-    assert_exit_zero(&out, "shardc cargo --help");
-    let kv = parse_kv_stdout(&out, "shardc cargo --help");
+    assert_exit_zero(&out, "cratecrew cargo --help");
+    let kv = parse_kv_stdout(&out, "cratecrew cargo --help");
     assert_eq!(kv.get("REAL_CARGO_ARGS").map(String::as_str), Some("--help"));
     assert_eq!(kv.get("CARGO_TARGET_DIR").map(String::as_str), Some(""));
     assert_eq!(kv.get("RUSTDOC").map(String::as_str), Some(""));
@@ -436,7 +436,7 @@ async fn cargo_config_after_subcommand_preserves_thin_target_dir_and_rustdoc_ove
 
     let cmd_a = env.shardc_command(&["cargo", "build", "--config", "profile.dev.opt-level=1"]);
     let out_a = run_cmd(cmd_a).await;
-    assert_exit_zero(&out_a, "shardc cargo build --config profile.dev.opt-level=1");
+    assert_exit_zero(&out_a, "cratecrew cargo build --config profile.dev.opt-level=1");
 
     let thin_target_dir = env.ws_dir.join("target").join("shardc");
     assert!(

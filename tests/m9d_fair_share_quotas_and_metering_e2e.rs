@@ -45,7 +45,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -2019,7 +2019,7 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&cli_tenant_out, "shardc usage --json (tenant)");
+    assert_output_ok(&cli_tenant_out, "cratecrew usage --json (tenant)");
     let cli_tenant_json: serde_json::Value =
         serde_json::from_slice(&cli_tenant_out.stdout).expect("parse tenant usage json");
     assert_eq!(cli_tenant_json["tenant_id"], "acme");
@@ -2073,7 +2073,7 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&cli_admin_out, "shardc usage --json (admin)");
+    assert_output_ok(&cli_admin_out, "cratecrew usage --json (admin)");
     let cli_admin_json: serde_json::Value =
         serde_json::from_slice(&cli_admin_out.stdout).expect("parse admin usage json");
     assert_eq!(cli_admin_json["tenant_id"], "acme");

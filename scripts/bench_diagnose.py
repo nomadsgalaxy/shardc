@@ -130,7 +130,7 @@ def read_proc_mem_used_mib(meminfo_path: str = "/proc/meminfo") -> float:
     return used_kb / 1024.0
 
 
-def classify_proc_role(argv: list[str], proc_name: str = "shardc") -> str | None:
+def classify_proc_role(argv: list[str], proc_name: str = "cratecrew") -> str | None:
     """Classifies a process argv into coordinator, worker, daemon, rustc, or None."""
     if not argv:
         return None
@@ -159,7 +159,7 @@ def classify_proc_role(argv: list[str], proc_name: str = "shardc") -> str | None
 
 
 def scan_proc_rss_mib(
-    proc_root: str = "/proc", proc_name: str = "shardc"
+    proc_root: str = "/proc", proc_name: str = "cratecrew"
 ) -> dict[str, float]:
     """Scans /proc/[0-9]+/{cmdline,status} and sums VmRSS MiB by process role."""
     rss_by_role: dict[str, float] = {
@@ -201,7 +201,7 @@ def run_sample_sys(
     out_path: Path,
     interval: float = 1.0,
     duration: float | None = None,
-    proc_name: str = "shardc",
+    proc_name: str = "cratecrew",
 ) -> int:
     """Samples Linux /proc CPU, memory, network, and process RSS to JSONL."""
     if interval <= 0:
@@ -1081,13 +1081,13 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
 
     def test_classify_proc_role_handles_cli_flags_and_wrapper(self) -> None:
         self.assertEqual(
-            classify_proc_role(["/usr/local/bin/shardc", "coordinator", "--listen", "0.0.0.0:9000"]),
+            classify_proc_role(["/usr/local/bin/cratecrew", "coordinator", "--listen", "0.0.0.0:9000"]),
             "coordinator",
         )
         self.assertEqual(
             classify_proc_role(
                 [
-                    "shardc",
+                    "cratecrew",
                     "--config",
                     "/etc/mr.toml",
                     "--no-cache",
@@ -1101,7 +1101,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
         )
         self.assertEqual(
             classify_proc_role(
-                ["shardc", "--config=/etc/mr.toml", "--no-thin-target", "daemon"]
+                ["cratecrew", "--config=/etc/mr.toml", "--no-thin-target", "daemon"]
             ),
             "daemon",
         )
@@ -1109,7 +1109,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
         self.assertIsNone(
             classify_proc_role(
                 [
-                    "shardc",
+                    "cratecrew",
                     "/home/u/.rustup/toolchains/stable/bin/rustc",
                     "--crate-name",
                     "worker",
@@ -1131,7 +1131,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
             report_path = Path(tmp) / "report.md"
 
             rc = run_sample_sys(
-                out_path=sys_path, interval=0.1, duration=0.25, proc_name="shardc"
+                out_path=sys_path, interval=0.1, duration=0.25, proc_name="cratecrew"
             )
             self.assertEqual(rc, 0)
             sys_samples = parse_sys_jsonl(sys_path)
@@ -1253,7 +1253,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sys.add_argument(
         "--procs",
-        default="shardc",
+        default="cratecrew",
         help="Binary basename for coordinator/worker/daemon classification (default: shardc).",
     )
 

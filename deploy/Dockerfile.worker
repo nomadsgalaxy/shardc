@@ -13,7 +13,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto ./proto
 COPY src ./src
 
-RUN cargo build --release --locked --bin shardc
+RUN cargo build --release --locked --bin cratecrew
 
 FROM ${RUNTIME_BASE_IMAGE} AS runtime
 
@@ -52,7 +52,7 @@ RUN groupadd --gid 1000 worker \
     && install -d -m 0700 -o 1000 -g 1000 /var/lib/shardc \
     && install -d -m 0755 -o 1000 -g 1000 /opt/rustup /opt/cargo
 
-COPY --from=builder --chown=0:0 --chmod=0755 /usr/src/shardc/target/release/shardc /usr/local/bin/shardc
+COPY --from=builder --chown=0:0 --chmod=0755 /usr/src/shardc/target/release/cratecrew /usr/local/bin/cratecrew
 
 ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/opt/cargo \
@@ -81,5 +81,5 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 WORKDIR /var/lib/shardc
 VOLUME ["/var/lib/shardc"]
 
-ENTRYPOINT ["/usr/local/bin/shardc", "worker"]
+ENTRYPOINT ["/usr/local/bin/cratecrew", "worker"]
 CMD ["--data-dir", "/var/lib/shardc", "--sandbox-mode", "linux-ns"]

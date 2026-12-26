@@ -14,7 +14,9 @@ use crate::client::cargo_cmd::{
 use crate::client::daemon_cli::{StopDaemonOutcome, stop_daemon_at_socket};
 use crate::config::Config;
 
-const DEFAULT_GITHUB_REPO: &str = "cetra-ai/shardc";
+const DEFAULT_GITHUB_REPO: &str = "nomadsgalaxy/cratecrew";
+const BUILD_FROM_SOURCE: &str =
+    "build from source instead: https://github.com/nomadsgalaxy/cratecrew#build-from-source";
 const DEFAULT_GITHUB_ORIGIN: &str = "https://github.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_TAR_DECOMPRESSED_BYTES: u64 = 260 * 1024 * 1024;
@@ -63,7 +65,7 @@ fn resolve_target_triple_for(os: &str, arch: &str) -> anyhow::Result<&'static st
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
         _ => anyhow::bail!(
-            "self-update is not supported on {os}/{arch}; build from source or check https://shardc.dev/install.sh"
+            "self-update is not supported on {os}/{arch}; {BUILD_FROM_SOURCE}"
         ),
     }
 }
@@ -74,7 +76,7 @@ pub fn detect_external_package_manager(canonical_exe: &Path) -> Option<&'static 
     if path_str.contains("/nix/store/") {
         return Some("Nix");
     }
-    if path_str.contains("/Cellar/shardc/")
+    if path_str.contains("/Cellar/cratecrew/")
         || path_str.contains("/opt/homebrew/bin/")
         || path_str.contains("/usr/local/Cellar/")
     {
@@ -86,13 +88,13 @@ pub fn detect_external_package_manager(canonical_exe: &Path) -> Option<&'static 
 fn ensure_not_package_managed(canonical_exe: &Path) -> anyhow::Result<()> {
     match detect_external_package_manager(canonical_exe) {
         Some("Nix") => anyhow::bail!(
-            "shardc is managed by Nix; update via your Nix flake/channel instead."
+            "cratecrew is managed by Nix; update via your Nix flake/channel instead."
         ),
         Some("Homebrew") => anyhow::bail!(
-            "shardc is managed by Homebrew; run 'brew upgrade shardc' instead."
+            "cratecrew is managed by Homebrew; run 'brew upgrade cratecrew' instead."
         ),
         Some(other) => anyhow::bail!(
-            "shardc is managed by {other}; update via your package manager instead."
+            "cratecrew is managed by {other}; update via your package manager instead."
         ),
         None => Ok(()),
     }
@@ -114,7 +116,23 @@ fn validate_repo(raw: &str) -> anyhow::Result<String> {
     if !valid_part(owner) || !valid_part(name) {
         anyhow::bail!("invalid SHARDC_REPO '{raw}' (expected owner/repo)");
     }
+    if owner.eq_ignore_ascii_case("cetra-ai") {
+        return Err(upstream_build_refused());
+    }
     Ok(trimmed.to_string())
+}
+
+/// Upstream shardc releases are a different program with the same protocol, so installing one
+/// over cratecrew would silently drop everything this fork adds.
+fn upstream_build_refused() -> anyhow::Error {
+    anyhow::anyhow!("cratecrew does not install upstream shardc builds; {BUILD_FROM_SOURCE}")
+}
+
+fn is_upstream_download_url(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or("").trim_end_matches('.');
+    host == "shardc.dev"
+        || host.ends_with(".shardc.dev")
+        || url.path().to_ascii_lowercase().starts_with("/cetra-ai/")
 }
 
 fn validate_release_tag(tag: &str) -> anyhow::Result<()> {
@@ -172,6 +190,9 @@ pub fn validate_download_base_url(raw: &str) -> anyhow::Result<reqwest::Url> {
             "invalid SHARDC_DOWNLOAD_BASE_URL (userinfo is not allowed): {raw}"
         );
     }
+    if is_upstream_download_url(&url) {
+        return Err(upstream_build_refused());
+    }
     match url.scheme() {
         "https" => {
             if url.host_str().is_none() {
@@ -220,7 +241,7 @@ pub fn parse_sha256sums_for_file(contents: &str, filename: &str) -> anyhow::Resu
             return Ok(digest.to_ascii_lowercase());
         }
     }
-    anyhow::bail!("no valid SHA-256 entry found for {filename} in SHA256SUMS")
+    anyhow::bail!("this release has no {filename} in SHA256SUMS; {BUILD_FROM_SOURCE}")
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
@@ -252,7 +273,7 @@ fn verify_archive_sha256(
     Ok(())
 }
 
-/// Verifies `tarball_gz` against `expected_sha256_hex` and extracts the `shardc` regular file entry.
+/// Verifies `tarball_gz` against `expected_sha256_hex` and extracts the `cratecrew` regular file entry.
 pub fn verify_and_extract_tarball(
     tarball_gz: &[u8],
     expected_sha256_hex: &str,
@@ -307,45 +328,45 @@ pub fn verify_and_extract_tarball(
             );
         }
 
-        if parts.as_slice() == ["shardc"] {
+        if parts.as_slice() == ["cratecrew"] {
             if !entry_type.is_file() {
                 anyhow::bail!(
-                    "archive entry 'shardc' in {archive_name} is not a regular file"
+                    "archive entry 'cratecrew' in {archive_name} is not a regular file"
                 );
             }
             if extracted.is_some() {
-                anyhow::bail!("duplicate 'shardc' entry in {archive_name}");
+                anyhow::bail!("duplicate 'cratecrew' entry in {archive_name}");
             }
             let size = entry.header().size().unwrap_or(0);
             if size > MAX_BINARY_BYTES {
                 anyhow::bail!(
-                    "extracted 'shardc' binary ({size} bytes) exceeds maximum allowed size"
+                    "extracted 'cratecrew' binary ({size} bytes) exceeds maximum allowed size"
                 );
             }
             let mut buf = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
             let mut limited = (&mut entry).take(MAX_BINARY_BYTES + 1);
             limited
                 .read_to_end(&mut buf)
-                .with_context(|| format!("failed to read 'shardc' from {archive_name}"))?;
+                .with_context(|| format!("failed to read 'cratecrew' from {archive_name}"))?;
             if buf.len() as u64 > MAX_BINARY_BYTES {
                 anyhow::bail!(
-                    "extracted 'shardc' binary exceeds maximum allowed size ({MAX_BINARY_BYTES} bytes)"
+                    "extracted 'cratecrew' binary exceeds maximum allowed size ({MAX_BINARY_BYTES} bytes)"
                 );
             }
             if buf.is_empty() {
-                anyhow::bail!("extracted 'shardc' binary in {archive_name} is empty");
+                anyhow::bail!("extracted 'cratecrew' binary in {archive_name} is empty");
             }
             extracted = Some(buf);
         }
     }
 
     extracted.ok_or_else(|| {
-        anyhow::anyhow!("release archive {archive_name} did not contain a 'shardc' binary")
+        anyhow::anyhow!("release archive {archive_name} did not contain a 'cratecrew' binary")
     })
 }
 
 /// Verifies `zip_bytes` against `expected_sha256_hex` and extracts the exact lowercase
-/// `"shardc.exe"` regular file entry.
+/// `"cratecrew.exe"` regular file entry.
 pub fn verify_and_extract_zip(
     zip_bytes: &[u8],
     expected_sha256_hex: &str,
@@ -389,45 +410,45 @@ pub fn verify_and_extract_zip(
             );
         }
 
-        if name.eq_ignore_ascii_case("shardc.exe") {
-            if name != "shardc.exe" {
+        if name.eq_ignore_ascii_case("cratecrew.exe") {
+            if name != "cratecrew.exe" {
                 anyhow::bail!(
-                    "archive entry {name:?} in {archive_name} must be exact lowercase 'shardc.exe'"
+                    "archive entry {name:?} in {archive_name} must be exact lowercase 'cratecrew.exe'"
                 );
             }
             if entry.is_dir() {
                 anyhow::bail!(
-                    "archive entry 'shardc.exe' in {archive_name} is not a regular file"
+                    "archive entry 'cratecrew.exe' in {archive_name} is not a regular file"
                 );
             }
             if extracted.is_some() {
-                anyhow::bail!("duplicate 'shardc.exe' entry in {archive_name}");
+                anyhow::bail!("duplicate 'cratecrew.exe' entry in {archive_name}");
             }
             let size = entry.size();
             if size > MAX_BINARY_BYTES {
                 anyhow::bail!(
-                    "extracted 'shardc.exe' binary ({size} bytes) exceeds maximum allowed size"
+                    "extracted 'cratecrew.exe' binary ({size} bytes) exceeds maximum allowed size"
                 );
             }
             let mut buf = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
             let mut limited = (&mut entry).take(MAX_BINARY_BYTES + 1);
             limited
                 .read_to_end(&mut buf)
-                .with_context(|| format!("failed to read 'shardc.exe' from {archive_name}"))?;
+                .with_context(|| format!("failed to read 'cratecrew.exe' from {archive_name}"))?;
             if buf.len() as u64 > MAX_BINARY_BYTES {
                 anyhow::bail!(
-                    "extracted 'shardc.exe' binary exceeds maximum allowed size ({MAX_BINARY_BYTES} bytes)"
+                    "extracted 'cratecrew.exe' binary exceeds maximum allowed size ({MAX_BINARY_BYTES} bytes)"
                 );
             }
             if buf.is_empty() {
-                anyhow::bail!("extracted 'shardc.exe' binary in {archive_name} is empty");
+                anyhow::bail!("extracted 'cratecrew.exe' binary in {archive_name} is empty");
             }
             extracted = Some(buf);
         }
     }
 
     extracted.ok_or_else(|| {
-        anyhow::anyhow!("release archive {archive_name} did not contain a 'shardc.exe' binary")
+        anyhow::anyhow!("release archive {archive_name} did not contain a 'cratecrew.exe' binary")
     })
 }
 
@@ -435,7 +456,7 @@ fn build_http_client(https_only: bool) -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .https_only(https_only)
-        .user_agent(concat!("shardc/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("cratecrew/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("failed to initialize HTTP client")
 }
@@ -451,20 +472,23 @@ async fn resolve_latest_tag(
         .send()
         .await
         .with_context(|| format!("failed to fetch latest release from {url}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("{repo} has no release yet; {BUILD_FROM_SOURCE}");
+    }
     resp.error_for_status_ref()
         .with_context(|| format!("failed to resolve latest release from {url}"))?;
 
     let final_url = resp.url();
+    if is_upstream_download_url(final_url) {
+        return Err(upstream_build_refused());
+    }
     let path = final_url.path().trim_end_matches('/');
     let tag = path
         .rsplit_once("/releases/tag/")
         .map(|(_, t)| t)
         .filter(|t| !t.is_empty() && !t.contains('/'))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "could not resolve latest release tag from redirect URL: {final_url}"
-            )
-        })?;
+        // GitHub answers /releases/latest with the plain /releases page while there is no release.
+        .ok_or_else(|| anyhow::anyhow!("{repo} has no release yet; {BUILD_FROM_SOURCE}"))?;
     validate_release_tag(tag)?;
     if crate::version::parse_semver_tuple(tag).is_none() {
         anyhow::bail!("resolved release tag '{tag}' is not a valid semver version");
@@ -504,7 +528,7 @@ fn install_staged_binary(binary_bytes: &[u8], target_exe: &Path) -> anyhow::Resu
     staged
         .as_file_mut()
         .write_all(binary_bytes)
-        .context("failed to write staged shardc binary")?;
+        .context("failed to write staged cratecrew binary")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -734,9 +758,9 @@ async fn run_update_with_env(
 
     let is_zip = env.target_triple.contains("-windows-");
     let archive_name = if is_zip {
-        format!("shardc-{tag}-{}.zip", env.target_triple)
+        format!("cratecrew-{tag}-{}.zip", env.target_triple)
     } else {
-        format!("shardc-{tag}-{}.tar.gz", env.target_triple)
+        format!("cratecrew-{tag}-{}.tar.gz", env.target_triple)
     };
     let sums_url = format!("{base_url}/SHA256SUMS");
     let archive_url = format!("{base_url}/{archive_name}");
@@ -746,6 +770,9 @@ async fn run_update_with_env(
         .send()
         .await
         .with_context(|| format!("failed to download {sums_url}"))?;
+    if sums_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("there is no cratecrew release {tag}; {BUILD_FROM_SOURCE}");
+    }
     sums_resp
         .error_for_status_ref()
         .with_context(|| format!("failed to download {sums_url}"))?;
@@ -793,7 +820,7 @@ async fn run_update_with_env(
                 ) => {
                     if !opts.json {
                         eprintln!(
-                            "Local daemon still running; run 'shardc daemon restart' after active builds finish."
+                            "Local daemon still running; run 'cratecrew daemon restart' after active builds finish."
                         );
                     }
                     false
@@ -825,25 +852,25 @@ fn print_update_output(output: &UpdateJsonOutput, json: bool) -> anyhow::Result<
     match output.status {
         "up_to_date" => {
             println!(
-                "shardc v{} is already up to date (target: v{}).",
+                "cratecrew v{} is already up to date (target: v{}).",
                 output.current_version, output.target_version
             );
         }
         "update_available" => {
             println!(
-                "shardc v{} is available (current: v{}). Run `shardc update` to install.",
+                "cratecrew v{} is available (current: v{}). Run `cratecrew update` to install.",
                 output.target_version, output.current_version
             );
         }
         "updated" => {
-            let path = output.installed_path.as_deref().unwrap_or("shardc");
+            let path = output.installed_path.as_deref().unwrap_or("cratecrew");
             println!(
-                "Updated shardc v{} -> v{} at {path}",
+                "Updated cratecrew v{} -> v{} at {path}",
                 output.current_version, output.target_version
             );
             if output.daemon_stopped {
                 println!(
-                    "Stopped local shardc daemon; next build will start v{}.",
+                    "Stopped local cratecrew daemon; next build will start v{}.",
                     output.target_version
                 );
             }
@@ -853,14 +880,14 @@ fn print_update_output(output: &UpdateJsonOutput, json: bool) -> anyhow::Result<
     Ok(())
 }
 
-/// Runs `shardc update` to check for or install a new `shardc` CLI release.
+/// Runs `cratecrew update` to check for or install a new CLI release.
 pub async fn run_update(
     cli_config_path: Option<&Path>,
     opts: UpdateOptions,
 ) -> anyhow::Result<()> {
     let target_triple = resolve_target_triple()?;
     let raw_exe = std::env::current_exe()
-        .context("failed to determine current shardc executable path")?;
+        .context("failed to determine current cratecrew executable path")?;
     let target_exe = {
         let base = crate::platform::canonicalize_clean(&raw_exe).unwrap_or(raw_exe);
         #[cfg(windows)]
@@ -869,7 +896,7 @@ pub async fn run_update(
                 if let Some(cand) = base
                     .parent()
                     .and_then(Path::parent)
-                    .map(|r| r.join("bin").join("shardc.exe"))
+                    .map(|r| r.join("bin").join("cratecrew.exe"))
                     && crate::platform::files_match_by_identity_or_hash(&cand, &base)
                 {
                     crate::platform::canonicalize_clean(&cand).unwrap_or(cand)
@@ -956,45 +983,45 @@ mod tests {
         let valid_hex = "a".repeat(64);
         let upper_hex = "B".repeat(64);
         let sums = format!(
-            "# comment\n{valid_hex}  shardc-v0.3.6-x86_64-unknown-linux-gnu.tar.gz\n{upper_hex}  shardc-v0.3.6-aarch64-apple-darwin.tar.gz\n"
+            "# comment\n{valid_hex}  cratecrew-v0.3.6-x86_64-unknown-linux-gnu.tar.gz\n{upper_hex}  cratecrew-v0.3.6-aarch64-apple-darwin.tar.gz\n"
         );
         assert_eq!(
-            parse_sha256sums_for_file(&sums, "shardc-v0.3.6-x86_64-unknown-linux-gnu.tar.gz")
+            parse_sha256sums_for_file(&sums, "cratecrew-v0.3.6-x86_64-unknown-linux-gnu.tar.gz")
                 .unwrap(),
             valid_hex
         );
         assert_eq!(
-            parse_sha256sums_for_file(&sums, "shardc-v0.3.6-aarch64-apple-darwin.tar.gz")
+            parse_sha256sums_for_file(&sums, "cratecrew-v0.3.6-aarch64-apple-darwin.tar.gz")
                 .unwrap(),
             "b".repeat(64)
         );
         // Must not match prefix/suffix filenames
         assert!(
-            parse_sha256sums_for_file(&sums, "shardc-v0.3.6-x86_64-unknown-linux-gnu.tar")
+            parse_sha256sums_for_file(&sums, "cratecrew-v0.3.6-x86_64-unknown-linux-gnu.tar")
                 .is_err()
         );
         // Bad hex length or non-hex chars must fail
         let bad_len = format!(
-            "{}  shardc-v0.3.6-x86_64-unknown-linux-gnu.tar.gz\n",
+            "{}  cratecrew-v0.3.6-x86_64-unknown-linux-gnu.tar.gz\n",
             "a".repeat(63)
         );
         assert!(
-            parse_sha256sums_for_file(&bad_len, "shardc-v0.3.6-x86_64-unknown-linux-gnu.tar.gz")
+            parse_sha256sums_for_file(&bad_len, "cratecrew-v0.3.6-x86_64-unknown-linux-gnu.tar.gz")
                 .is_err()
         );
         let non_hex = format!(
-            "{}z  shardc-v0.3.6-x86_64-unknown-linux-gnu.tar.gz\n",
+            "{}z  cratecrew-v0.3.6-x86_64-unknown-linux-gnu.tar.gz\n",
             "a".repeat(63)
         );
         assert!(
-            parse_sha256sums_for_file(&non_hex, "shardc-v0.3.6-x86_64-unknown-linux-gnu.tar.gz")
+            parse_sha256sums_for_file(&non_hex, "cratecrew-v0.3.6-x86_64-unknown-linux-gnu.tar.gz")
                 .is_err()
         );
     }
 
     #[test]
     fn validate_download_base_url_enforces_https_except_loopback() {
-        assert!(validate_download_base_url("https://github.com/cetra-ai/shardc/releases/download/v0.3.6").is_ok());
+        assert!(validate_download_base_url("https://github.com/nomadsgalaxy/cratecrew/releases/download/v0.3.6").is_ok());
         assert!(validate_download_base_url("http://127.0.0.1:8080/releases").is_ok());
         assert!(validate_download_base_url("http://localhost:9000").is_ok());
         assert!(validate_download_base_url("http://[::1]:8080/").is_ok());
@@ -1010,6 +1037,74 @@ mod tests {
     }
 
     #[test]
+    fn upstream_builds_are_refused() {
+        assert_eq!(validate_repo(DEFAULT_GITHUB_REPO).unwrap(), DEFAULT_GITHUB_REPO);
+        for err in [
+            validate_repo("cetra-ai/shardc").unwrap_err(),
+            validate_repo(" Cetra-AI/shardc ").unwrap_err(),
+            validate_download_base_url("https://github.com/cetra-ai/shardc/releases/download/v1.2.0")
+                .unwrap_err(),
+            validate_download_base_url("https://shardc.dev/releases").unwrap_err(),
+            validate_download_base_url("https://dl.shardc.dev./releases").unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("build from source"), "{err}");
+        }
+    }
+
+    /// Serves `response` to every request, standing in for github.com.
+    #[cfg(unix)]
+    async fn update_error_when_github_answers(response: &'static str, version: Option<&str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let origin = format!("http://{}", listener.local_addr().expect("local addr"));
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target_exe = dir.path().join("cratecrew");
+        std::fs::write(&target_exe, b"old").expect("write old");
+        let err = run_update_with_env(
+            &UpdateOptions {
+                version: version.map(str::to_string),
+                check: false,
+                force: false,
+                json: true,
+            },
+            UpdateEnv {
+                current_version: "2026.12.0",
+                target_triple: "x86_64-unknown-linux-gnu",
+                repo: DEFAULT_GITHUB_REPO.to_string(),
+                download_base_url: None,
+                github_origin: &origin,
+                target_exe: target_exe.clone(),
+                cli_config_path: None,
+                stop_daemon: false,
+                refresh_shims: false,
+            },
+        )
+        .await
+        .expect_err("no release to install");
+        server.abort();
+        assert_eq!(std::fs::read(&target_exe).unwrap(), b"old");
+        err.to_string()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_without_a_matching_release_says_build_from_source() {
+        // GitHub shows the plain releases page when a repo has none, and 404 for a missing tag.
+        let page = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        for (response, version) in [(page, None), (missing, None), (missing, Some("2027.1.0"))] {
+            let err = update_error_when_github_answers(response, version).await;
+            assert!(err.contains("build from source"), "{err}");
+        }
+    }
+
+    #[test]
     fn detect_external_package_manager_identifies_nix_and_homebrew() {
         assert_eq!(
             detect_external_package_manager(Path::new(
@@ -1019,7 +1114,7 @@ mod tests {
         );
         assert_eq!(
             detect_external_package_manager(Path::new(
-                "/opt/homebrew/Cellar/shardc/0.3.6/bin/shardc"
+                "/opt/homebrew/Cellar/cratecrew/0.3.6/bin/shardc"
             )),
             Some("Homebrew")
         );
@@ -1029,7 +1124,7 @@ mod tests {
         );
         assert_eq!(
             detect_external_package_manager(Path::new(
-                "/usr/local/Cellar/shardc/0.3.6/bin/shardc"
+                "/usr/local/Cellar/cratecrew/0.3.6/bin/shardc"
             )),
             Some("Homebrew")
         );
@@ -1042,9 +1137,9 @@ mod tests {
     #[test]
     fn verify_and_extract_tarball_valid_and_tampered_checksum() {
         let payload = b"#!/bin/sh\necho shardc 0.3.7\n";
-        let archive_name = "shardc-v0.3.7-x86_64-unknown-linux-gnu.tar.gz";
+        let archive_name = "cratecrew-v0.3.7-x86_64-unknown-linux-gnu.tar.gz";
 
-        for entry_name in ["shardc", "./shardc"] {
+        for entry_name in ["cratecrew", "./cratecrew"] {
             let tgz = build_tar_gz_bytes(&[(entry_name, tar::EntryType::Regular, payload, None)]);
             let digest = encode_hex_lower(&Sha256::digest(&tgz));
             let extracted = verify_and_extract_tarball(&tgz, &digest, archive_name)
@@ -1062,7 +1157,7 @@ mod tests {
 
         // Symlink entry must fail
         let symlink_tgz = build_tar_gz_bytes(&[(
-            "shardc",
+            "cratecrew",
             tar::EntryType::Symlink,
             b"",
             Some("/bin/sh"),
@@ -1128,10 +1223,10 @@ mod tests {
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("");
 
-                    if path == "/cetra-ai/shardc/releases/latest" {
-                        let resp = "HTTP/1.1 302 Found\r\nLocation: /cetra-ai/shardc/releases/tag/v9.9.9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    if path == "/nomadsgalaxy/cratecrew/releases/latest" {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /nomadsgalaxy/cratecrew/releases/tag/v9.9.9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(resp.as_bytes()).await;
-                    } else if path == "/cetra-ai/shardc/releases/tag/v9.9.9" {
+                    } else if path == "/nomadsgalaxy/cratecrew/releases/tag/v9.9.9" {
                         let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                         let _ = stream.write_all(resp.as_bytes()).await;
                     } else if path == "/releases/SHA256SUMS" {
@@ -1164,9 +1259,9 @@ mod tests {
     #[tokio::test]
     async fn update_against_local_http_server_replaces_binary_atomically() {
         let target_triple = resolve_target_triple().expect("supported test host");
-        let archive_name = format!("shardc-v9.9.9-{target_triple}.tar.gz");
-        let new_script = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'shardc 9.9.9'; fi\n";
-        let tgz = build_tar_gz_bytes(&[("./shardc", tar::EntryType::Regular, new_script, None)]);
+        let archive_name = format!("cratecrew-v9.9.9-{target_triple}.tar.gz");
+        let new_script = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'cratecrew 9.9.9'; fi\n";
+        let tgz = build_tar_gz_bytes(&[("./cratecrew", tar::EntryType::Regular, new_script, None)]);
         let digest = encode_hex_lower(&Sha256::digest(&tgz));
         let sums = format!("{digest}  {archive_name}\n");
 
@@ -1174,8 +1269,8 @@ mod tests {
             spawn_release_http_server(archive_name, tgz, sums).await;
 
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let target_exe = temp_dir.path().join("shardc");
-        std::fs::write(&target_exe, b"#!/bin/sh\necho 'shardc 0.3.6'\n").expect("write old");
+        let target_exe = temp_dir.path().join("cratecrew");
+        std::fs::write(&target_exe, b"#!/bin/sh\necho 'cratecrew 0.3.6'\n").expect("write old");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1279,10 +1374,10 @@ mod tests {
         assert!(version_output.status.success());
         assert_eq!(
             String::from_utf8_lossy(&version_output.stdout).trim(),
-            "shardc 9.9.9"
+            "cratecrew 9.9.9"
         );
 
-        // 3. Running plain `shardc update` (version: None) when current > latest refuses accidental downgrade
+        // 3. Running plain `cratecrew update` (version: None) when current > latest refuses accidental downgrade
         let no_downgrade_out = run_update_with_env(
             &UpdateOptions {
                 version: None,
@@ -1370,10 +1465,10 @@ mod tests {
     #[test]
     fn verify_and_extract_zip_happy_path_and_rejects_tampered_traversal_backslash_duplicate_and_missing() {
         let payload = b"MZ-fake-shardc-exe-0.3.7";
-        let archive_name = "shardc-v0.3.7-x86_64-pc-windows-msvc.zip";
+        let archive_name = "cratecrew-v0.3.7-x86_64-pc-windows-msvc.zip";
 
-        // Valid zip with exact lowercase "shardc.exe" (plus unrelated file) extracts payload
-        let valid_zip = build_zip_bytes(&[("README.txt", b"hello"), ("shardc.exe", payload)]);
+        // Valid zip with exact lowercase "cratecrew.exe" (plus unrelated file) extracts payload
+        let valid_zip = build_zip_bytes(&[("README.txt", b"hello"), ("cratecrew.exe", payload)]);
         let digest = encode_hex_lower(&Sha256::digest(&valid_zip));
         let extracted = verify_and_extract_zip(&valid_zip, &digest, archive_name)
             .expect("valid zip should extract");
@@ -1389,18 +1484,18 @@ mod tests {
 
         // Unsafe paths and wrong-case / dot-prefixed / missing / duplicate entries must fail
         for bad_entries in [
-            vec![("../shardc.exe", payload.as_slice())],
-            vec![("foo/../shardc.exe", payload.as_slice())],
-            vec![("foo\\shardc.exe", payload.as_slice())],
-            vec![(".\\shardc.exe", payload.as_slice())],
-            vec![("/shardc.exe", payload.as_slice())],
-            vec![("C:shardc.exe", payload.as_slice())],
-            vec![("C:/shardc.exe", payload.as_slice())],
+            vec![("../cratecrew.exe", payload.as_slice())],
+            vec![("foo/../cratecrew.exe", payload.as_slice())],
+            vec![("foo\\cratecrew.exe", payload.as_slice())],
+            vec![(".\\cratecrew.exe", payload.as_slice())],
+            vec![("/cratecrew.exe", payload.as_slice())],
+            vec![("C:cratecrew.exe", payload.as_slice())],
+            vec![("C:/cratecrew.exe", payload.as_slice())],
             vec![("shardc\0.exe", payload.as_slice())],
-            vec![("./shardc.exe", payload.as_slice())],
-            vec![("SHARDC.EXE", payload.as_slice())],
-            vec![("shardc.exe", payload.as_slice()), ("SHARDC.EXE", payload.as_slice())],
-            vec![("shardc.exe", b"".as_slice())],
+            vec![("./cratecrew.exe", payload.as_slice())],
+            vec![("CRATECREW.EXE", payload.as_slice())],
+            vec![("cratecrew.exe", payload.as_slice()), ("CRATECREW.EXE", payload.as_slice())],
+            vec![("cratecrew.exe", b"".as_slice())],
             vec![("other.exe", payload.as_slice())],
         ] {
             let bad_zip = build_zip_bytes(&bad_entries);
@@ -1412,12 +1507,12 @@ mod tests {
             );
         }
 
-        // Exact duplicate "shardc.exe" entries (crafted by patching central/local header names) must fail
-        let mut dup_zip = build_zip_bytes(&[("shardc.exe", payload), ("shardc2exe", payload)]);
-        let needle = b"shardc2exe";
+        // Exact duplicate "cratecrew.exe" entries (crafted by patching central/local header names) must fail
+        let mut dup_zip = build_zip_bytes(&[("cratecrew.exe", payload), ("cratecrew2exe", payload)]);
+        let needle = b"cratecrew2exe";
         for idx in 0..=dup_zip.len().saturating_sub(needle.len()) {
             if &dup_zip[idx..idx + needle.len()] == needle {
-                dup_zip[idx..idx + needle.len()].copy_from_slice(b"shardc.exe");
+                dup_zip[idx..idx + needle.len()].copy_from_slice(b"cratecrew.exe");
             }
         }
         let dup_digest = encode_hex_lower(&Sha256::digest(&dup_zip));
@@ -1427,16 +1522,16 @@ mod tests {
         // Unix symlink entry must be rejected
         let mut sym_writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         sym_writer
-            .add_symlink("shardc.exe", "other", zip::write::SimpleFileOptions::default())
+            .add_symlink("cratecrew.exe", "other", zip::write::SimpleFileOptions::default())
             .expect("add symlink");
         let sym_zip = sym_writer.finish().expect("finish sym zip").into_inner();
         let sym_digest = encode_hex_lower(&Sha256::digest(&sym_zip));
         assert!(verify_and_extract_zip(&sym_zip, &sym_digest, archive_name).is_err());
 
-        // Directory entry named shardc.exe must be rejected
+        // Directory entry named cratecrew.exe must be rejected
         let mut dir_writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         dir_writer
-            .add_directory("shardc.exe", zip::write::SimpleFileOptions::default())
+            .add_directory("cratecrew.exe", zip::write::SimpleFileOptions::default())
             .expect("add dir");
         let dir_zip = dir_writer.finish().expect("finish dir zip").into_inner();
         let dir_digest = encode_hex_lower(&Sha256::digest(&dir_zip));

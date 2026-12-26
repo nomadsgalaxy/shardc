@@ -2065,7 +2065,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let manifest_dir = dir.path();
         let out_dir = manifest_dir.join("target/debug/build/pkg/out");
-        let bin_shardc = manifest_dir.join("target/debug/shardc");
+        let bin_shardc = manifest_dir.join("target/debug/cratecrew");
         let bin_app = manifest_dir.join("target/debug/app_bin");
         let target_tmpdir = manifest_dir.join("target/tmp/app-123");
 
@@ -2076,7 +2076,7 @@ mod tests {
         );
         client_env.insert("OUT_DIR".into(), out_dir.to_string_lossy().into_owned());
         client_env.insert(
-            "CARGO_BIN_EXE_shardc".into(),
+            "CARGO_BIN_EXE_cratecrew".into(),
             bin_shardc.to_string_lossy().into_owned(),
         );
         client_env.insert(
@@ -2100,7 +2100,7 @@ mod tests {
             Some("/__shardc__/out")
         );
         assert_eq!(
-            map.get("CARGO_BIN_EXE_shardc").map(String::as_str),
+            map.get("CARGO_BIN_EXE_cratecrew").map(String::as_str),
             Some(bin_shardc.to_string_lossy().as_ref())
         );
         assert_eq!(

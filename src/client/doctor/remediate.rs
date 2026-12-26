@@ -89,9 +89,8 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
             id: FIX_LOGIN_OR_CONFIGURE.to_string(),
             priority: 10,
             auto_fixable: false,
-            command: "shardc login".to_string(),
-            description: "Sign in to shardc Cloud (or set SHARDC_COORDINATOR for self-host)"
-                .to_string(),
+            command: "cratecrew login --coordinator https://<host>:9876".to_string(),
+            description: "Connect this machine to your coordinator".to_string(),
         },
         FIX_SELF_HOST_COORDINATOR => Remediation {
             id: FIX_SELF_HOST_COORDINATOR.to_string(),
@@ -118,22 +117,22 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
             id: FIX_CHECK_COORDINATOR.to_string(),
             priority: 15,
             auto_fixable: false,
-            command: "shardc status".to_string(),
+            command: "cratecrew status".to_string(),
             description: "Verify coordinator address and network reachability".to_string(),
         },
         FIX_REAUTH_LOGIN => Remediation {
             id: FIX_REAUTH_LOGIN.to_string(),
             priority: 15,
             auto_fixable: false,
-            command: "shardc login".to_string(),
+            command: "cratecrew login".to_string(),
             description: "Re-authenticate with a valid token".to_string(),
         },
         FIX_UPGRADE_ACCOUNT => Remediation {
             id: FIX_UPGRADE_ACCOUNT.to_string(),
             priority: 15,
             auto_fixable: false,
-            command: "open https://shardc.dev/dashboard".to_string(),
-            description: "Check billing or upgrade plan on shardc dashboard".to_string(),
+            command: "cratecrew tenant resume --tenant-id <tenant>".to_string(),
+            description: "Run by your coordinator's admin; a trial limit is lifted with `cratecrew tenant set-quotas`".to_string(),
         },
         FIX_TOKEN_PERMISSIONS => {
             let tok_str = ctx
@@ -167,14 +166,14 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
             id: FIX_DAEMON_RESTART.to_string(),
             priority: 25,
             auto_fixable: true,
-            command: "shardc daemon restart".to_string(),
+            command: "cratecrew daemon restart".to_string(),
             description: "Restart local daemon to match current shardc binary".to_string(),
         },
         FIX_DAEMON_RESTART_FORCE => Remediation {
             id: FIX_DAEMON_RESTART_FORCE.to_string(),
             priority: 26,
             auto_fixable: false,
-            command: "shardc daemon restart --force".to_string(),
+            command: "cratecrew daemon restart --force".to_string(),
             description:
                 "Restart daemon once active builds finish (or older protocol daemon)".to_string(),
         },
@@ -182,7 +181,7 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
             id: FIX_CARGO_SHIM_REPAIR.to_string(),
             priority: 30,
             auto_fixable: true,
-            command: "shardc enable".to_string(),
+            command: "cratecrew enable".to_string(),
             description: if cfg!(windows) {
                 "Create or repair the cargo shim"
             } else {
@@ -195,12 +194,12 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
             priority: 35,
             auto_fixable: false,
             command: if cfg!(windows) {
-                "irm https://shardc.dev/install.ps1 | iex"
+                "cargo install --locked --git https://github.com/nomadsgalaxy/cratecrew"
             } else {
-                "curl -fsSL https://shardc.dev/install.sh | sh"
+                "curl -fsSL https://raw.githubusercontent.com/nomadsgalaxy/cratecrew/main/scripts/install.sh | sh"
             }
             .to_string(),
-            description: "Install/update shardc CLI and configure PATH shim".to_string(),
+            description: "Install/update the cratecrew CLI and configure PATH shim".to_string(),
         },
         FIX_UNSET_RUSTC_WRAPPER => {
             let unset_verb = if ctx.is_fish_shell { "set -e" } else { "unset" };
@@ -239,7 +238,7 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
                 auto_fixable: false,
                 command: format!("$EDITOR {cfg_str}"),
                 description: if cfg!(windows) {
-                    "Remove competing wrapper (kache/sccache) from global Cargo config, or re-run install.ps1 --disable-other-wrappers"
+                    "Remove competing wrapper (kache/sccache) from global Cargo config"
                 } else {
                     "Remove competing wrapper (kache/sccache) from global Cargo config, or re-run install.sh --disable-other-wrappers"
                 }
@@ -346,9 +345,9 @@ mod tests {
         assert_eq!(install_rems[0].id, FIX_INSTALL_OR_REINSTALL);
         assert!(!install_rems[0].auto_fixable);
         #[cfg(windows)]
-        assert!(install_rems[0].command.contains("https://shardc.dev/install.ps1"));
+        assert!(install_rems[0].command.contains("cargo install"));
         #[cfg(not(windows))]
-        assert!(install_rems[0].command.contains("https://shardc.dev/install.sh"));
+        assert!(install_rems[0].command.contains("https://raw.githubusercontent.com/nomadsgalaxy/cratecrew/main/scripts/install.sh"));
     }
 
     #[test]

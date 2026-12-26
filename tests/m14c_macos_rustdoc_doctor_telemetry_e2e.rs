@@ -44,7 +44,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -1500,7 +1500,7 @@ async fn m14c_e2e_doctor_cluster_clippy_readiness() {
             &format!("{}\n", tenant_secret.as_str()),
         )
         .await;
-    assert_output_ok(&login_out, "shardc login before doctor");
+    assert_output_ok(&login_out, "cratecrew login before doctor");
 
     let make_tc = |clippy_supported: bool, rustdoc_supported: bool| -> ToolchainInfo {
         let mut info = local_tc.info.clone();
@@ -1536,7 +1536,7 @@ async fn m14c_e2e_doctor_cluster_clippy_readiness() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out1, "shardc doctor --json (subcase 1)");
+    assert_output_ok(&out1, "cratecrew doctor --json (subcase 1)");
     let json1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
     assert_eq!(json1["schema_version"], 2);
     assert_eq!(json1["ok"], true);
@@ -1567,7 +1567,7 @@ async fn m14c_e2e_doctor_cluster_clippy_readiness() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out2, "shardc doctor --json (subcase 2)");
+    assert_output_ok(&out2, "cratecrew doctor --json (subcase 2)");
     let json2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(json2["schema_version"], 2);
     assert_eq!(json2["ok"], true);
@@ -1593,7 +1593,7 @@ async fn m14c_e2e_doctor_cluster_clippy_readiness() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out3, "shardc doctor --json (subcase 3)");
+    assert_output_ok(&out3, "cratecrew doctor --json (subcase 3)");
     let json3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
     assert_eq!(json3["schema_version"], 2);
     assert_eq!(json3["ok"], true);
@@ -1848,7 +1848,7 @@ pub fn add(a: i32, b: i32) -> i32 {
     let mut doc_cmd = env.shardc_cargo_command(ws.path(), &cfg_path, &["test", "--doc"]);
     doc_cmd.env("CARGO_TARGET_DIR", &target_doc);
     let doc_out = doc_cmd.output().await.unwrap();
-    assert_output_ok(&doc_out, "shardc cargo test --doc");
+    assert_output_ok(&doc_out, "cratecrew cargo test --doc");
 
     let mut bt = MultiTenantCoord::telemetry_client(coord.connect(&tenant_secret).await);
     let list_doc = bt
@@ -1901,7 +1901,7 @@ pub fn add(a: i32, b: i32) -> i32 {
         let mut clippy_cmd = env.shardc_cargo_command(ws.path(), &cfg_path, &["clippy"]);
         clippy_cmd.env("CARGO_TARGET_DIR", &target_clippy);
         let clippy_out = clippy_cmd.output().await.unwrap();
-        assert_output_ok(&clippy_out, "shardc cargo clippy");
+        assert_output_ok(&clippy_out, "cratecrew cargo clippy");
 
         let list_clippy = bt
             .list_builds(ListBuildsRequest::default())

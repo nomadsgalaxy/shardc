@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 
-# Installer for prebuilt shardc release binaries.
+# Installer for prebuilt cratecrew release binaries (x86_64 Linux only).
 #
 # What this installer does (exact files touched):
-#   - Downloads the prebuilt `shardc` binary from GitHub Releases, verifies its
+#   - Downloads the prebuilt `cratecrew` binary from GitHub Releases, verifies its
 #     SHA-256 checksum against `SHA256SUMS`, and installs it to
-#     `~/.local/bin/shardc` (`$SHARDC_INSTALL_DIR`, or `$XDG_BIN_HOME`).
+#     `~/.local/bin/cratecrew` (`$SHARDC_INSTALL_DIR`, or `$XDG_BIN_HOME`).
 #   - Unless `--no-shim` is passed, installs a passive `cargo` PATH shim at
 #     `~/.shardc/shims/cargo` (`$SHARDC_SHIM_DIR`) and prepends it to your shell
 #     PATH (`.zshrc`, `.bashrc`, `.profile`, or `fish/conf.d/zz-shardc.fish`)
@@ -16,30 +16,30 @@ set -eu
 #     competing shim directories are renamed to `*.disabled-by-shardc`; use
 #     `--keep-other-wrappers` to skip).
 #
-# Why a passive `cargo` shim instead of only `RUSTC_WRAPPER=shardc`:
+# Why a passive `cargo` shim instead of only `RUSTC_WRAPPER=cratecrew`:
 #   - Plain `RUSTC_WRAPPER` only intercepts individual `rustc` calls, leaving
-#     Cargo capped at your local CPU cores instead of bursting to 32-512 cloud
-#     CPUs, skipping daemon prewarm & thin ./target hydration summaries, missing
+#     Cargo capped at your local CPU cores instead of using every worker,
+#     skipping daemon prewarm & thin ./target hydration summaries, missing
 #     build-level waterfall telemetry & exact DAG critical paths, and risking
 #     conflicts with existing `sccache`/`kache` configs.
-#   - The shim forwards `cargo ...` to `shardc cargo ...` (and falls back
+#   - The shim forwards `cargo ...` to `cratecrew cargo ...` (and falls back
 #     cleanly to real `cargo` when disabled or unconfigured).
 #
 # How to toggle or uninstall anytime:
-#   - `shardc disable` / `shardc enable` toggles the passive shim (explicit
-#     `shardc cargo ...` always works).
-#   - `shardc uninstall` (or `shardc uninstall --purge` to also remove config
+#   - `cratecrew disable` / `cratecrew enable` toggles the passive shim (explicit
+#     `cratecrew cargo ...` always works).
+#   - `cratecrew uninstall` (or `cratecrew uninstall --purge` to also remove config
 #     in `~/.config/shardc` on Linux or `~/Library/Application Support/shardc`
 #     on macOS) cleanly stops the daemon, removes the shim, strips `# shardc`
 #     PATH lines from shell rc files, clears cache (`~/.cache/shardc` on Linux
-#     or `~/Library/Caches/shardc` on macOS), and removes the `shardc` binary.
+#     or `~/Library/Caches/shardc` on macOS), and removes the `cratecrew` binary.
 #
 # Options:
 #   --no-shim                Do not install the passive cargo PATH shim or edit shell rc files
 #   --disable-other-wrappers Disable detected competing wrappers (kache/sccache) with .shardc.bak backups
 #   --keep-other-wrappers    Warn about competing wrappers without prompting or modifying files
 # Environment overrides:
-#   SHARDC_REPO                  GitHub owner/repo (default: cetra-ai/shardc)
+#   SHARDC_REPO                  GitHub owner/repo (default: nomadsgalaxy/cratecrew)
 #   SHARDC_VERSION               Release tag vX.Y.Z or "latest" (default: latest)
 #   SHARDC_DOWNLOAD_BASE_URL     Custom base URL (HTTPS, or HTTP for localhost only)
 #   SHARDC_INSTALL_DIR           Target bin directory (default: $XDG_BIN_HOME or $HOME/.local/bin)
@@ -154,7 +154,8 @@ validate_version_tag() {
   fi
 }
 
-REPO="${SHARDC_REPO:-cetra-ai/shardc}"
+REPO="${SHARDC_REPO:-nomadsgalaxy/cratecrew}"
+BUILD_FROM_SOURCE="build from source instead: https://github.com/nomadsgalaxy/cratecrew#build-from-source"
 VERSION="${SHARDC_VERSION:-latest}"
 RAW_BASE_URL="${SHARDC_DOWNLOAD_BASE_URL:-}"
 RAW_INSTALL_DIR="${SHARDC_INSTALL_DIR:-}"
@@ -199,6 +200,13 @@ if ! printf '%s\n' "$REPO" | LC_ALL=C grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+
   printf 'error: invalid SHARDC_REPO: %s (expected owner/repo)\n' "$REPO" >&2
   exit 1
 fi
+refuse_upstream() {
+  printf 'error: this installer does not install upstream shardc builds; %s\n' "$BUILD_FROM_SOURCE" >&2
+  exit 1
+}
+case "$(printf '%s\n' "$REPO" "$RAW_BASE_URL" | LC_ALL=C tr 'A-Z' 'a-z')" in
+  *cetra-ai/*|*://shardc.dev*|*.shardc.dev*) refuse_upstream ;;
+esac
 
 if [ "$VERSION" != "latest" ]; then
   validate_version_tag "$VERSION"
@@ -295,36 +303,29 @@ case "$OS" in
   Linux)
     case "$ARCH" in
       x86_64|amd64) TARGET="x86_64-unknown-linux-gnu" ;;
-      aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
       *)
-        printf 'error: unsupported Linux architecture: %s\n' "$ARCH" >&2
-        exit 1
-        ;;
-    esac
-    ;;
-  Darwin)
-    case "$ARCH" in
-      arm64|aarch64) TARGET="aarch64-apple-darwin" ;;
-      *)
-        printf 'error: unsupported macOS architecture: %s (only aarch64/arm64 is supported)\n' "$ARCH" >&2
+        printf 'error: there is no cratecrew release for Linux %s; %s\n' "$ARCH" "$BUILD_FROM_SOURCE" >&2
         exit 1
         ;;
     esac
     ;;
   *)
-    printf 'error: unsupported operating system: %s\n' "$OS" >&2
+    printf 'error: there is no cratecrew release for %s; %s\n' "$OS" "$BUILD_FROM_SOURCE" >&2
     exit 1
     ;;
 esac
 
 if ! command -v curl >/dev/null 2>&1; then
-  printf 'error: curl is required to install shardc\n' >&2
+  printf 'error: curl is required to install cratecrew\n' >&2
   exit 1
 fi
 
 if [ -z "$BASE_URL" ]; then
   if [ "$VERSION" = "latest" ]; then
-    EFFECTIVE_URL="$(curl -fsSLI --retry 3 --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+    EFFECTIVE_URL="$(curl -fsSLI --retry 3 --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || {
+      printf 'error: could not look up the latest %s release; %s\n' "$REPO" "$BUILD_FROM_SOURCE" >&2
+      exit 1
+    }
     EFFECTIVE_URL="${EFFECTIVE_URL%%#*}"
     EFFECTIVE_URL="${EFFECTIVE_URL%%\?*}"
     while :; do
@@ -338,7 +339,7 @@ if [ -z "$BASE_URL" ]; then
         VERSION="${EFFECTIVE_URL##*/releases/tag/}"
         ;;
       *)
-        printf 'error: could not resolve latest release tag from redirect URL: %s\n' "$EFFECTIVE_URL" >&2
+        printf 'error: %s has no release yet; %s\n' "$REPO" "$BUILD_FROM_SOURCE" >&2
         exit 1
         ;;
     esac
@@ -372,11 +373,14 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 TMP_DIR="$(mktemp -d)"
-ARCHIVE="shardc-${VERSION}-${TARGET}.tar.gz"
+ARCHIVE="cratecrew-${VERSION}-${TARGET}.tar.gz"
 
 printf '%sDownloading %s (%s)...%s\n' "$C_DIM" "$ARCHIVE" "$VERSION" "$C_RESET"
-download_file "${BASE_URL}/${ARCHIVE}" "$TMP_DIR/$ARCHIVE"
-download_file "${BASE_URL}/SHA256SUMS" "$TMP_DIR/SHA256SUMS"
+if ! download_file "${BASE_URL}/${ARCHIVE}" "$TMP_DIR/$ARCHIVE" ||
+  ! download_file "${BASE_URL}/SHA256SUMS" "$TMP_DIR/SHA256SUMS"; then
+  printf 'error: could not download %s; if there is no such release, %s\n' "$ARCHIVE" "$BUILD_FROM_SOURCE" >&2
+  exit 1
+fi
 
 EXPECTED_SHA="$(awk -v f="$ARCHIVE" '$2 == f && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ { print $1; found=1; exit } END { if (!found) exit 1 }' "$TMP_DIR/SHA256SUMS")" || {
   printf 'error: no valid SHA-256 entry found for %s in SHA256SUMS\n' "$ARCHIVE" >&2
@@ -401,17 +405,17 @@ if [ -z "$ACTUAL_SHA" ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
 fi
 
 mkdir -p -- "$TMP_DIR/extract"
-tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR/extract" shardc
+tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR/extract" cratecrew
 
-if [ ! -f "$TMP_DIR/extract/shardc" ] || [ -L "$TMP_DIR/extract/shardc" ]; then
-  printf 'error: extracted archive did not contain a regular shardc binary\n' >&2
+if [ ! -f "$TMP_DIR/extract/cratecrew" ] || [ -L "$TMP_DIR/extract/cratecrew" ]; then
+  printf 'error: extracted archive did not contain a regular cratecrew binary\n' >&2
   exit 1
 fi
 
 mkdir -p -- "$INSTALL_DIR"
 INSTALL_DIR="$(CDPATH= cd -- "$INSTALL_DIR" && pwd)"
-TMP_INSTALL_FILE="$(mktemp "$INSTALL_DIR/.shardc.tmp.XXXXXX")"
-cp -- "$TMP_DIR/extract/shardc" "$TMP_INSTALL_FILE"
+TMP_INSTALL_FILE="$(mktemp "$INSTALL_DIR/.cratecrew.tmp.XXXXXX")"
+cp -- "$TMP_DIR/extract/cratecrew" "$TMP_INSTALL_FILE"
 chmod 0755 -- "$TMP_INSTALL_FILE"
 
 if ! INSTALLED_VERSION="$("$TMP_INSTALL_FILE" --version)"; then
@@ -420,11 +424,11 @@ if ! INSTALLED_VERSION="$("$TMP_INSTALL_FILE" --version)"; then
 fi
 
 WAS_UPGRADE="0"
-if [ -x "$INSTALL_DIR/shardc" ]; then
+if [ -x "$INSTALL_DIR/cratecrew" ]; then
   WAS_UPGRADE="1"
 fi
 
-mv -f -- "$TMP_INSTALL_FILE" "$INSTALL_DIR/shardc"
+mv -f -- "$TMP_INSTALL_FILE" "$INSTALL_DIR/cratecrew"
 TMP_INSTALL_FILE=""
 
 SHIM_INSTALLED="0"
@@ -435,7 +439,7 @@ if [ "$NO_SHIM" != "1" ] && [ -n "$SHIM_DIR" ]; then
   SHIM_DIR="$(CDPATH= cd -- "$SHIM_DIR" && pwd)"
   TMP_SHIM_LINK="$SHIM_DIR/.cargo.tmp.$$"
   rm -f -- "$TMP_SHIM_LINK"
-  ln -s -- "$INSTALL_DIR/shardc" "$TMP_SHIM_LINK"
+  ln -s -- "$INSTALL_DIR/cratecrew" "$TMP_SHIM_LINK"
   mv -f -- "$TMP_SHIM_LINK" "$SHIM_DIR/cargo"
   TMP_SHIM_LINK=""
   SHIM_INSTALLED="1"
@@ -1205,9 +1209,9 @@ if [ "$SHIM_INSTALLED" = "1" ]; then
         _fish_legacy="${_fish_conf_dir}/shardc.fish"
         if ! { [ -f "$_fish_file" ] && grep -Fq '# shardc' "$_fish_file" 2>/dev/null; }; then
           if [ -e "$_fish_file" ] && [ ! -w "$_fish_file" ]; then
-            printf 'warning: %s is read-only; add shardc to your Fish PATH manually\n' "$_fish_file" >&2
+            printf 'warning: %s is read-only; add cratecrew to your Fish PATH manually\n' "$_fish_file" >&2
           elif ! mkdir -p -- "$_fish_conf_dir" 2>/dev/null; then
-            printf 'warning: could not create %s; add shardc to your Fish PATH manually\n' "$_fish_conf_dir" >&2
+            printf 'warning: could not create %s; add cratecrew to your Fish PATH manually\n' "$_fish_conf_dir" >&2
           else
             if [ "$SHIM_DIR" != "$INSTALL_DIR" ]; then
               _fish_args="\"${SHIM_DIR}\" \"${INSTALL_DIR}\""
@@ -1217,7 +1221,7 @@ if [ "$SHIM_INSTALLED" = "1" ]; then
             if (printf '# shardc\nif type -q fish_add_path\n    fish_add_path --prepend --path %s\nelse\n    set -gx PATH %s $PATH\nend\n' "$_fish_args" "$_fish_args" > "$_fish_file") 2>/dev/null; then
               record_updated_rc "$_fish_file"
             else
-              printf 'warning: could not update %s; add shardc to your Fish PATH manually\n' "$_fish_file" >&2
+              printf 'warning: could not update %s; add cratecrew to your Fish PATH manually\n' "$_fish_file" >&2
             fi
           fi
         fi
@@ -1292,19 +1296,19 @@ if [ -n "${HOME:-}" ]; then
 fi
 
 # Format Option 3 branded summary
-DISPLAY_VER="${INSTALLED_VERSION#shardc }"
+DISPLAY_VER="${INSTALLED_VERSION#cratecrew }"
 case "$DISPLAY_VER" in
   v*) ;;
   *) DISPLAY_VER="v${DISPLAY_VER}" ;;
 esac
 
-BANNER_ASCII="shardc ${DISPLAY_VER} - Distributed Rust Compilation"
+BANNER_ASCII="cratecrew ${DISPLAY_VER} - Distributed Rust Compilation"
 _b_len=${#BANNER_ASCII}
 _b_inner=$((_b_len + 4))
 if [ "$_b_inner" -lt 55 ]; then _b_inner=55; fi
 _b_pad=$((_b_inner - _b_len - 2))
 
-BIN_DISP="$(pretty_path "$INSTALL_DIR/shardc")"
+BIN_DISP="$(pretty_path "$INSTALL_DIR/cratecrew")"
 if [ "$WAS_UPGRADE" = "1" ]; then
   BIN_LABEL="Upgraded  "
 else
@@ -1313,7 +1317,7 @@ fi
 
 printf '\n'
 printf '%s╭%s╮%s\n' "$C_ORANGE" "$(repeat_str '─' "$_b_inner")" "$C_RESET"
-printf '%s│%s  %s%sshardc %s%s %s· Distributed Rust Compilation%s%s%s│%s\n' \
+printf '%s│%s  %s%scratecrew %s%s %s· Distributed Rust Compilation%s%s%s│%s\n' \
   "$C_ORANGE" "$C_RESET" \
   "$C_BOLD" "$C_ORANGE" "$DISPLAY_VER" "$C_RESET" \
   "$C_DIM" "$C_RESET" \
@@ -1346,11 +1350,11 @@ fi
 
 if [ -n "$KEPT_SUMMARY" ]; then
   printf '\n%sDisable competing wrappers cleanly:%s\n' "$C_BOLD" "$C_RESET"
-  printf '  %s$%s %scurl -fsSL https://shardc.dev/install.sh | sh -s -- --disable-other-wrappers%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET"
+  printf '  %s$%s %scurl -fsSL https://raw.githubusercontent.com/nomadsgalaxy/cratecrew/main/scripts/install.sh | sh -s -- --disable-other-wrappers%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET"
 fi
 
 if [ -n "$MANUAL_PATH_HINT" ]; then
-  printf '\n%sAdd shardc to your PATH:%s\n' "$C_BOLD" "$C_RESET"
+  printf '\n%sAdd cratecrew to your PATH:%s\n' "$C_BOLD" "$C_RESET"
   printf '  %s$%s %s\n' "$C_ORANGE" "$C_RESET" "$MANUAL_PATH_HINT"
 fi
 
@@ -1366,12 +1370,12 @@ if [ -n "$ACTIVE_CONFLICT_ENV_VARS" ] || { [ "$PATH_ACTIVE" != "1" ] && [ -z "$M
   printf '  %s$%s %sexec $SHELL%s              %s# reload PATH%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
 fi
 if [ "$ALREADY_LOGGED_IN" != "1" ]; then
-  printf '  %s$%s %sshardc login%s             %s# sign in & link this machine%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+  printf '  %s$%s %scratecrew login --coordinator https://<host>:9876%s  %s# link this machine%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
 fi
 if [ "$SHIM_INSTALLED" = "1" ]; then
-  printf '  %s$%s %scargo build --release%s    %s# offloads to cloud CPUs automatically%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+  printf '  %s$%s %scargo build --release%s    %s# builds on your workers automatically%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
 else
-  printf '  %s$%s %sshardc cargo build --release%s  %s# offloads to cloud CPUs%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+  printf '  %s$%s %scratecrew cargo build --release%s  %s# builds on your workers%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
 fi
 
-printf '\n%sTip: Run `shardc doctor` anytime to check your connection.%s\n' "$C_DIM" "$C_RESET"
+printf '\n%sTip: Run `cratecrew doctor` anytime to check your connection.%s\n' "$C_DIM" "$C_RESET"

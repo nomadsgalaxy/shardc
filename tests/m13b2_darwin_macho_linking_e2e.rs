@@ -38,7 +38,7 @@ use tokio::task::JoinHandle;
 use tonic::Code;
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 /// Standard C/POSIX/pthread/dyld/unwind/mach symbols referenced by `aarch64-apple-darwin`
 /// `libstd` / `libpanic_unwind` / `libunwind` when linking a Rust `bin` target.

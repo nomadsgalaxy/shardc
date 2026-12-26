@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use shardc::client::daemon::DaemonRequest;
 use tempfile::TempDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const REMOVED_ENV_VARS: &[&str] = &[
     "SHARDC_AUTH_TOKEN",
@@ -96,7 +96,7 @@ impl DaemonGuard {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap_or_else(|e| panic!("failed to spawn shardc daemon {:?}: {e}", args));
+            .unwrap_or_else(|e| panic!("failed to spawn cratecrew daemon {:?}: {e}", args));
         Self {
             socket_path: socket_path.to_path_buf(),
             child: Some(child),

@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -457,7 +457,7 @@ async fn spawn_live_daemon(env: &IsolatedCliEnv, cwd: &Path, socket_path: &Path)
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .expect("failed to spawn shardc daemon");
+        .expect("failed to spawn cratecrew daemon");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -572,7 +572,7 @@ daemon_socket = \"{}\"
             &format!("{tenant_plaintext}\n"),
         )
         .await;
-    assert_output_ok(&ok_out, "shardc login --json");
+    assert_output_ok(&ok_out, "cratecrew login --json");
 
     let stdout = String::from_utf8_lossy(&ok_out.stdout);
     let stderr = String::from_utf8_lossy(&ok_out.stderr);
@@ -683,7 +683,7 @@ async fn m9e1_e2e_init_detects_workspace_and_patches_cargo_config_idempotently()
     assert_eq!(ro_json["auto_env_discovery"], true);
     assert_eq!(ro_json["cargo_config_written"], false);
     assert!(ro_json["cargo_config_path"].is_null());
-    assert_eq!(ro_json["recommended_command"], "shardc cargo build");
+    assert_eq!(ro_json["recommended_command"], "cratecrew cargo build");
     assert!(
         !cargo_config_path.exists(),
         "read-only init must not create .cargo/config.toml"
@@ -724,7 +724,7 @@ FOO = \"bar\"
     assert!(once_contents.contains("# Keep workspace cargo comment"));
     assert!(once_contents.contains("[env]\nFOO = \"bar\""));
     let once_toml: toml::Value = toml::from_str(&once_contents).unwrap();
-    assert_eq!(once_toml["build"]["rustc-wrapper"].as_str(), Some("shardc"));
+    assert_eq!(once_toml["build"]["rustc-wrapper"].as_str(), Some("cratecrew"));
     assert_eq!(once_toml["build"]["incremental"].as_bool(), Some(false));
     assert_eq!(once_toml["env"]["FOO"].as_str(), Some("bar"));
 
@@ -799,7 +799,7 @@ FOO = \"bar\"
     let forced_toml: toml::Value = toml::from_str(&forced_contents).unwrap();
     assert_eq!(
         forced_toml["build"]["rustc-wrapper"].as_str(),
-        Some("shardc")
+        Some("cratecrew")
     );
     assert_eq!(forced_toml["build"]["incremental"].as_bool(), Some(false));
     assert_eq!(forced_toml["env"]["FOO"].as_str(), Some("bar"));
@@ -904,7 +904,7 @@ async fn m9e1_e2e_doctor_json_reports_all_checks_healthy_and_diagnoses_failures(
         .output()
         .await
         .unwrap();
-    assert_output_ok(&doc_ok_out, "shardc doctor --json (healthy)");
+    assert_output_ok(&doc_ok_out, "cratecrew doctor --json (healthy)");
     let doc_ok_json: serde_json::Value =
         serde_json::from_slice(&doc_ok_out.stdout).expect("parse healthy doctor json");
     assert_eq!(doc_ok_json["schema_version"], 2);

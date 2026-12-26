@@ -45,12 +45,12 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const EXPECTED_COMPILE_CAP_MSG: &str =
-    "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard";
+    "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Ask your coordinator's admin to raise it";
 const EXPECTED_EXPIRED_MSG: &str =
-    "trial_limit_reached:expired: 7-day free trial expired. Upgrade at https://shardc.dev/dashboard";
+    "trial_limit_reached:expired: 7-day free trial expired. Ask your coordinator's admin to raise it";
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -1974,7 +1974,7 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
             &format!("{}\n", acme_secret.as_str()),
         )
         .await;
-    assert_output_ok(&login_out, "shardc login (active trial)");
+    assert_output_ok(&login_out, "cratecrew login (active trial)");
     let login_stdout = String::from_utf8_lossy(&login_out.stdout);
     assert!(
         login_stdout.contains("Trial:") && login_stdout.contains("60.0 min used"),
@@ -1986,7 +1986,7 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&status_active_out, "shardc status (active trial)");
+    assert_output_ok(&status_active_out, "cratecrew status (active trial)");
     let status_active_stdout = String::from_utf8_lossy(&status_active_out.stdout);
     assert!(
         status_active_stdout.contains("Trial:")
@@ -2011,7 +2011,7 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&doc_active_out, "shardc doctor --json (active trial)");
+    assert_output_ok(&doc_active_out, "cratecrew doctor --json (active trial)");
     let doc_active_json: serde_json::Value =
         serde_json::from_slice(&doc_active_out.stdout).expect("parse active doctor --json");
     assert_eq!(doc_active_json["schema_version"], 2);
@@ -2113,7 +2113,7 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
             let notice = user_notice.expect("first trial fallback must include user_notice");
             assert!(
                 notice.contains("Free trial compile limit")
-                    && notice.contains("https://shardc.dev/dashboard")
+                    && notice.contains("Ask your coordinator's admin")
                     && notice.contains("falling back to local compilation"),
                 "unexpected trial notice: {notice} (reason={reason})"
             );
@@ -2155,11 +2155,11 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&status_limit_out, "shardc status (trial limit reached)");
+    assert_output_ok(&status_limit_out, "cratecrew status (trial limit reached)");
     let status_limit_stdout = String::from_utf8_lossy(&status_limit_out.stdout);
     assert!(
         status_limit_stdout
-            .contains("Trial:        TRIAL LIMIT REACHED — upgrade at https://shardc.dev/dashboard"),
+            .contains("Trial:        TRIAL LIMIT REACHED — ask your coordinator's admin to raise it"),
         "expected TRIAL LIMIT REACHED line in status stdout:\n{status_limit_stdout}"
     );
 
@@ -2187,7 +2187,7 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
             .is_some_and(|p| p.contains("free trial limit reached"))
             && limit_auth_check["meta"]
                 .as_str()
-                .is_some_and(|m| m.contains("https://shardc.dev/dashboard")),
+                .is_some_and(|m| m.contains("ask your coordinator's admin")),
         "expected trial limit reached primary+meta in cluster.account: {limit_auth_check}"
     );
     let cas_check = find_check(&doc_limit_json, "cluster.cache");

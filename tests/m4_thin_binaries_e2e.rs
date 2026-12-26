@@ -44,7 +44,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -1266,7 +1266,7 @@ fn main() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out_hydrate, "m4 t2 shardc hydrate");
+    assert_output_ok(&out_hydrate, "m4 t2 cratecrew hydrate");
 
     assert_is_elf64_executable_0755(&app_bin_path);
     assert_eq!(blake3_file_digest(&app_bin_path), app_meta.digest);

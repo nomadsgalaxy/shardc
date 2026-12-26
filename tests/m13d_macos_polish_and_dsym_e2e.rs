@@ -50,7 +50,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 /// Standard C/POSIX/pthread/dyld/unwind/mach symbols referenced by `aarch64-apple-darwin`
 /// `libstd` / `libpanic_unwind` / `libunwind` when linking a Rust `bin` target.
@@ -1870,7 +1870,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             repo: "acme/mac-app".to_string(),
             branch: "main".to_string(),
             commit_sha: "cafebabe1234".to_string(),
-            command: "shardc cargo build".to_string(),
+            command: "cratecrew cargo build".to_string(),
             source: BuildSourceProto::BuildSourceLaptop as i32,
             status: BuildStatusProto::BuildStatusPassed as i32,
             started_at_unix_ms: now_unix_ms(),

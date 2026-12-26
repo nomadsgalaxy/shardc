@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint};
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -458,7 +458,7 @@ async fn test_crate_with_direct_manifest_dir_falls_back_locally_and_passes() {
         .env("SHARDC_TRACE_FILE", &trace_file)
         .env("EXPECTED_LOCAL_MANIFEST_DIR", &expected_manifest_dir);
     let out = cmd.output().await.unwrap();
-    assert_output_ok(&out, "shardc cargo test -p direct-env-test");
+    assert_output_ok(&out, "cratecrew cargo test -p direct-env-test");
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -518,7 +518,7 @@ async fn test_crate_with_macro_hidden_manifest_dir_falls_back_reactively_and_pas
         .env("SHARDC_TRACE_FILE", &trace_file)
         .env("EXPECTED_LOCAL_MANIFEST_DIR", &expected_manifest_dir);
     let out = cmd.output().await.unwrap();
-    assert_output_ok(&out, "shardc cargo test -p macro-env-test");
+    assert_output_ok(&out, "cratecrew cargo test -p macro-env-test");
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -585,7 +585,7 @@ async fn lib_crate_with_include_str_manifest_dir_still_compiles_remotely() {
     cmd.env("CARGO_TARGET_DIR", &target_dir)
         .env("SHARDC_TRACE_FILE", &trace_file);
     let out = cmd.output().await.unwrap();
-    assert_output_ok(&out, "shardc cargo build --lib -p inc-lib");
+    assert_output_ok(&out, "cratecrew cargo build --lib -p inc-lib");
 
     let recs = parse_trace_jsonl(&trace_file);
     let lib_rec = recs

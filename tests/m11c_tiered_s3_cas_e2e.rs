@@ -33,7 +33,7 @@ use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 const TEST_S3_BUCKET: &str = "test-s3-cas-bucket";
 const TEST_S3_PREFIX: &str = "cas/";
 const TEST_S3_ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";

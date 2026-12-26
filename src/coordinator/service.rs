@@ -255,17 +255,17 @@ pub(super) fn require_min_client_version(
     }
     let detected = raw_header.unwrap_or("unknown");
     Err(Status::failed_precondition(format!(
-        "shardc CLI v{min_ver} or newer is required (detected: {detected}). Run `shardc update` or `curl -fsSL https://shardc.dev/install.sh | sh`."
+        "cratecrew CLI v{min_ver} or newer is required (detected: {detected}). Run `cratecrew update` or build it from source."
     )))
 }
 
 fn trial_violation_to_status(v: TrialLimitViolation) -> Status {
     match v {
         TrialLimitViolation::CompileCap { .. } => Status::resource_exhausted(
-            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard",
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Ask your coordinator's admin to raise it",
         ),
         TrialLimitViolation::Expired { .. } => Status::resource_exhausted(
-            "trial_limit_reached:expired: 7-day free trial expired. Upgrade at https://shardc.dev/dashboard",
+            "trial_limit_reached:expired: 7-day free trial expired. Ask your coordinator's admin to raise it",
         ),
     }
 }
@@ -29276,7 +29276,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(missing_err.code(), Code::FailedPrecondition);
-        assert!(missing_err.message().contains("shardc update"));
+        assert!(missing_err.message().contains("cratecrew update"));
         assert!(missing_err.message().contains("unknown"));
 
         let old_err = gated_exec
@@ -29284,7 +29284,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(old_err.code(), Code::FailedPrecondition);
-        assert!(old_err.message().contains("shardc update"));
+        assert!(old_err.message().contains("cratecrew update"));
         assert!(old_err.message().contains("0.3.5"));
 
         // Exact match and newer versions pass the gate.

@@ -124,7 +124,7 @@ fn is_shardc_wrapper_value(val: &str) -> bool {
     Path::new(val.trim())
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc"))
+        .is_some_and(crate::platform::is_client_exe_name)
 }
 
 /// Pure evaluator (zero filesystem/env I/O) for unit testing and reuse by both
@@ -172,18 +172,18 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
         let (primary, detail) = match facts.shim_entry_kind {
             ShimEntryKind::Missing => (
                 "not installed".to_string(),
-                "cargo PATH shim is not installed; invoke shardc cargo ... explicitly or run shardc enable".to_string(),
+                "cargo PATH shim is not installed; invoke cratecrew cargo ... explicitly or run cratecrew enable".to_string(),
             ),
             ShimEntryKind::BrokenSymlink => (
                 "broken symlink".to_string(),
                 format!(
-                    "cargo shim symlink at {shim_display}/cargo has a missing or non-executable target; run shardc enable"
+                    "cargo shim symlink at {shim_display}/cargo has a missing or non-executable target; run cratecrew enable"
                 ),
             ),
             ShimEntryKind::StaleSymlink => (
                 "stale symlink".to_string(),
                 format!(
-                    "cargo shim symlink at {shim_display}/cargo points to a different shardc binary; run shardc enable"
+                    "cargo shim symlink at {shim_display}/cargo points to a different shardc binary; run cratecrew enable"
                 ),
             ),
             _ => unreachable!(),
@@ -195,7 +195,7 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
                 label: "Cargo shim".to_string(),
                 status: CheckStatus::Warn,
                 primary,
-                meta: Some("run shardc enable".to_string()),
+                meta: Some("run cratecrew enable".to_string()),
                 detail: Some(detail),
                 fix_id: Some(FIX_CARGO_SHIM_REPAIR.to_string()),
             },
@@ -237,7 +237,7 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
                 primary: "shadowed on PATH".to_string(),
                 meta: Some(meta),
                 detail: Some(format!(
-                    "cargo shim exists at {shim_display} but another cargo ({other}) precedes it on PATH; run shardc enable or use shardc cargo ..."
+                    "cargo shim exists at {shim_display} but another cargo ({other}) precedes it on PATH; run cratecrew enable or use cratecrew cargo ..."
                 )),
                 fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
             },
@@ -250,9 +250,9 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
                 label: "Cargo shim".to_string(),
                 status: CheckStatus::Warn,
                 primary: "passthrough (unconfigured)".to_string(),
-                meta: Some("run shardc login or create config.toml".to_string()),
+                meta: Some("run cratecrew login or create config.toml".to_string()),
                 detail: Some(
-                    "cargo shim is on PATH but inactive (passthrough) until you run shardc login or create config.toml".to_string(),
+                    "cargo shim is on PATH but inactive (passthrough) until you run cratecrew login or create config.toml".to_string(),
                 ),
                 fix_id: None,
             },
@@ -300,7 +300,7 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
         let tp_vars = format_kv(&facts.third_party_wrapper_vars);
         let raw_vars = format_kv(&facts.raw_rustc_wrapper_vars);
         let warning = format!(
-            "detected competing third-party wrapper env var(s) ({tp_vars}) and raw wrapper env var(s) pointing to shardc ({raw_vars}); these conflict with or bypass the shardc cargo shim"
+            "detected competing third-party wrapper env var(s) ({tp_vars}) and raw wrapper env var(s) pointing to shardc ({raw_vars}); these conflict with or bypass the cratecrew cargo shim"
         );
         (
             Some(warning.clone()),
@@ -345,7 +345,7 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
             .collect::<Vec<_>>()
             .join(", ");
         let warning = format!(
-            "detected raw wrapper env var(s) pointing to shardc ({vars}); setting RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER, CARGO_BUILD_RUSTC_WRAPPER, or CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER directly bypasses shardc cargo -j scaling, thin ./target, C/C++ caching, and rustdoc hydration"
+            "detected raw wrapper env var(s) pointing to shardc ({vars}); setting RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER, CARGO_BUILD_RUSTC_WRAPPER, or CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER directly bypasses cratecrew cargo -j scaling, thin ./target, C/C++ caching, and rustdoc hydration"
         );
         (
             Some(warning.clone()),
@@ -567,9 +567,7 @@ pub(crate) fn inspect_agent_env(
             let name_matches = p
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| {
-                    crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc")
-                });
+                .is_some_and(crate::platform::is_client_exe_name);
             let canon_matches = current_exe_canon.as_deref().is_some_and(|exe| {
                 let resolved = if p.is_relative() {
                     cwd.join(p)
@@ -1425,7 +1423,7 @@ fn evaluate_setup_config(
                         primary: "no config.toml found".to_string(),
                         meta: Some("using defaults".to_string()),
                         detail: Some(
-                            "no config.toml found (using defaults; run `shardc login` or set SHARDC_COORDINATOR)"
+                            "no config.toml found (using defaults; run `cratecrew login` or set SHARDC_COORDINATOR)"
                                 .to_string(),
                         ),
                         fix_id: Some(FIX_LOGIN_OR_CONFIGURE.to_string()),
@@ -1779,10 +1777,10 @@ fn evaluate_cluster_endpoint_check(
             status: CheckStatus::Warn,
             primary: coord_url,
             meta: Some(format!(
-                "{proto_scheme} · {rtt_ms:.1}ms RTT · CLI v{cli_display} < v{tv} (run 'shardc update')"
+                "{proto_scheme} · {rtt_ms:.1}ms RTT · CLI v{cli_display} < v{tv} (run 'cratecrew update')"
             )),
             detail: Some(format!(
-                "latest CLI v{tv} available (current v{cli_display}{coord_tag}); run 'shardc update'"
+                "latest CLI v{tv} available (current v{cli_display}{coord_tag}); run 'cratecrew update'"
             )),
             fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
         },
@@ -2027,7 +2025,7 @@ async fn inspect_cluster_section(
             label: "Account".to_string(),
             status: CheckStatus::Fail,
             primary: format!("account suspended (tenant {tenant})"),
-            meta: Some("check billing at https://shardc.dev/dashboard".to_string()),
+            meta: Some("ask your coordinator's admin".to_string()),
             detail: None,
             fix_id: Some(FIX_UPGRADE_ACCOUNT.to_string()),
         });
@@ -2049,7 +2047,7 @@ async fn inspect_cluster_section(
             label: "Account".to_string(),
             status: CheckStatus::Fail,
             primary: format!("free trial limit reached (tenant {tenant})"),
-            meta: Some("upgrade at https://shardc.dev/dashboard".to_string()),
+            meta: Some("ask your coordinator's admin to raise it".to_string()),
             detail: None,
             fix_id: Some(FIX_UPGRADE_ACCOUNT.to_string()),
         });
@@ -2598,7 +2596,7 @@ async fn collect_doctor_report_with_env(
         Ok(exe) => {
             let exe_canon = crate::platform::canonicalize_clean(&exe).unwrap_or(exe);
             let exe_display = exe_canon.display().to_string();
-            match first_executable_on_path(&cwd, path_env.as_deref(), "shardc") {
+            match first_executable_on_path(&cwd, path_env.as_deref(), "cratecrew") {
                 None => DoctorCheckV2 {
                     id: "setup.binary".to_string(),
                     label: "Binary".to_string(),
@@ -3905,7 +3903,7 @@ HOST_CC = "musl-gcc"
         );
         let meta = warn_from_latest.meta.as_deref().unwrap_or("");
         assert!(meta.contains("v0.3.8"), "meta: {meta}");
-        assert!(meta.contains("run 'shardc update'"), "meta: {meta}");
+        assert!(meta.contains("run 'cratecrew update'"), "meta: {meta}");
 
         // Prefers latest_client_version even when coordinator_version is newer than CLI.
         let pass_when_latest_matches = evaluate_cluster_endpoint_check(
@@ -3934,7 +3932,7 @@ HOST_CC = "musl-gcc"
                 .meta
                 .as_deref()
                 .unwrap_or("")
-                .contains("run 'shardc update'")
+                .contains("run 'cratecrew update'")
         );
 
         // Passes when both are None.

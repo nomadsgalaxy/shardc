@@ -50,7 +50,7 @@ fn write_nudge_state_best_effort(path: &Path, state: &UpdateNudgeState) {
 
 /// Evaluates whether a 1-line stderr update notice should be printed and, if so,
 /// updates `<data_dir>/update-check.json` and returns:
-/// `shardc v{latest} available (you have v{current}) — run: shardc update`
+/// `cratecrew v{latest} available (you have v{current}) — run: cratecrew update`
 pub fn maybe_format_update_nudge(
     data_dir: &Path,
     current_version: &str,
@@ -90,7 +90,7 @@ pub fn maybe_format_update_nudge(
     write_nudge_state_best_effort(&state_path, &next_state);
 
     Some(format!(
-        "shardc v{latest} available (you have v{current}) — run: shardc update"
+        "cratecrew v{latest} available (you have v{current}) — run: cratecrew update"
     ))
 }
 
@@ -157,7 +157,7 @@ mod tests {
         );
         assert_eq!(
             msg.as_deref(),
-            Some("shardc v0.3.7 available (you have v0.3.6) — run: shardc update")
+            Some("cratecrew v0.3.7 available (you have v0.3.6) — run: cratecrew update")
         );
 
         // Current >= latest or None returns None.
@@ -193,7 +193,7 @@ mod tests {
         );
         assert_eq!(
             first.as_deref(),
-            Some("shardc v0.3.7 available (you have v0.3.6) — run: shardc update")
+            Some("cratecrew v0.3.7 available (you have v0.3.6) — run: cratecrew update")
         );
 
         // Within 24h for the same version -> suppressed.
@@ -222,7 +222,7 @@ mod tests {
         );
         assert_eq!(
             newer.as_deref(),
-            Some("shardc v0.3.8 available (you have v0.3.6) — run: shardc update")
+            Some("cratecrew v0.3.8 available (you have v0.3.6) — run: cratecrew update")
         );
 
         // 0.3.8 is suppressed before +24h from (t0 + 60).
@@ -251,7 +251,7 @@ mod tests {
         );
         assert_eq!(
             after_24h.as_deref(),
-            Some("shardc v0.3.8 available (you have v0.3.6) — run: shardc update")
+            Some("cratecrew v0.3.8 available (you have v0.3.6) — run: cratecrew update")
         );
     }
 
@@ -273,7 +273,7 @@ mod tests {
         );
         assert_eq!(
             msg.as_deref(),
-            Some("shardc v0.3.7 available (you have v0.3.6) — run: shardc update")
+            Some("cratecrew v0.3.7 available (you have v0.3.6) — run: cratecrew update")
         );
     }
 }

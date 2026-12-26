@@ -184,7 +184,7 @@ fn print_refusal_message(action: &str, socket_path: &Path, outcome: &StopDaemonO
         }
         StopDaemonOutcome::RefusedProtocolMismatch { detail } => {
             eprintln!(
-                "refusing to {action} daemon at {}: daemon speaks an incompatible protocol ({detail}); ensure no builds are active and run `shardc daemon {action} --force`",
+                "refusing to {action} daemon at {}: daemon speaks an incompatible protocol ({detail}); ensure no builds are active and run `cratecrew daemon {action} --force`",
                 socket_path.display()
             );
         }
@@ -279,7 +279,7 @@ pub async fn run_daemon_status(
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 eprintln!(
-                    "warning: daemon at {} speaks an older or incompatible protocol ({detail}); run `shardc daemon restart --force`",
+                    "warning: daemon at {} speaks an older or incompatible protocol ({detail}); run `cratecrew daemon restart --force`",
                     socket_path.display()
                 );
             }

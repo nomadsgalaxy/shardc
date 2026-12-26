@@ -694,7 +694,7 @@ fn run() -> anyhow::Result<i32> {
                         } => {
                             if top_idle_timeout.is_some() {
                                 anyhow::bail!(
-                                    "--idle-timeout is only valid for `shardc daemon` or `shardc daemon restart`"
+                                    "--idle-timeout is only valid for `cratecrew daemon` or `cratecrew daemon restart`"
                                 );
                             }
                             rt.block_on(run_daemon_status(
@@ -712,7 +712,7 @@ fn run() -> anyhow::Result<i32> {
                         } => {
                             if top_idle_timeout.is_some() {
                                 anyhow::bail!(
-                                    "--idle-timeout is only valid for `shardc daemon` or `shardc daemon restart`"
+                                    "--idle-timeout is only valid for `cratecrew daemon` or `cratecrew daemon restart`"
                                 );
                             }
                             rt.block_on(run_daemon_stop(

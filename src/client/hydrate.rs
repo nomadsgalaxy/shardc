@@ -370,7 +370,7 @@ pub fn format_cargo_hydration_summary_line(
     let details = parts.join(", ");
 
     Some(format!(
-        "shardc: hydrated {} ({} files) for {} local crate(s) ({details}). Run `shardc hydrate --why` for details.",
+        "shardc: hydrated {} ({} files) for {} local crate(s) ({details}). Run `cratecrew hydrate --why` for details.",
         crate::client::wrap::format_human_bytes(report.total_hydrated_bytes),
         report.total_hydrated_count,
         report.entries.len()
@@ -4402,7 +4402,7 @@ pub async fn run_hydrate(
     if why {
         if !target_root.exists() && explicit {
             eprintln!(
-                "shardc hydrate: path does not exist: {}",
+                "cratecrew hydrate: path does not exist: {}",
                 target_root.display()
             );
             return Ok(1);
@@ -4419,13 +4419,13 @@ pub async fn run_hydrate(
     if !target_root.exists() {
         if explicit {
             eprintln!(
-                "shardc hydrate: path does not exist: {}",
+                "cratecrew hydrate: path does not exist: {}",
                 target_root.display()
             );
             return Ok(1);
         }
         println!(
-            "shardc hydrate: 0 stubs found under {} (nothing to hydrate)",
+            "cratecrew hydrate: 0 stubs found under {} (nothing to hydrate)",
             target_root.display()
         );
         return Ok(0);
@@ -4505,7 +4505,7 @@ async fn run_hydrate_inner(
     if targets.is_empty() && pre_count == 0 && rebuilt_count == 0 {
         if !quiet {
             println!(
-                "shardc hydrate: 0 stubs found under {}",
+                "cratecrew hydrate: 0 stubs found under {}",
                 target_root.display()
             );
         }
@@ -4522,12 +4522,12 @@ async fn run_hydrate_inner(
                 let total_bytes = pre_bytes + hydrated_bytes;
                 if rebuilt_count > 0 {
                     println!(
-                        "shardc hydrate: hydrated {total_count} stub(s) ({total_bytes} bytes), rebuilt {rebuilt_count} shadow-tainted crate(s) under {}",
+                        "cratecrew hydrate: hydrated {total_count} stub(s) ({total_bytes} bytes), rebuilt {rebuilt_count} shadow-tainted crate(s) under {}",
                         target_root.display()
                     );
                 } else {
                     println!(
-                        "shardc hydrate: hydrated {total_count} stub(s) ({total_bytes} bytes) under {}",
+                        "cratecrew hydrate: hydrated {total_count} stub(s) ({total_bytes} bytes) under {}",
                         target_root.display()
                     );
                 }
@@ -5856,7 +5856,7 @@ mod tests {
         assert!(line.contains("crate_a: test uses env!(\"CARGO_MANIFEST_DIR\"), crate_b: "));
         assert!(line.contains("+1 more"));
         assert!(!line.contains("build_script_build"));
-        assert!(line.contains("Run `shardc hydrate --why` for details."));
+        assert!(line.contains("Run `cratecrew hydrate --why` for details."));
     }
 
     #[test]

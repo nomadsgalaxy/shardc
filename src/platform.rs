@@ -425,6 +425,12 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// Whether a file name is this program: `cratecrew`, or `shardc` from an install before the rename.
+pub fn is_client_exe_name(name: &str) -> bool {
+    let stem = strip_exe_suffix(name);
+    stem.eq_ignore_ascii_case("cratecrew") || stem.eq_ignore_ascii_case("shardc")
+}
+
 /// Bounded streaming check (max 256 MiB, 64 KiB chunks with 64-byte overlap) returning true iff
 /// `path` is a regular file containing BOTH static shardc markers `b"SHARDC_CARGO_SHIM_ACTIVE"`
 /// and `b"SHARDC_EXEC_STUB_V1"`. Used on Windows to distinguish a stale older `shardc.exe` shim
@@ -831,6 +837,16 @@ mod tests {
         assert!(!files_match_by_identity_or_hash(&a, &diff));
         assert!(!files_match_by_identity_or_hash(&a, &dir.path().join("missing")));
         assert!(!files_match_by_identity_or_hash(&a, &empty_dir));
+    }
+
+    #[test]
+    fn client_exe_name_accepts_the_old_and_new_command() {
+        for yes in ["cratecrew", "shardc", "Cratecrew.exe", "shardc.exe"] {
+            assert!(is_client_exe_name(yes), "{yes}");
+        }
+        for no in ["shardc-rustdoc", "cratecrew-cc", "sccache", ""] {
+            assert!(!is_client_exe_name(no), "{no}");
+        }
     }
 
     #[test]

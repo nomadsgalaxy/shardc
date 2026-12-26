@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint};
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -489,7 +489,7 @@ async fn hydration_why_records_reasons_prints_summary_and_is_read_only() {
         "expected reason in stderr summary, got:\n{test_stderr}"
     );
     assert!(
-        test_stderr.contains("shardc hydrate --why"),
+        test_stderr.contains("cratecrew hydrate --why"),
         "expected hydrate --why hint in stderr summary, got:\n{test_stderr}"
     );
 
@@ -512,12 +512,12 @@ async fn hydration_why_records_reasons_prints_summary_and_is_read_only() {
         &["--config", cfg_arg, "hydrate", "--why", "--json", target_arg],
     );
     let why_json_out = why_json_cmd.output().await.unwrap();
-    assert_output_ok(&why_json_out, "shardc hydrate --why --json");
+    assert_output_ok(&why_json_out, "cratecrew hydrate --why --json");
 
     let report: serde_json::Value = serde_json::from_slice(&why_json_out.stdout)
         .unwrap_or_else(|e| {
             panic!(
-                "expected valid JSON from `shardc hydrate --why --json`: {e}\nstdout: {}",
+                "expected valid JSON from `cratecrew hydrate --why --json`: {e}\nstdout: {}",
                 String::from_utf8_lossy(&why_json_out.stdout)
             )
         });
@@ -558,7 +558,7 @@ async fn hydration_why_records_reasons_prints_summary_and_is_read_only() {
         &["--config", cfg_arg, "hydrate", "--why", target_arg],
     );
     let why_text_out = why_text_cmd.output().await.unwrap();
-    assert_output_ok(&why_text_out, "shardc hydrate --why");
+    assert_output_ok(&why_text_out, "cratecrew hydrate --why");
     let why_text = String::from_utf8_lossy(&why_text_out.stdout);
     assert!(
         why_text.contains("Hydrated "),

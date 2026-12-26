@@ -7121,7 +7121,7 @@ fn probe_local_cargo_status(
     let (shim_active, shim_summary) = if disabled_by_env {
         (false, "disabled via SHARDC_DISABLE=1".to_string())
     } else if config.client.cargo_shim == Some(false) {
-        (false, "shim disabled (run `shardc enable`)".to_string())
+        (false, "shim disabled (run `cratecrew enable`)".to_string())
     } else {
         let path_env = std::env::var_os("PATH");
         let first_cargo =
@@ -7142,7 +7142,7 @@ fn probe_local_cargo_status(
         if points_to_shardc {
             (true, "shim active".to_string())
         } else {
-            (false, "shim not on PATH (use `shardc cargo`)".to_string())
+            (false, "shim not on PATH (use `cratecrew cargo`)".to_string())
         }
     };
 
@@ -7225,7 +7225,6 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
 
     let status = &data.status;
     let whoami = data.whoami.as_ref();
-    let is_cloud = crate::client::onboard::is_cloud_coordinator_url(&data.coordinator_url);
     let host_display = crate::client::onboard::coordinator_display_host(&data.coordinator_url);
 
     let suspended = whoami.is_some_and(|w| w.suspended);
@@ -7263,7 +7262,7 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
         out,
         "{}",
         crate::client::onboard::render_cli_card_banner(
-            "shardc status",
+            "cratecrew status",
             env!("CARGO_PKG_VERSION"),
             pill_plain,
             &pill_styled,
@@ -7411,7 +7410,7 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
         "mismatch" => {
             let _ = writeln!(
                 out,
-                "  {}!{} Local daemon    {}version mismatch (run `shardc daemon restart`){}",
+                "  {}!{} Local daemon    {}version mismatch (run `cratecrew daemon restart`){}",
                 style.yellow, style.reset, style.yellow, style.reset
             );
         }
@@ -7488,26 +7487,18 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
         if w.suspended {
             let _ = writeln!(
                 out,
-                "  {}!{} Warning         {}account is suspended (check billing: https://shardc.dev/dashboard#billing){}",
+                "  {}!{} Warning         {}account is suspended (ask your coordinator's admin){}",
                 style.yellow, style.reset, style.yellow, style.reset
             );
         }
     }
 
     let _ = writeln!(out);
-    if is_cloud {
-        let _ = writeln!(
-            out,
-            "{}Dashboard →{} {}https://shardc.dev/dashboard{}  {}·  run `shardc status --verbose` or `shardc doctor`{}",
-            style.dim, style.reset, style.cyan, style.reset, style.dim, style.reset
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "{}Tip: run `shardc status --verbose` or `shardc doctor` for full diagnostics.{}",
-            style.dim, style.reset
-        );
-    }
+    let _ = writeln!(
+        out,
+        "{}Tip: run `cratecrew status --verbose` or `cratecrew doctor` for full diagnostics.{}",
+        style.dim, style.reset
+    );
 
     out
 }
@@ -7769,7 +7760,7 @@ pub async fn collect_status_report(
             config_path,
             config_loaded: false,
             config_error: None,
-            error: Some("no config.toml found; run `shardc login` or pass --config".to_string()),
+            error: Some("no config.toml found; run `cratecrew login` or pass --config".to_string()),
             workers_online: 0,
             cluster_cores: 0,
             advertised_burst_cores: 0,
@@ -12927,7 +12918,7 @@ mod tests {
             ..Default::default()
         };
         let data = StatusCardData {
-            coordinator_url: "https://build.shardc.dev:9876".to_string(),
+            coordinator_url: "https://build.internal:9876".to_string(),
             rtt_ms: 38,
             status,
             whoami: Some(whoami),
@@ -12949,17 +12940,18 @@ mod tests {
         };
         let plain = crate::client::onboard::CliStyle::for_tty(false);
         let card = format_status_card(&data, &plain);
-        assert!(card.contains("◆ shardc status v"));
+        assert!(card.contains("◆ cratecrew status v"));
         assert!(card.contains(" READY "));
         assert!(card.contains("╭"));
         assert!(card.contains("╰"));
-        assert!(card.contains("build.shardc.dev:9876  · 38ms"));
+        assert!(card.contains("build.internal:9876  · 38ms"));
         assert!(card.contains("4 warm CPUs · bursts up to 128 CPUs  · 0 active jobs"));
         assert!(card.contains("0 B / 100 GiB · no cached builds yet"));
         assert!(card.contains("shim active · rustc 1.99.1 supported"));
         assert!(card.contains("running  · pid 4242 · up 2m5s · 1 active build"));
         assert!(card.contains("KVM microVM (zero-network) · 4x priority"));
-        assert!(card.contains("Dashboard → https://shardc.dev/dashboard"));
+        assert!(card.contains("Tip: run `cratecrew status --verbose`"));
+        assert!(!card.contains("Dashboard"));
         assert!(!card.contains("toolchains=["));
         assert!(!card.contains("speed="));
     }
@@ -13038,7 +13030,7 @@ mod tests {
 
         let card_without_stats = format_status_card(
             &StatusCardData {
-                coordinator_url: "https://build.shardc.dev:9876".to_string(),
+                coordinator_url: "https://build.internal:9876".to_string(),
                 rtt_ms: 10,
                 status: base_status.clone(),
                 whoami: None,
@@ -13063,7 +13055,7 @@ mod tests {
 
         let card_with_stats = format_status_card(
             &StatusCardData {
-                coordinator_url: "https://build.shardc.dev:9876".to_string(),
+                coordinator_url: "https://build.internal:9876".to_string(),
                 rtt_ms: 10,
                 status: base_status,
                 whoami: None,

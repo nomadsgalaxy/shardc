@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint};
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -483,7 +483,7 @@ pub fn combined() -> i32 {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&build_out, "m3b shardc cargo build");
+    assert_output_ok(&build_out, "m3b cratecrew cargo build");
 
     let thin_debug = ws.path().join("target/shardc/debug");
     let app_bin = thin_debug.join("app");
@@ -499,7 +499,7 @@ pub fn combined() -> i32 {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&doc_out, "m3b shardc cargo doc --no-deps");
+    assert_output_ok(&doc_out, "m3b cratecrew cargo doc --no-deps");
 
     let doctest_out = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "test", "--doc"])
@@ -507,7 +507,7 @@ pub fn combined() -> i32 {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&doctest_out, "m3b shardc cargo test --doc");
+    assert_output_ok(&doctest_out, "m3b cratecrew cargo test --doc");
     let doctest_stdout = String::from_utf8_lossy(&doctest_out.stdout);
     assert!(
         doctest_stdout.contains("1 passed"),
@@ -568,7 +568,7 @@ pub fn combined() -> i32 {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&rebuild_out, "second m3b shardc cargo build");
+    assert_output_ok(&rebuild_out, "second m3b cratecrew cargo build");
     let rebuild_stderr = String::from_utf8_lossy(&rebuild_out.stderr);
     assert!(
         !rebuild_stderr.contains("Compiling "),

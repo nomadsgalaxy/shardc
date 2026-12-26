@@ -60,7 +60,7 @@ pub enum Invocation {
 }
 
 #[derive(Debug, Clone, clap::Parser)]
-#[command(name = "shardc", version, about = "Distributed Rust compilation")]
+#[command(name = "cratecrew", version = env!("CRATECREW_VERSION"), about = "Distributed Rust compilation")]
 pub struct Cli {
     #[arg(long, global = false)]
     pub config: Option<PathBuf>,
@@ -397,12 +397,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Disable the passive `cargo` PATH shim (explicit `shardc cargo` still works).
+    /// Disable the passive `cargo` PATH shim (explicit `cratecrew cargo` still works).
     Disable {
         #[arg(long)]
         json: bool,
     },
-    /// Update the shardc CLI to the latest (or a specific) GitHub release.
+    /// Update the cratecrew CLI to the latest (or a specific) GitHub release.
     Update {
         /// Specific release tag to install (e.g. "v0.3.6" or "0.3.6"). Defaults to latest.
         #[arg(long)]
@@ -417,7 +417,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Uninstall shardc, remove its passive cargo shim and shell PATH entries, and stop the local daemon.
+    /// Uninstall cratecrew, remove its passive cargo shim and shell PATH entries, and stop the local daemon.
     Uninstall {
         /// Also remove configuration and credentials (~/.config/shardc or ~/Library/Application Support/shardc).
         #[arg(long)]
@@ -445,7 +445,7 @@ pub enum Command {
 
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum DaemonCommand {
-    /// Show live status of the local shardc daemon
+    /// Show live status of the local cratecrew daemon
     Status {
         /// Output daemon info as JSON
         #[arg(long)]
@@ -457,7 +457,7 @@ pub enum DaemonCommand {
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
     },
-    /// Gracefully stop the local shardc daemon
+    /// Gracefully stop the local cratecrew daemon
     Stop {
         /// Stop even if active builds or client connections exist, or if the daemon speaks an older protocol
         #[arg(long)]
@@ -469,7 +469,7 @@ pub enum DaemonCommand {
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
     },
-    /// Gracefully restart the local shardc daemon
+    /// Gracefully restart the local cratecrew daemon
     Restart {
         /// Restart even if active builds or client connections exist, or if the daemon speaks an older protocol
         #[arg(long)]

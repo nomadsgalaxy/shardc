@@ -10,7 +10,7 @@ use std::time::Duration;
 use shardc::client::daemon::DaemonClient;
 use tempfile::TempDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const FAKE_CARGO_SCRIPT: &str = "\
 #!/bin/sh
@@ -230,7 +230,7 @@ fn assert_intercepted(
         .map(String::as_str)
         .unwrap_or_default();
     assert!(
-        wrapper.ends_with("shardc") && !wrapper.ends_with("/cargo"),
+        wrapper.ends_with("cratecrew") && !wrapper.ends_with("/cargo"),
         "{context}: expected canonical shardc RUSTC_WRAPPER, got {wrapper:?} in {kv:?}"
     );
     assert_eq!(
@@ -327,7 +327,7 @@ async fn cargo_shim_enable_disable_cli_and_env_override() {
     let mut disable_cmd = env.clean_command(Path::new(SHARDC_BIN));
     disable_cmd.args(["disable", "--json"]);
     let disable_out = run_cmd(disable_cmd).await;
-    assert_exit_zero(&disable_out, "shardc disable --json");
+    assert_exit_zero(&disable_out, "cratecrew disable --json");
     let disable_json: serde_json::Value =
         serde_json::from_slice(&disable_out.stdout).expect("parse disable JSON");
     assert_eq!(disable_json["enabled"].as_bool(), Some(false));
@@ -351,7 +351,7 @@ async fn cargo_shim_enable_disable_cli_and_env_override() {
         .arg(&fresh_shim_dir)
         .arg("--json");
     let enable_out = run_cmd(enable_cmd).await;
-    assert_exit_zero(&enable_out, "shardc enable --shim-dir --json");
+    assert_exit_zero(&enable_out, "cratecrew enable --shim-dir --json");
     let enable_json: serde_json::Value =
         serde_json::from_slice(&enable_out.stdout).expect("parse enable JSON");
     assert_eq!(enable_json["enabled"].as_bool(), Some(true));

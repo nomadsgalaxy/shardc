@@ -567,7 +567,7 @@ mod bin_exe_e2e {
 
     use super::TestCoordinator;
 
-    const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+    const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
     const SANITIZED_ENV_VARS: &[&str] = &[
         "RUSTFLAGS",

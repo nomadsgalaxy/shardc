@@ -1177,7 +1177,7 @@ pub(crate) async fn run_shardc_cargo_build(
     }
 
     let start = Instant::now();
-    let child = cmd.spawn().context("failed to spawn shardc cargo build")?;
+    let child = cmd.spawn().context("failed to spawn cratecrew cargo build")?;
     #[cfg(unix)]
     let pid = child.id();
 
@@ -1188,7 +1188,7 @@ pub(crate) async fn run_shardc_cargo_build(
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             elapsed_ms: start.elapsed().as_millis() as u64,
         }),
-        Ok(Err(err)) => Err(err).context("failed waiting for shardc cargo build"),
+        Ok(Err(err)) => Err(err).context("failed waiting for cratecrew cargo build"),
         Err(_elapsed) => {
             #[cfg(unix)]
             if let Some(pgid) = pid

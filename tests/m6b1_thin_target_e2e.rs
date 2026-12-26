@@ -37,7 +37,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 use walkdir::WalkDir;
 
-const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_cratecrew");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -1285,7 +1285,7 @@ pub fn compute() -> i32 {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&check_out, "shardc cargo check");
+    assert_output_ok(&check_out, "cratecrew cargo check");
 
     let ext_a_rmetas = find_crate_artifacts(&thin_target_debug_profile, "ext_lib_a", "rmeta");
     let ext_b_rmetas = find_crate_artifacts(&thin_target_debug_profile, "ext_lib_b", "rmeta");
@@ -1304,7 +1304,7 @@ pub fn compute() -> i32 {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&doc_out, "shardc cargo doc --no-deps");
+    assert_output_ok(&doc_out, "cratecrew cargo doc --no-deps");
 
     for p in ext_a_rmetas.iter().chain(ext_b_rmetas.iter()) {
         assert_is_stub(p);
@@ -1318,7 +1318,7 @@ pub fn compute() -> i32 {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&lib_build_out, "shardc cargo build --lib before doctest");
+    assert_output_ok(&lib_build_out, "cratecrew cargo build --lib before doctest");
 
     let ext_a_rlibs = find_crate_artifacts(&thin_target_debug_profile, "ext_lib_a", "rlib");
     let ext_b_rlibs = find_crate_artifacts(&thin_target_debug_profile, "ext_lib_b", "rlib");
@@ -1341,7 +1341,7 @@ pub fn compute() -> i32 {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&doctest_out, "shardc cargo test --doc");
+    assert_output_ok(&doctest_out, "cratecrew cargo test --doc");
     let doctest_stdout = String::from_utf8_lossy(&doctest_out.stdout);
     assert!(
         doctest_stdout.contains("1 passed"),
@@ -1373,7 +1373,7 @@ pub fn compute() -> i32 {
             .output()
             .await
             .unwrap();
-        assert_output_ok(&clean_out, "shardc cargo clean before clippy");
+        assert_output_ok(&clean_out, "cratecrew cargo clean before clippy");
 
         let st_before_clippy = coord.status().await;
         proxy.clear_observations().await;
@@ -1385,7 +1385,7 @@ pub fn compute() -> i32 {
             .output()
             .await
             .unwrap();
-        assert_output_ok(&clippy_out, "shardc cargo clippy");
+        assert_output_ok(&clippy_out, "cratecrew cargo clippy");
 
         let st_after_clippy = coord.status().await;
         let lookups_before =
@@ -1518,7 +1518,7 @@ async fn e2e_thin_target_shardc_hydrate_materializes_all_stubs_preserving_mtime(
         .output()
         .await
         .unwrap();
-    assert_output_ok(&hydrate_out, "shardc hydrate");
+    assert_output_ok(&hydrate_out, "cratecrew hydrate");
 
     // Zero MRSTUB01 stubs must remain anywhere under target/shardc/.
     for entry in WalkDir::new(&thin_target_root)
