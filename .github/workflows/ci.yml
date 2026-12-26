@@ -47,6 +47,8 @@ jobs:
           # The clang tests look for these names.
           sudo ln -sf clang-23 /usr/bin/clang
           sudo ln -sf clang++-23 /usr/bin/clang++
+          # Ubuntu blocks the user namespaces that the sandbox tests need.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Install script, release workflow and Dockerfiles
         run: bash scripts/test_packaging.sh
@@ -54,7 +56,7 @@ jobs:
       - name: Tests
         run: python3 scripts/ci_test.py
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: test-logs

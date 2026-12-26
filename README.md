@@ -19,6 +19,7 @@ I build a large Rust workspace across a few desktops and laptops that people are
 ## What to expect
 
 - I only run it on x86_64 Linux. The macOS and Windows code from the original is still here, but I don't test it.
+- Every push runs the test suite with Rust 1.99.1. Some tests fail there, and most of those came with the original. They're listed in [`.github/known-failures.txt`](.github/known-failures.txt), and any other failure makes the run fail.
 - My workers run without a sandbox, so a build job has the same access as the user running the worker. Only use that setup on machines and with code you trust.
 - Give every cluster a token, and don't put the coordinator on the public internet.
 - The settings, environment variables and config folder still use the `shardc` name, so an existing setup keeps working.

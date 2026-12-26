@@ -34,13 +34,18 @@ def build(extra):
     return found
 
 
+def log_path(name):
+    # GitHub refuses artifacts with these characters in a file name.
+    return LOGS / f"{name.replace('::', '.').replace('*', 'all')}.log"
+
+
 def run(target, exe, args, log_name):
     """Runs one test executable and returns its failed tests, or ["*"] if it died or hung."""
     env = dict(os.environ, CARGO_MANIFEST_DIR=str(ROOT))
     # These settings are for building the tests. The tests run cargo themselves and expect its defaults.
     for name in ("CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL"):
         env.pop(name, None)
-    log = LOGS / f"{log_name}.log"
+    log = log_path(log_name)
     with open(log, "wb") as fh:
         try:
             code = subprocess.run([exe, *args], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -78,7 +83,7 @@ def main():
     for target, name, exe in failed:
         if (target, name) in known:
             continue
-        again = run(target, exe, [] if name == "*" else ["--exact", name], f"{target}.{name}.retry".replace("*", "all"))
+        again = run(target, exe, [] if name == "*" else ["--exact", name], f"{target}.{name}.retry")
         (new if again else fixed).append((target, name))
     print(f"\n{len(targets)} test programs, {len(failed)} failed tests, {len(failed) - len(new) - len(fixed)} of them known")
     for target, name in fixed:
@@ -87,8 +92,7 @@ def main():
         print(f"known failure that passed: {target} {name}")
     for target, name in new:
         print(f"NEW FAILURE: {target} {name}")
-        log = LOGS / f"{target}.{name}.retry.log".replace("*", "all")
-        print("\n".join(log.read_text(errors="replace").splitlines()[-40:]))
+        print("\n".join(log_path(f"{target}.{name}.retry").read_text(errors="replace").splitlines()[-40:]))
     sys.exit(bool(new))
 
 
