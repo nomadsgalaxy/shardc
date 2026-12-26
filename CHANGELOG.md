@@ -1,8 +1,35 @@
 # Changelog
 
-All notable changes to `shardc` are documented in this file.
+All notable changes are documented in this file. Everything from 1.2.0 down is the history of the original shardc.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2026.12.0] - 2026-12-25
+
+This is the first release of cratecrew, a source-available fork of [shardc](https://github.com/cetra-ai/shardc). It isn't affiliated with or endorsed by the original project. It's based on shardc 1.2.0 plus the changes on its main branch up to `0fe690b`. The license is unchanged: see [LICENSE.md](https://github.com/nomadsgalaxy/cratecrew/blob/main/LICENSE.md).
+
+### Added
+- The coordinator can place jobs by memory. You set a budget per worker and an expected peak per crate, and a job only goes to a worker with enough room left.
+- `no_wait_workers` lists workers that take jobs when they have room but that no job waits for.
+- `cratecrew --version` also prints the commit it was built from.
+
+### Changed
+- The command and the release files are called `cratecrew`. Settings, `SHARDC_*` variables, the `~/.config/shardc` folder and the network protocol are the same, so an existing setup keeps working, and a cargo config or shim that still says `shardc` is recognized.
+- `cratecrew update` and the install script only use releases from this repository. When there's no matching release, they tell you to build from source.
+- `cratecrew login` and the GitHub action need a coordinator address. They no longer fall back to the original's hosted service, and links to its billing and dashboard are gone.
+- Versions are numbered by year and month.
+- A job only waits for an online worker that has the memory for it.
+- The coordinator reads its cache with several threads when it starts.
+
+### Fixed
+- The client refuses a compiled library that contains a path from the worker's temporary job folder, and compiles that crate locally.
+- Early metadata and the final library always come from the same compile. The build stops with an error if they don't match.
+- Macros that can't read your source tree on a worker, and generated code that names sources by absolute path, are handled or compiled locally.
+- A remote compile that failed because of a substituted dependency is tried again locally.
+- Workers are no longer treated as gone when it was the coordinator that stalled.
+
+### Removed
+- There are no macOS, ARM or Windows releases and no container images. The code is still there, but I don't test it.
 
 ## [1.2.0] - 2026-12-18
 
@@ -44,6 +71,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial stable release of `shardc` distributed Rust & C/C++ compilation, intra-crate LLVM CGU sharding on stock `rustc` + `libLLVM.so`, thin `./target` stubs, macOS Apple Silicon remote cross-compilation to Linux workers, Linux namespace / KVM microVM sandboxing, and tiered S3 CAS.
 
+[2026.12.0]: https://github.com/nomadsgalaxy/cratecrew/releases/tag/v2026.12.0
 [1.2.0]: https://github.com/cetra-ai/shardc/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/cetra-ai/shardc/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/cetra-ai/shardc/releases/tag/v1.0.0

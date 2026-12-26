@@ -1,195 +1,128 @@
-<div align="center">
+# cratecrew
 
-<a href="https://shardc.dev">
-  <img src="docs/assets/banner.png" alt="shardc: Distributed Rust compilation · Shared cloud cache · Official rustc + LLVM" width="100%" />
-</a>
+cratecrew is a distributed compiler for Rust, for people who want to build on their own machines. You run `cargo` as usual on one computer, and each `rustc` call goes to whichever machine on your network has room for it, with one shared cache behind all of them.
 
-[![shardc Cloud](https://img.shields.io/badge/Cloud-Start_7--Day_Free_Trial-f97316?style=flat-square&labelColor=18181b)](https://shardc.dev/#pricing)
-[![Platforms](https://img.shields.io/badge/Platforms-Linux_%26_macOS_Silicon-27272a?style=flat-square&labelColor=18181b)](#start-in-60-seconds)
-[![License](https://img.shields.io/badge/License-FSL--1.1--ALv2-27272a?style=flat-square&labelColor=18181b)](LICENSE.md)
+It's a fork of [shardc](https://github.com/cetra-ai/shardc) by SEBASTIENCS, who designed it and wrote nearly all of the code. This project isn't affiliated with or endorsed by them. If you want the hosted service, macOS workers or support, use the original.
 
-[**7-Day Free Trial**](https://shardc.dev/#pricing) &nbsp;·&nbsp;
-[**Benchmarks**](#real-world-benchmarks) &nbsp;·&nbsp;
-[**GitHub Actions**](#github-actions-ci-3-lines) &nbsp;·&nbsp;
-[**Pricing**](#pricing) &nbsp;·&nbsp;
-[**Self-Host ($0)**](#self-host-on-your-own-servers-0-forever)
+## Why I forked it
 
-<br />
+I build a large Rust workspace across a few desktops and laptops that people are also using. The original places jobs by free CPU cores, and my machines kept running out of memory long before they ran out of cores. I also hit a few cases where a remote build gave a different result than a local one. I fixed those for myself, and this is where the fixes live.
 
-**Cut local &amp; CI Rust builds by up to 46x and shrink `./target` by up to 88%.**<br />
-Burst up to **512 cloud CPUs** with intra-crate LLVM CGU sharding, remote linking, and one shared cache across GitHub Actions, dev laptops, and parallel AI worktrees. Stock `rustc` + LLVM. Zero `Cargo.toml` changes.
+## What's different
 
-</div>
+- **Jobs are placed by memory.** You give each worker a memory budget and list the crates you know are large. A crate only goes to a worker with enough room left, and it compiles locally if no worker has it.
+- **Nothing waits for a machine that can't help.** A job only waits for an online worker that could actually take it.
+- **Temporary worker paths are refused.** If a compiled library contains a path from the worker's job folder, the client throws it away and compiles that crate locally. Otherwise that path ends up in the shared cache, and tests in your next checkout can't find their files.
+- **Early metadata and the final library come from the same compile.** If they don't match, the build stops with an error, and you don't get a library that breaks something later.
+- **More crates recover on their own.** Macros that read your source tree and generated code with absolute paths are handled or retried locally.
 
----
+## What to expect
 
-## Real-World Benchmarks
+- I only run it on x86_64 Linux. The macOS and Windows code from the original is still here, but I don't test it.
+- My workers run without a sandbox, so a build job has the same access as the user running the worker. Only use that setup on machines and with code you trust.
+- Give every cluster a token, and don't put the coordinator on the public internet.
+- The settings, environment variables and config folder still use the `shardc` name, so an existing setup keeps working.
 
-<p align="center">
-  <a href="https://shardc.dev/#pricing">
-    <img src="docs/assets/benchmarks.png" alt="shardc Rust compilation benchmarks: 4-core CI vs 484-core shardc Cloud on datafusion, typst, rust-analyzer, and oxc" width="100%" />
-  </a>
-</p>
+## Getting started
 
-<details>
-<summary><strong>Full benchmark table (4c CI, 8t local &amp; 484c shardc: first-ever 0% cache &amp; shared cache on empty ./target)</strong></summary>
+### Install a release
 
-<br />
-
-| Project | 4c CI | 8t Local | First-ever (0% cache) | Shared cache (empty `./target`) | Local `./target` |
-|---|---:|---:|---:|---:|---:|
-| **typst**<br><sub>`dev-fast`</sub> | 7m&nbsp;10s | 5m&nbsp;41s | **1m&nbsp;50s** *(3.9x)* | **12.0s** *(36x)* | 8.0&nbsp;GB → **1.1&nbsp;GB** |
-| **datafusion**<br><sub>`release-nonlto`</sub> | 9m&nbsp;50s | 7m&nbsp;38s | **3m&nbsp;16s** *(3.0x)* | **15.6s** *(38x)* | 2.1&nbsp;GB → **636&nbsp;MB** |
-| **rust-analyzer**<br><sub>`--release`</sub> | 3m&nbsp;12s | 2m&nbsp;29s | **1m&nbsp;37s** *(2.0x)* | **4.2s** *(46x, beats `kache` 6.5s)* | 734&nbsp;MB → **102&nbsp;MB** |
-| **oxc (oxlint)**<br><sub>`dev + cdylib`</sub> | 1m&nbsp;25s | 1m&nbsp;21s | **50.6s** *(1.7x)* | **4.9s** *(17x)* | 2.4&nbsp;GB → **277&nbsp;MB** *(-88%)* |
-
-</details>
-
----
-
-## Start in 60 Seconds
-
-### `shardc Cloud` (7-day free trial, no card required)
-
-Skip managing build servers, toolchains, and cache disks. **[shardc Cloud](https://shardc.dev)** gives your whole team instant access to **up to 512 cloud CPUs**, a shared cloud cache (CAS), remote linking, and live crate-by-crate build waterfalls in 60 seconds:
+Releases are built for x86_64 Linux only. The installer checks the download against its SHA-256 checksum, puts `cratecrew` in `~/.local/bin`, and adds a small `cargo` shim to your `PATH` so that plain `cargo build` uses the cluster. Add `--no-shim` if you only want the binary.
 
 ```bash
-# 1. Install CLI + cargo shim (macOS Apple Silicon & Linux)
-curl -fsSL https://shardc.dev/install.sh | sh
-
-# 2. Sign in and verify setup (7-day free trial, no credit card required)
-shardc login && shardc doctor
-
-# 3. Run normal cargo commands across your terminal, AI agents, and worktrees
-cargo build --release
-
-# 4. Wipe local ./target and watch the shared cloud cache rebuild in seconds
-cargo clean && cargo build --release
+curl -fsSL https://raw.githubusercontent.com/nomadsgalaxy/cratecrew/main/scripts/install.sh | sh
 ```
 
-### GitHub Actions CI (3 lines)
+`cratecrew update` installs newer releases from this repository. If there's no matching release, it tells you to build from source.
 
-Drop 3 lines into your workflow to end GitHub Actions' **10 GB `actions/cache` eviction cliff** and share the exact same remote cache and cloud CPUs between CI runners, developer laptops, and AI worktrees:
+### Build from source
 
-```yaml
-- uses: actions/checkout@v4
-- uses: dtolnay/rust-toolchain@stable
-- uses: cetra-ai/shardc/.github/actions/setup-shardc@v1
-  with:
-    token: ${{ secrets.SHARDC_TOKEN }}
-- run: cargo test --release
+You need a current stable Rust toolchain and `protoc`.
+
+```bash
+git clone https://github.com/nomadsgalaxy/cratecrew
+cd cratecrew
+cargo build --release --locked
+install -Dm755 target/release/cratecrew ~/.local/bin/cratecrew
 ```
 
----
+The repository uses SHA-256 object names, so you need Git 2.29 or newer to clone it.
 
-## Pricing
+### Set up a cluster
 
-Flat team pricing with **unlimited seats, AI agent worktrees, and CI runners**. Stop paying **$1,500+/mo** in metered GitHub Actions minutes and idle engineer wait time.
+1. Put `cratecrew` on every machine, and make one token file that they all share. Copy it to each machine and keep it readable only by you.
 
-> [!IMPORTANT]
-> **Founding Teams Offer (First 10 Teams):** Lock in **50% off Pro or Scale for 6 months**, a free 2-week CI migration pilot on your real repo, and a direct Slack channel with the founder. [Claim a Founding Team spot →](https://shardc.dev/#pricing)
+   ```bash
+   mkdir -p ~/.config/shardc
+   (umask 077; openssl rand -hex 32 > ~/.config/shardc/token)
+   ```
 
-| Plan | Price | Cloud CPUs | Shared CAS | Highlights |
-|---|---:|---:|---:|---|
-| **Starter** | **$49/mo** | 32 CPUs | 20 GiB | 7-day free trial, unlimited seats & worktrees |
-| **Pro / Team** | **$199/mo** | 128 CPUs | 100 GiB | 4x queue priority, unlimited CI runners & seats |
-| **Scale** | **$699/mo** | 512 CPUs | 500 GiB | 16x top queue priority, maximum cold-build burst |
-| **Enterprise / BYOC** | Custom | Dedicated | Dedicated | Single-tenant or BYOC in your VPC (AWS, GCP, Azure, Hetzner, bare-metal) · [2-week free async pilot](https://shardc.dev/enterprise) |
+2. Start the coordinator on a machine that's always on. Use that machine's own address, so it doesn't listen on networks you didn't mean.
 
-No vendor lock-in: `shardc` is source-available (`FSL-1.1-ALv2`) and [self-hostable for $0 forever](#self-host-on-your-own-servers-0-forever).
+   ```bash
+   cratecrew coordinator --listen 192.168.1.10:9876 --auth-token-file ~/.config/shardc/token
+   ```
 
----
+3. On every other machine, write `~/.config/shardc/config.toml`. The last line in each section allows the token over plain HTTP, which is only reasonable on a network you trust. Use TLS everywhere else (`--tls-cert` and `--tls-key` on the coordinator, and an `https://` address here).
 
-## Why Teams Switch to `shardc`
+   ```toml
+   [client]
+   coordinator_url = "http://192.168.1.10:9876"
+   auth_token_file = "/home/you/.config/shardc/token"
+   allow_insecure_http_token = true
 
-- **Up to 3.9x faster true cold builds, up to 46x faster clean rebuilds**<br />
-  `shardc` fans out independent crates across workers, splits giant single crates across servers via **LLVM CGU sharding**, and links remotely.
+   [worker]
+   coordinator_url = "http://192.168.1.10:9876"
+   auth_token_file = "/home/you/.config/shardc/token"
+   allow_insecure_http_token = true
+   ```
 
-- **One shared cache across CI, laptops, and 5+ parallel AI worktrees**<br />
-  Intermediate `.rlib` and `.rmeta` artifacts stay in the remote CAS while the client writes **108-byte stubs** locally, cutting `./target` by up to **88%** so you can run 5+ Claude Code / Codex / Cursor worktrees without burning **200+ GB** of SSD or melting your laptop fans.
+4. Start `cratecrew worker` on each machine that should compile. Workers need the same Rust toolchain as the machine that starts the build.
 
-- **Zero risk, zero `Cargo.toml` changes**<br />
-  Workers run the exact official `rustc` + LLVM inside hardware-isolated **KVM microVMs** for Linux and macOS Silicon. `build.rs` stays local, and offline or unsupported flags automatically fall back to local `rustc`, so a build never breaks.
+5. Run `cratecrew doctor` on the machine you build from. It checks the setup and tells you what's missing. Then run `cratecrew cargo build` in any Rust workspace.
 
-- **No vendor lock-in**<br />
-  Start on `shardc Cloud` in 60 seconds; move to BYOC or self-host on your own Linux servers for **$0** anytime.
+### Place jobs by memory
 
-See the **[interactive architecture diagram](https://shardc.dev/#how-it-works)** for how crate fan-out, LLVM CGU sharding, KVM microVMs, and thin `./target` work end to end.
+Add this to the coordinator's `config.toml`. The names under `worker_memory_mb` are worker IDs, and all sizes are in MB.
 
----
+```toml
+[coordinator]
+# What a crate is assumed to need if it isn't listed below
+default_job_memory_mb = 512
+# What one piece of a crate that is split across workers is assumed to need
+codegen_piece_memory_mb = 1600
+# Workers that take jobs when they have room, but that no job waits for
+no_wait_workers = ["desk"]
 
-## How `shardc` compares
+# How much memory each worker may hand out. A worker that isn't listed has no limit.
+[coordinator.worker_memory_mb]
+desk = 8000
+build-box = 48000
 
-| Capability | `shardc` | `kache` | `sccache` | `actions/cache` |
-|---|---|---|---|---|
-| Compiles misses on remote CPUs | ✅ **Remote (512+ CPUs)** | ❌ Local CPU | ❌ Local CPU | ❌ 4-core runner |
-| Splits giant crates across servers | ✅ **Multi-server CGU** | ❌ Single machine | ❌ Single machine | ❌ Single runner |
-| Thin local `./target` (up to -88%) | ✅ **108-byte stubs** | ⚠️ Local reflinks | ❌ Full `./target` | ❌ Full tar download |
-| Shared cache: Laptop ↔ Worktrees ↔ CI | ✅ **Built-in** | ⚠️ DIY S3 / GCS | ⚠️ DIY S3 / Redis | ❌ CI only (10 GB) |
-| Caches proc-macros & C/C++ deps | ✅ **Automatic** | ✅ Supported | ⚠️ Misses macros | ⚠️ Manual & fragile |
-| Hardware KVM microVM isolation | ✅ **Built-in** | ❌ Local host | ⚠️ DIY namespaces | ⚠️ CI VM only |
-| Self-hostable for $0 | ✅ **FSL-1.1-ALv2** | ✅ Yes | ✅ Apache-2.0 | ❌ GitHub only |
+# The peak memory of your large crates. Add ":test" or ":clippy" for that kind of compile only.
+[coordinator.crate_memory_mb]
+my_large_crate = 6000
+"my_large_crate:test" = 9000
+```
 
-Detailed breakdowns: [shardc vs sccache](https://shardc.dev/vs/sccache) · [shardc vs kache](https://shardc.dev/vs/kache) · [shardc vs NativeLink](https://shardc.dev/vs/nativelink) · [shardc for GitHub Actions](https://shardc.dev/for/github-actions)
+## Coding agents
 
----
-
-## AI Coding Agents (MCP Server & Skill)
-
-`shardc` ships a native local `stdio` JSON-RPC 2.0 MCP server (`shardc mcp`) with zero Node.js or runtime dependencies, plus a portable Agent Skill at [`skills/shardc/SKILL.md`](skills/shardc/SKILL.md) for **Claude Code**, **Codex**, **Cursor**, and **Antigravity**.
-
-Add `shardc` to your agent's MCP config:
+`cratecrew mcp` is a local MCP server for coding agents, and [`skills/cratecrew/SKILL.md`](skills/cratecrew/SKILL.md) is a matching skill. Add the server to your agent's MCP config:
 
 ```json
 {
   "mcpServers": {
-    "shardc": {
-      "command": "shardc",
+    "cratecrew": {
+      "command": "cratecrew",
       "args": ["mcp"]
     }
   }
 }
 ```
 
-Global flags such as `--config <PATH>` must appear before `mcp` (for example `["--config", "/path/to/config.toml", "mcp"]`).
+It has three tools: `shardc_status` shows the cluster's state, `shardc_cargo` runs cargo build, test, check, clippy, bench and doc commands with a time limit, and `shardc_doctor` runs the same checks as `cratecrew doctor`.
 
-Exposed MCP tools:
-- **`shardc_status`**: Returns structured JSON with coordinator reachability, active workers, cluster/burst cores, auth/trial status, config load state, `cargo` PATH shim status, and `RUSTC_WRAPPER` diagnostics.
-- **`shardc_cargo`**: Runs allowlisted non-interactive Cargo subcommands (`build`, `b`, `test`, `t`, `check`, `c`, `clippy`, `bench`, `doc`, with optional leading `+toolchain`) via `shardc cargo` with configurable timeouts (`1..=1800s`, Unix process-group cleanup) and bounded 64 KiB output capture.
-- **`shardc_doctor`**: Runs all `shardc doctor` checks plus agent-specific `cargo_shim` and `rustc_wrapper` environment checks.
-
----
-
-## Self-Host on Your Own Servers ($0 forever)
-
-Run the entire distributed build cluster on your own Linux servers, homelab, or Tailscale network.
-
-```bash
-# 1. Install shardc on your Coordinator, Workers, and dev machine
-curl -fsSL https://shardc.dev/install.sh | sh
-
-# 2. Start the Coordinator on an always-on Linux machine on your LAN / Tailscale
-shardc coordinator --listen 0.0.0.0:9876
-
-# 3. Join any number of Linux Workers (auto-discovers rustup toolchains & CPU cores)
-shardc worker \
-  --coordinator http://192.168.1.10:9876 \
-  --worker-id "$(hostname)"
-
-# 4. Verify your cluster and build any Cargo workspace
-export SHARDC_COORDINATOR=http://192.168.1.10:9876
-shardc doctor
-cargo build --release
-
-# 5. Wipe local ./target and watch the shared cache rebuild in seconds
-cargo clean && cargo build --release
-```
-
----
-
-## Reference Documentation
-
-See the **[interactive architecture diagram](https://shardc.dev/#how-it-works)** for how the client, coordinator, shared cache, and KVM microVM workers fit together.
+## Reference
 
 <details>
 <summary><strong>CLI Commands &amp; Flags</strong></summary>
@@ -206,28 +139,28 @@ See the **[interactive architecture diagram](https://shardc.dev/#how-it-works)**
 --auth-token-file <PATH>     Override auth token file path
 
 # Developer & AI Agent
-shardc login                 Authenticate and store 0600 credentials (--token-stdin, --json)
-shardc doctor                Verify config, auth, toolchain, cluster, and cache (--fix, --json, -v)
-shardc status                Show cluster readiness, burst CPUs, and cache hit rate (-v, --json)
-shardc cargo <ARGS...>       Run cargo with remote compilation, C/C++ caching, and waterfalls
-shardc wrap <RUSTC> <ARGS>   Explicit RUSTC_WRAPPER mode (auto-detected when invoked by Cargo)
-shardc enable | disable      Toggle the passive cargo PATH shim (~/.shardc/shims/cargo)
-shardc hydrate [PATH]        Hydrate thin-target stubs on demand (--why, --json)
-shardc daemon [CMD]          Manage local daemon: status | stop | restart (--socket, --idle-timeout)
-shardc mcp                   Start local stdio JSON-RPC 2.0 MCP server for AI coding agents
-shardc init                  Inspect a Cargo workspace and optionally configure .cargo/config.toml
-shardc whoami | usage        Show active account/tenant or CPU and cache quota usage
-shardc update | uninstall    Self-update to latest GitHub release or cleanly remove binary & shim
+cratecrew login                 Save the coordinator address and token on this machine (--coordinator, --token-stdin, --json)
+cratecrew doctor                Verify config, auth, toolchain, cluster, and cache (--fix, --json, -v)
+cratecrew status                Show cluster readiness, burst CPUs, and cache hit rate (-v, --json)
+cratecrew cargo <ARGS...>       Run cargo with remote compilation, C/C++ caching, and waterfalls
+cratecrew wrap <RUSTC> <ARGS>   Explicit RUSTC_WRAPPER mode (auto-detected when invoked by Cargo)
+cratecrew enable | disable      Toggle the passive cargo PATH shim (~/.shardc/shims/cargo)
+cratecrew hydrate [PATH]        Hydrate thin-target stubs on demand (--why, --json)
+cratecrew daemon [CMD]          Manage local daemon: status | stop | restart (--socket, --idle-timeout)
+cratecrew mcp                   Start local stdio JSON-RPC 2.0 MCP server for AI coding agents
+cratecrew init                  Inspect a Cargo workspace and optionally configure .cargo/config.toml
+cratecrew whoami | usage        Show active account/tenant or CPU and cache quota usage
+cratecrew update | uninstall    Install the latest release of this fork, or remove the binary and shim
 
 # Self-Host & Cluster Operations
-shardc coordinator           Run Coordinator (--listen, --data-dir, --tls-cert/key, --s3-bucket)
-shardc worker                Run Linux Worker (--coordinator, --max-jobs, --auto-install-toolchains, --sandbox-mode)
-shardc vmm-launcher          Privileged host daemon managing jailed Firecracker microVMs
-shardc tenant | token        Manage multi-tenant accounts and scoped API tokens
-shardc prewarm               Seed and manage the shared public crates.io cache
+cratecrew coordinator           Run the coordinator (--listen, --data-dir, --tls-cert/key, --s3-bucket)
+cratecrew worker                Run a Linux worker (--coordinator, --max-jobs, --auto-install-toolchains, --sandbox-mode)
+cratecrew vmm-launcher          Privileged host daemon managing jailed Firecracker microVMs
+cratecrew tenant | token        Manage multi-tenant accounts and scoped API tokens
+cratecrew prewarm               Seed and manage the shared public crates.io cache
 ```
 
-Run `shardc <command> --help` for the complete flag reference.
+Run `cratecrew <command> --help` for the complete flag reference.
 
 </details>
 
@@ -236,7 +169,9 @@ Run `shardc <command> --help` for the complete flag reference.
 
 <br />
 
-`shardc` reads `$XDG_CONFIG_HOME/shardc/config.toml` (default `~/.config/shardc/config.toml`). Precedence order: **CLI flags > environment variables > config file > built-in defaults**.
+cratecrew reads `$XDG_CONFIG_HOME/shardc/config.toml` (default `~/.config/shardc/config.toml`). Precedence order: **CLI flags > environment variables > config file > built-in defaults**.
+
+The values below are the defaults, except for the addresses. Lines that start with `#` show optional settings.
 
 ```toml
 # Optional unified base directory (partitioned into coordinator/, worker/, client/)
@@ -248,8 +183,9 @@ no_cache = false
 disable = false
 # Set true if a Worker runs on the same machine as the Client using all local cores
 colocated_worker = false
-max_source_bytes = 67108864 # 64 MiB
-max_cargo_jobs = 512
+max_source_bytes = 134217728 # 128 MiB
+# Upper limit for the job count cargo is given. Default: 8 per local CPU thread, between 16 and 128
+# max_cargo_jobs = 64
 # max_local_jobs = 8
 daemon_idle_timeout_secs = 600
 cgu_sharding = true
@@ -259,18 +195,19 @@ remote_rustdoc_tests = true
 cache_c_compiles = true
 remote_c_compiles = true
 upload_build_telemetry = true
-# Crates whose build/macro behavior requires host filesystem access
-exclude_crates = ["sqlx-macros"]
+# Crates that always compile locally, for example ["sqlx-macros"]
+exclude_crates = []
 # Extra environment variables to forward into remote rustc invocations
-forward_env = ["MY_CUSTOM_BUILD_VAR"]
+forward_env = []
 
 [coordinator]
-listen_addr = "0.0.0.0:9876"
+# The default is 0.0.0.0:9876, which listens on every network
+listen_addr = "192.168.1.10:9876"
 cas_max_bytes = 53687091200 # 50 GiB
 action_cache_max_entries = 100000
 action_cache_max_bytes = 1073741824 # 1 GiB
 heartbeat_interval_secs = 3
-lease_ttl_secs = 10
+lease_ttl_secs = 20
 queue_wait_ms = 2000
 
 [worker]
@@ -280,7 +217,7 @@ coordinator_url = "http://192.168.1.10:9876"
 cas_max_bytes = 21474836480 # 20 GiB
 # max_concurrent_jobs defaults to worker CPU core count
 # max_concurrent_jobs = 16
-job_timeout_secs = 600
+job_timeout_secs = 1200
 allow_root = false
 auto_install_toolchains = false
 # Isolation mode: "none", "linux-ns", or "kvm-microvm"
@@ -291,8 +228,9 @@ sandbox_mode = "none"
 |---|---|
 | `SHARDC_CONFIG` | Path to TOML config file |
 | `SHARDC_COORDINATOR` | Coordinator gRPC URL (client & worker) |
-| `SHARDC_AUTH_TOKEN` | Bearer token for CI / headless auth (alternative to `shardc login`) |
+| `SHARDC_AUTH_TOKEN` | Bearer token for CI / headless auth (alternative to `cratecrew login`) |
 | `SHARDC_AUTH_TOKEN_FILE` | Path to `0600` auth token file |
+| `SHARDC_ALLOW_INSECURE_HTTP_TOKEN` | `1`/`true` allows sending the token to an `http://` coordinator |
 | `SHARDC_TLS_CA_CERT` | Custom TLS CA certificate path |
 | `SHARDC_DISABLE` | `1`/`true` passes `cargo`/`rustc` straight through locally |
 | `SHARDC_CARGO_SHIM` | `0`/`false` disables the passive `cargo` PATH shim for one command |
@@ -318,10 +256,6 @@ sandbox_mode = "none"
 
 </details>
 
----
-
 ## License
 
-`shardc` is **Source-Available** under the **Functional Source License, Version 1.1, Apache 2.0 Future License (`FSL-1.1-ALv2`)**. See [LICENSE.md](LICENSE.md).
-
-You are free to read, modify, and self-host `shardc` for your own personal or company builds forever, and every release automatically converts to **Apache-2.0** two years after its release date. The only restriction is offering `shardc` as a competing commercial hosted service.
+cratecrew is source-available under the same license as the original: the Functional Source License 1.1 with an Apache 2.0 future license (`FSL-1.1-ALv2`), copyright 2026 SEBASTIENCS. You can use it, change it and share it, including for your company's own builds. You can't sell it as a product or service that competes with the original. Each version becomes Apache-2.0 two years after its release. The full text is in [LICENSE.md](LICENSE.md).
