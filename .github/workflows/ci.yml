@@ -39,10 +39,14 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal --component clippy --target aarch64-apple-darwin
           rustup default 1.99.1
           rustup toolchain uninstall stable
+          # Many tests use their own home folder, where rustup would install the newest Rust. Skip its wrappers.
+          bin="$(rustc --print sysroot)/bin"
+          echo "$bin" >> "$GITHUB_PATH"
           # Two tests start rustc with an empty environment, so it has to be in a standard folder.
-          sudo ln -sf "$(rustup which rustc)" /usr/bin/rustc
-          # Ubuntu blocks the user namespaces that the sandbox tests need.
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo ln -sf "$bin/rustc" /usr/bin/rustc
+          # The clang tests look for these names.
+          sudo ln -sf clang-23 /usr/bin/clang
+          sudo ln -sf clang++-23 /usr/bin/clang++
 
       - name: Install script, release workflow and Dockerfiles
         run: bash scripts/test_packaging.sh
