@@ -38,6 +38,7 @@ use crate::coordinator::auth::{
     AuthPrincipal, AuthRole, CreateTokenParams, LiveTrialStatus, TenantQuotas, TokenRecord,
     TokenStore, TokenStoreError, TrialLimitViolation, now_unix_secs,
 };
+use crate::coordinator::action_cache_service::ActionCacheServiceImpl;
 use crate::coordinator::build_script_service::BuildScriptCacheServiceImpl;
 use crate::coordinator::client_dtlto_service::ClientDtltoServiceImpl;
 use crate::coordinator::dtlto_transient::TransientReserveGuard;
@@ -57,6 +58,7 @@ use crate::coordinator::state::{
 };
 use crate::coordinator::usage::UsageCounters;
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
+use crate::proto::action_cache_service_server::ActionCacheServiceServer;
 use crate::proto::build_script_cache_service_server::BuildScriptCacheServiceServer;
 use crate::proto::build_telemetry_service_server::{
     BuildTelemetryService, BuildTelemetryServiceServer,
@@ -13986,6 +13988,15 @@ where
         transport.auth_interceptor.clone(),
     );
 
+    let action_cache_svc = tonic::service::interceptor::InterceptedService::new(
+        ActionCacheServiceServer::new(ActionCacheServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
     let dtlto_svc = tonic::service::interceptor::InterceptedService::new(
         DtltoServiceServer::new(DtltoServiceImpl {
             state: Arc::clone(&state),
@@ -14033,6 +14044,7 @@ where
         .add_service(build_telemetry_svc)
         .add_service(prewarm_svc)
         .add_service(build_script_svc)
+        .add_service(action_cache_svc)
         .add_service(dtlto_svc)
         .add_service(client_dtlto_svc)
         .serve_with_incoming_shutdown(incoming, shutdown_signal)

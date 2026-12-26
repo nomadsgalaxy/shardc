@@ -1358,6 +1358,10 @@ fn scan_range_streaming(
     true
 }
 
+pub(crate) fn contains_any(haystack: &[u8], needles: &[Vec<u8>]) -> bool {
+    needles.iter().any(|n| contains_subslice(haystack, n))
+}
+
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;

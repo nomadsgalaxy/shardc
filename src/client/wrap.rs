@@ -23,7 +23,7 @@ use crate::client::cargo_cmd::{
 };
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
-    RemoteLinkKind, args_contain_link_arg_b, args_contain_target_cpu_native,
+    EXCLUDED_CRATE, RemoteLinkKind, args_contain_link_arg_b, args_contain_target_cpu_native,
     classify_driver_args_for_host, classify_driver_args_for_host_with_sysroot, crate_time_key,
     derive_target_root_from_out_dir, expand_response_files, lexical_normalize,
     rewrite_target_cpu_native_args, strip_incremental_codegen_args, take_eq_or_next,
@@ -42,7 +42,7 @@ use crate::client::daemon::{
 };
 use crate::client::dag::{
     ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibSpec,
-    RecipeExtern, SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
+    RecipeExtern, ResolvedDeps, SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
     filter_native_libs_for_dag_record,
 };
 use crate::client::shadow::{
@@ -55,6 +55,7 @@ use crate::client::env::{
     detect_direct_manifest_env_macro_key, is_auto_forward_allowed_env, is_hard_denied_env,
     is_secret_env, real_manifest_and_out_dir_mounts_overlap,
 };
+use crate::client::excluded_cache;
 use crate::client::hydrate::{
     HYDRATION_RUN_ID_ENV, HydrationEventRecord, LocalInvocationHydration, LocalInvocationKind,
     LocalInvocationOverlay, append_hydration_event, current_unix_ms, format_hydration_reason,
@@ -2541,7 +2542,9 @@ async fn run_local_fallback_traced(
         emitted_pipelined_metadata,
         suppress_metadata_artifact_line,
         crate_time_key,
-        trace.as_ref().map(|_| &mut captured_telemetry_stderr),
+        trace
+            .as_ref()
+            .map(|_| StderrCapture::Telemetry(&mut captured_telemetry_stderr)),
         local_reason,
         host_build_recipe,
         None,
@@ -3164,17 +3167,35 @@ async fn run_wrap_traced(
     };
 
     let classify_started = trace.is_some().then(Instant::now);
-    let classification = classify_driver_args_for_host_with_sysroot(
-        &classify_args,
-        cwd,
-        manifest_dir,
-        out_dir_env,
-        cargo_target_dir_env,
-        &config.client.exclude_crates,
-        crate::toolchain::native_host_default_target_triple(),
-        is_clippy,
-        rustc_sysroot.as_deref(),
-    );
+    let classify = |exclude_crates: &[String]| {
+        classify_driver_args_for_host_with_sysroot(
+            &classify_args,
+            cwd,
+            manifest_dir,
+            out_dir_env,
+            cargo_target_dir_env,
+            exclude_crates,
+            crate::toolchain::native_host_default_target_triple(),
+            is_clippy,
+            rustc_sysroot.as_deref(),
+        )
+    };
+    let mut classification = classify(&config.client.exclude_crates);
+    // An excluded library still goes through the cache lookup below, but never to a worker.
+    let mut cache_excluded = false;
+    if config.client.cache_excluded_crates
+        && !config.client.no_cache
+        && !is_clippy
+        && daemon.is_some()
+        && matches!(&classification, Classification::LocalOnly { reason, .. } if *reason == EXCLUDED_CRATE)
+        && let Classification::RemoteEligible(c) = classify(&[])
+        // What it bundles from outside the checkout is not in the action key.
+        && c.external_native_search_dirs.is_empty()
+        && c.external_framework_search_dirs.is_empty()
+    {
+        cache_excluded = true;
+        classification = Classification::RemoteEligible(c);
+    }
     if let (Some(t), Some(started)) = (trace.as_mut(), classify_started) {
         t.set_classify_ms(started.elapsed().as_millis() as u64);
     }
@@ -4109,14 +4130,13 @@ async fn run_wrap_traced(
         .map(|d| d.path.clone())
         .collect();
 
-    let daemon_can_mount_real_manifest = daemon_caps
-        .as_ref()
+    // Real paths in the action key would keep an excluded crate from ever hitting in another checkout.
+    let mount_caps = daemon_caps.as_ref().filter(|_| !cache_excluded);
+    let daemon_can_mount_real_manifest = mount_caps
         .is_some_and(|c| real_manifest_mount_eligible && c.has_manifest_dir_mount_worker);
-    let daemon_can_mount_real_manifest_any_crate = daemon_caps
-        .as_ref()
+    let daemon_can_mount_real_manifest_any_crate = mount_caps
         .is_some_and(|c| real_manifest_mount_any_crate_eligible && c.has_manifest_dir_mount_worker);
-    let daemon_can_mount_real_out_dir = daemon_caps
-        .as_ref()
+    let daemon_can_mount_real_out_dir = mount_caps
         .is_some_and(|c| real_out_dir_mount_eligible && c.has_out_dir_mount_worker);
     if daemon.is_some()
         && let Some(key) = proactive_manifest_env_key
@@ -4373,7 +4393,9 @@ async fn run_wrap_traced(
                             None,
                             false,
                             None,
-                            trace.as_ref().map(|_| &mut captured_telemetry_stderr),
+                            trace.as_ref().map(|_| {
+                                StderrCapture::Telemetry(&mut captured_telemetry_stderr)
+                            }),
                             Some(local_reason),
                             host_build_recipe.as_ref(),
                             Some(&bridge),
@@ -4840,6 +4862,8 @@ async fn run_wrap_traced(
     );
 
     if let Some(dc) = daemon {
+        let lookup_only = cache_excluded.then(|| dc.clone().cache_only());
+        let dc = lookup_only.as_ref().unwrap_or(dc);
         enum AttemptOutcome {
             Completed {
                 output: WrapOutput,
@@ -5231,6 +5255,7 @@ async fn run_wrap_traced(
                 let mut stream_closed = false;
 
                 let allow_speculative_hedge = !is_remote_link
+                    && !cache_excluded
                     && !is_shadow_tainted
                     && pipelined_emitted.is_none()
                     && !resolved_deps.has_stub_inputs()
@@ -6503,6 +6528,118 @@ async fn run_wrap_traced(
                     if let Some(notice) = user_notice {
                         eprintln!("shardc: {notice}");
                     }
+                    if cache_excluded
+                        && reason.as_deref() == Some(crate::client::daemon::ACTION_CACHE_MISS)
+                        && !is_shadow_tainted
+                        && !resolved_deps.has_rebuilt_inputs
+                        // The split debug info names this checkout's target folder, and so does the key.
+                        && !allow_linux_unpacked
+                        && let Some(crate_name) = classified.crate_name.as_deref()
+                        && let Ok(mut local_args) = expand_response_files(&classify_args, cwd)
+                    {
+                        apply_remote_equivalent_args(
+                            &mut local_args,
+                            cwd,
+                            forced_split_debuginfo,
+                            &compute_non_matching_user_remap_prefixes(
+                                args,
+                                cwd,
+                                manifest_dir,
+                                out_dir_env,
+                            ),
+                            &host_equivalent_remap_args(&current_remap_args, &mapping, cwd),
+                        );
+                        let mut compile = LocalCompileCapture::default();
+                        let output = run_local_with_dag(
+                            config,
+                            rustc_path,
+                            &local_args,
+                            cwd,
+                            client_env,
+                            inherit_os_env,
+                            stream_stdio,
+                            &dag_store,
+                            (!fallback_dag_ctx.has_untracked_externs).then_some(&fallback_dag_ctx),
+                            daemon,
+                            None,
+                            false,
+                            None,
+                            Some(StderrCapture::Everything(&mut compile)),
+                            Some(EXCLUDED_CRATE),
+                            host_build_recipe.as_ref(),
+                            None,
+                        )
+                        .await?;
+                        let mut trace_reason = EXCLUDED_CRATE.to_string();
+                        if output.exit_code == 0 {
+                            let stored = async {
+                                let inputs = list_request_inputs(
+                                    &req,
+                                    &classified,
+                                    &resolved_deps,
+                                    manifest_dir,
+                                    out_dir_env,
+                                    config,
+                                    dc,
+                                    use_bundles_this_attempt,
+                                )
+                                .await?;
+                                let upload = excluded_cache::prepare_upload(
+                                    crate_name,
+                                    &req,
+                                    &mapping,
+                                    cwd,
+                                    &inputs,
+                                    &compile.stderr,
+                                    compile.compile_ms,
+                                )?;
+                                dc.put_action_result(
+                                    &config.client.coordinator_url,
+                                    &crate::action_key::compute_action_key(&req),
+                                    &upload.result,
+                                    upload.output_paths.clone(),
+                                )
+                                .await?;
+                                Ok::<(), excluded_cache::Refused>(())
+                            }
+                            .await;
+                            match stored {
+                                Ok(()) => tracing::info!(crate_name, "stored the local compile"),
+                                Err(why) => {
+                                    tracing::info!(crate_name, %why, "did not store the local compile");
+                                    trace_reason = format!("{EXCLUDED_CRATE}, not stored: {why}");
+                                    if let excluded_cache::Refused::EnvNotInKey(key) = why
+                                        && config.client.auto_env_discovery
+                                    {
+                                        let _ = record_learned_env_and_warn_secrets(
+                                            dc,
+                                            &learned_env_key,
+                                            &[key],
+                                            &learned_keys,
+                                            client_env,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(t) = trace.as_mut() {
+                            t.add_local_exec_ms(compile.compile_ms);
+                            t.set_outcome("local_only", Some(trace_reason));
+                            if output.exit_code != 0 {
+                                let mut diagnostics: Vec<u8> = compile
+                                    .stderr
+                                    .split_inclusive(|&b| b == b'\n')
+                                    .filter(|line| !is_artifact_json_line(line))
+                                    .flatten()
+                                    .copied()
+                                    .collect();
+                                diagnostics.truncate(MAX_LOCAL_TELEMETRY_STDERR_BYTES);
+                                t.set_telemetry_stderr(diagnostics);
+                            }
+                        }
+                        return Ok(output);
+                    }
                     disable_shardable_fallback =
                         no_shard || preserve_manifest_env_paths || preserve_out_dir_env_path;
                     if (preserve_manifest_env_paths
@@ -6529,6 +6666,17 @@ async fn run_wrap_traced(
             && t.outcome() != "local_fallback"
         {
             t.set_fallback(reason);
+        }
+        if cache_excluded && let Some(t) = trace.as_mut() {
+            let why = if allow_linux_unpacked {
+                "its split debug info has the path of the target folder"
+            } else {
+                fallback_reason.as_deref().unwrap_or("no lookup")
+            };
+            t.set_outcome(
+                "local_only",
+                Some(format!("{EXCLUDED_CRATE}, not stored: {why}")),
+            );
         }
         let suppress_metadata_artifact_line = stream_stdio && final_pipelined_emitted.is_some();
         return run_shardable_or_local_fallback(
@@ -8384,20 +8532,87 @@ fn prepare_staged_fallback_args(
     emitted_pm: &EmittedPipelinedMetadata,
 ) -> Option<Vec<String>> {
     let mut staged_args = rewrite_args_for_staging_out_dir(base_args, cwd, staging_out_dir)?;
-    if let Some(mode) = emitted_pm.forced_split_debuginfo {
-        ensure_split_debuginfo_mode(&mut staged_args, mode);
-    }
-    if !emitted_pm.stripped_user_remap_prefixes.is_empty() {
-        strip_matching_user_remap_prefixes(&mut staged_args, &emitted_pm.stripped_user_remap_prefixes);
-    }
-    if !emitted_pm.local_fallback_remap_args.is_empty() {
-        absolutize_positional_input_rs_in_args(&mut staged_args, cwd);
-        staged_args.splice(
-            0..0,
-            emitted_pm.local_fallback_remap_args.iter().cloned(),
-        );
-    }
+    apply_remote_equivalent_args(
+        &mut staged_args,
+        cwd,
+        emitted_pm.forced_split_debuginfo,
+        &emitted_pm.stripped_user_remap_prefixes,
+        &emitted_pm.local_fallback_remap_args,
+    );
     Some(staged_args)
+}
+
+/// Makes a local compile produce what a worker would have.
+fn apply_remote_equivalent_args(
+    args: &mut Vec<String>,
+    cwd: &Path,
+    forced_split_debuginfo: Option<&str>,
+    stripped_user_remap_prefixes: &[String],
+    remap_args: &[String],
+) {
+    if let Some(mode) = forced_split_debuginfo {
+        ensure_split_debuginfo_mode(args, mode);
+    }
+    if !stripped_user_remap_prefixes.is_empty() {
+        strip_matching_user_remap_prefixes(args, stripped_user_remap_prefixes);
+    }
+    if !remap_args.is_empty() {
+        absolutize_positional_input_rs_in_args(args, cwd);
+        args.splice(0..0, remap_args.iter().cloned());
+    }
+}
+
+/// Every file in `req` by its canonical path, with the files inside a tree bundle listed one by one.
+/// Fails when a file changed since `req` was built, because the compile may have read either version.
+#[allow(clippy::too_many_arguments)]
+async fn list_request_inputs(
+    req: &ExecuteRequest,
+    classified: &ClassifiedRemote,
+    resolved_deps: &ResolvedDeps,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    config: &Config,
+    daemon: &DaemonClient,
+    used_tree_bundles: bool,
+) -> anyhow::Result<HashMap<String, String>> {
+    let by_path = |manifest: &[InputFile]| -> HashMap<String, String> {
+        manifest
+            .iter()
+            .map(|f| (f.canonical_path.clone(), f.digest.clone()))
+            .collect()
+    };
+    let collect = |use_tree_bundles| {
+        try_collect_cargo_inputs_with_daemon_options(
+            classified,
+            resolved_deps,
+            manifest_dir,
+            out_dir_env,
+            config.client.max_source_bytes,
+            daemon,
+            CollectOptions {
+                use_tree_bundles,
+                out_dir_hygiene: config.client.out_dir_hygiene,
+            },
+        )
+    };
+    let mut inputs = by_path(&req.input_manifest);
+    let after = collect(used_tree_bundles)
+        .await
+        .map_err(|err| anyhow::anyhow!("listing its inputs again: {}", err.fallback_reason()))?;
+    if let Some(changed) = after
+        .input_manifest
+        .iter()
+        .find(|f| inputs.get(&f.canonical_path) != Some(&f.digest))
+    {
+        anyhow::bail!("{} changed during the compile", changed.canonical_path);
+    }
+    if used_tree_bundles {
+        let files = collect(false)
+            .await
+            .map_err(|err| anyhow::anyhow!("listing its files: {}", err.fallback_reason()))?;
+        inputs.extend(by_path(&files.input_manifest));
+    }
+    Ok(inputs)
 }
 
 /// Absolutizes relative positional `.rs` input arguments against `cwd` so that
@@ -9287,6 +9502,20 @@ async fn matches_published_metadata(
     remote.is_some() && remote == crate_hash(program, cwd, client_env, &local).await
 }
 
+const MAX_LOCAL_TELEMETRY_STDERR_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Default)]
+struct LocalCompileCapture {
+    stderr: Vec<u8>,
+    compile_ms: u64,
+}
+
+enum StderrCapture<'a> {
+    /// The start of a failed compile's diagnostics.
+    Telemetry(&'a mut Vec<u8>),
+    Everything(&'a mut LocalCompileCapture),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_local_with_dag(
     config: &Config,
@@ -9302,13 +9531,17 @@ async fn run_local_with_dag(
     emitted_pipelined_metadata: Option<&EmittedPipelinedMetadata>,
     suppress_metadata_artifact_line: bool,
     crate_time_key: Option<&str>,
-    telemetry_stderr_out: Option<&mut Vec<u8>>,
+    stderr_capture: Option<StderrCapture<'_>>,
     local_reason: Option<&str>,
     host_build_recipe: Option<&BuildRecipe>,
     #[cfg(target_os = "linux")] local_dtlto_hook: Option<&ActiveLocalDtltoBridge>,
     #[cfg(not(target_os = "linux"))] local_dtlto_hook: Option<()>,
 ) -> anyhow::Result<WrapOutput> {
-    const MAX_LOCAL_TELEMETRY_STDERR_BYTES: usize = 16 * 1024;
+    let (telemetry_stderr_out, mut full_capture) = match stderr_capture {
+        Some(StderrCapture::Telemetry(out)) => (Some(out), None),
+        Some(StderrCapture::Everything(out)) => (None, Some(out)),
+        None => (None, None),
+    };
     let kind = if crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver") {
         LocalInvocationKind::ClippyDriver
     } else {
@@ -9386,7 +9619,8 @@ async fn run_local_with_dag(
     };
     let intercept_json = (!config.client.disable
         && dag_ctx.is_some_and(|ctx| ctx.json_artifacts_requested))
-        || suppressed_norm.is_some();
+        || suppressed_norm.is_some()
+        || full_capture.is_some();
     let dep_entries = if intercept_json
         || (!config.client.disable && emitted_pipelined_metadata.is_some())
     {
@@ -10037,6 +10271,9 @@ async fn run_local_with_dag(
         {
             emitted.push(item);
         }
+        if let Some(capture) = full_capture.as_deref_mut() {
+            capture.stderr.extend_from_slice(&line_buf);
+        }
         if let Some(ref suppressed) = suppressed_norm
             && is_matching_metadata_artifact_line(&line_buf, cwd, suppressed)
         {
@@ -10082,6 +10319,9 @@ async fn run_local_with_dag(
         None => Vec::new(),
     };
     stdout_guard.0 = None;
+    if let Some(capture) = full_capture {
+        capture.compile_ms = compile_ms;
+    }
 
     let exit_code = exit_code_from_status(status);
     if exit_code == 0 {
@@ -11735,7 +11975,7 @@ mod tests {
 
     use crate::client::classify::{SearchDir, classify_rustc_args};
     use crate::client::daemon::{CachedBaseSysrootMeta, RemoteDaemonOutcome};
-    use crate::client::dag::{NativeLibKind, ResolvedDeps};
+    use crate::client::dag::NativeLibKind;
     use crate::client::remote_exec::{
         finalize_remote_success, materialize_remote_outputs,
         materialize_remote_outputs_with_cas_pins, strip_emitted_metadata_json_line,
@@ -17656,7 +17896,7 @@ mod tests {
             None,
             false,
             None,
-            Some(&mut captured_err),
+            Some(StderrCapture::Telemetry(&mut captured_err)),
             None,
             None,
             None,
@@ -17700,7 +17940,7 @@ mod tests {
             None,
             false,
             None,
-            Some(&mut captured_ok),
+            Some(StderrCapture::Telemetry(&mut captured_ok)),
             None,
             None,
             None,
@@ -17746,7 +17986,7 @@ mod tests {
             None,
             false,
             None,
-            Some(&mut captured_json),
+            Some(StderrCapture::Telemetry(&mut captured_json)),
             None,
             None,
             None,
@@ -17782,7 +18022,7 @@ mod tests {
             None,
             false,
             None,
-            Some(&mut captured_big),
+            Some(StderrCapture::Telemetry(&mut captured_big)),
             None,
             None,
             None,
@@ -21437,7 +21677,7 @@ mod tests {
             Some(&emitted_pm),
             true,
             None,
-            Some(&mut captured_telemetry),
+            Some(StderrCapture::Telemetry(&mut captured_telemetry)),
             Some("pipelined_fallback_err_test"),
             None,
             None,
