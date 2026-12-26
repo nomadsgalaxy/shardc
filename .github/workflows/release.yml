@@ -23,18 +23,10 @@ on:
 
 jobs:
   build-linux:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     container: rust:1-bookworm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
@@ -46,7 +38,7 @@ jobs:
 
       - name: Build and package release tarball
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: x86_64-unknown-linux-gnu
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
@@ -66,137 +58,27 @@ jobs:
             echo "Invalid release tag: $VERSION" >&2
             exit 1
           fi
-          ARCHIVE="shardc-${VERSION}-${TARGET}.tar.gz"
+          ARCHIVE="cratecrew-${VERSION}-${TARGET}.tar.gz"
+          CRATECREW_COMMIT="$(git -c safe.directory='*' rev-parse HEAD)"
+          export CRATECREW_COMMIT
           cargo build --release --locked --target "$TARGET"
-          "./target/${TARGET}/release/shardc" --version
+          BUILT="$("./target/${TARGET}/release/cratecrew" --version)"
+          echo "$BUILT"
+          # The updater trusts the tag, so a tag that disagrees with Cargo.toml must not ship.
+          [ "$BUILT" = "cratecrew ${VERSION#v} (${CRATECREW_COMMIT:0:12})" ]
           mkdir -p dist
-          tar -czf "dist/${ARCHIVE}" -C "target/${TARGET}/release" shardc
+          tar -czf "dist/${ARCHIVE}" -C "target/${TARGET}/release" cratecrew -C "$PWD" LICENSE.md
+          awk -v v="${VERSION#v}" '/^## \[/ { on = index($0, "[" v "]") } on' CHANGELOG.md > dist/NOTES.md
+          [ -s dist/NOTES.md ]
           (cd dist && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.target }}
-          path: dist/*
-
-  build-macos:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
-
-      - name: Install protobuf compiler
-        run: brew install protobuf
-
-      - name: Setup Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-          rustup target add aarch64-apple-darwin
-
-      - name: Build and package release tarball
-        env:
-          TARGET: aarch64-apple-darwin
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            VERSION="$INPUT_TAG"
-          else
-            VERSION="$GITHUB_REF_NAME"
-          fi
-          case "$VERSION" in
-            *$'\n'*|*$'\r'*|*..*)
-              echo "Invalid release tag: $VERSION" >&2
-              exit 1
-              ;;
-          esac
-          if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9A-Za-z._-]+$'; then
-            echo "Invalid release tag: $VERSION" >&2
-            exit 1
-          fi
-          ARCHIVE="shardc-${VERSION}-${TARGET}.tar.gz"
-          cargo build --release --locked --target aarch64-apple-darwin
-          ./target/aarch64-apple-darwin/release/shardc --version
-          mkdir -p dist
-          COPYFILE_DISABLE=1 tar -czf "dist/${ARCHIVE}" -C target/aarch64-apple-darwin/release shardc
-          (cd dist && shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256")
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-aarch64-apple-darwin
-          path: dist/*
-
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - uses: arduino/setup-protoc@v3
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-x86_64-pc-windows-msvc
-
-      - name: Build and package release zip
-        env:
-          TARGET: x86_64-pc-windows-msvc
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            VERSION="$INPUT_TAG"
-          else
-            VERSION="$GITHUB_REF_NAME"
-          fi
-          case "$VERSION" in
-            *$'\n'*|*$'\r'*|*..*)
-              echo "Invalid release tag: $VERSION" >&2
-              exit 1
-              ;;
-          esac
-          if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9A-Za-z._-]+$'; then
-            echo "Invalid release tag: $VERSION" >&2
-            exit 1
-          fi
-          ARCHIVE="shardc-${VERSION}-${TARGET}.zip"
-          cargo build --release --locked --target "$TARGET"
-          "./target/${TARGET}/release/shardc.exe" --version
-          mkdir -p dist
-          ARCHIVE="$ARCHIVE" pwsh -NoProfile -Command '
-            $ErrorActionPreference = "Stop"
-            Compress-Archive -LiteralPath "target/x86_64-pc-windows-msvc/release/shardc.exe" -DestinationPath "dist/$env:ARCHIVE" -Force
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            $z = [System.IO.Compression.ZipFile]::OpenRead("dist/$env:ARCHIVE")
-            try {
-              $names = @($z.Entries | ForEach-Object { $_.FullName })
-              if ($names.Count -ne 1 -or $names[0] -cne "shardc.exe" -or $z.Entries[0].Length -le 0) {
-                throw "Unexpected zip entries: $($names -join ", ")"
-              }
-            } finally {
-              $z.Dispose()
-            }
-          '
-          (cd dist && sha256sum "$ARCHIVE" | tr -d '\r' | sed 's/ \*/  /' > "${ARCHIVE}.sha256")
-          grep -Eq '^[0-9a-f]{64}  shardc-.*\.zip$' "dist/${ARCHIVE}.sha256"
-          ! grep -q $'\r' "dist/${ARCHIVE}.sha256"
-          [ "$(wc -l < "dist/${ARCHIVE}.sha256")" -eq 1 ]
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-x86_64-pc-windows-msvc
+          name: dist-x86_64-unknown-linux-gnu
           path: dist/*
 
   publish:
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -233,4 +115,4 @@ jobs:
           LC_ALL=C sort -k2,2 dist/*.sha256 > dist/SHA256SUMS
           rm -f dist/*.sha256
           (cd dist && sha256sum -c SHA256SUMS)
-          gh release create "$VERSION" dist/*.tar.gz dist/*.zip dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --generate-notes --title "$VERSION"
+          gh release create "$VERSION" dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --notes-file dist/NOTES.md --title "cratecrew $VERSION"
